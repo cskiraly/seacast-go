@@ -1,0 +1,191 @@
+package seacast
+
+// A chunk arrives (seacast.md §4.2's on_chunk, on_validated and fill). The core decides what an
+// arrival does, in the spec's order but for one step: the group machine's check_completion runs in
+// fill, before the holding goes, so that one holding carries the claims, as the machine's
+// CheckCompletion expects. What it doesn't hold yet stays the binding's: the seen cache and the
+// ids stored, the gate's deferred copies and the ties, level 1, the store, the promises and the
+// probes, the standing asks, the node's claims, the group machine, the suppression scope, the sends
+// and the forward's pushes and offers.
+
+// Verdict is level 1's answer for a chunk (T.verify).
+type Verdict uint8
+
+const (
+	// VerdictAccept: the chunk passed level 1.
+	VerdictAccept Verdict = iota
+	// VerdictReject: it failed, and the failure is the sender's.
+	VerdictReject
+	// VerdictDefer: its gate is closed; it waits in the bounded per-peer store.
+	VerdictDefer
+)
+
+// Projection is one group and index a chunk fills (T.project(f), R4): the payload's chunk has
+// one, a cell one in its column and one in its row.
+type Projection struct {
+	Group GroupID
+	Index uint32
+}
+
+// ChunkEnv is what on_chunk reads of the node and asks of it.
+type ChunkEnv[P comparable] interface {
+	// Seen says whether mid is in the seen cache: accepted or rejected before.
+	Seen(mid string) bool
+	// Pending says whether a copy under mid waits for its gate (pending_ids).
+	Pending(mid string) bool
+	// Accepted says whether a chunk was stored under mid.
+	Accepted(mid string) bool
+	// Tie ties p to the root c names, for c's group and index: another copy of one that waits.
+	Tie(p P, c Chunk)
+	// Project is every group and index c fills.
+	Project(c Chunk) []Projection
+	// ProbeAnswer is probe_answer: p's copy of chunk i of g answers p's probe, if one waits (R5).
+	ProbeAnswer(g GroupID, i uint32, p P)
+	// Expired says whether g is past its active lifetime.
+	Expired(g GroupID) bool
+	// Live says whether c's slot is in the node's live window (seacast-lite.md §8.1).
+	Live(c Chunk) bool
+	// Verify is level 1, T.verify(c, T.header_of(c)).
+	Verify(c Chunk) Verdict
+	// Defer keeps c, from p, while its gate is closed (defer: the bounded per-peer store).
+	Defer(p P, c Chunk)
+	// MarkSeen puts mid in the seen cache: it is never validated again.
+	MarkSeen(mid string)
+	// Fault hands a fault against p to the node's score.
+	Fault(p P, f Fault)
+	// Opened says whether g is open (in T_of). Open opens it at its first valid chunk, c:
+	// release_wanted_groups, open_group, drop_wants_beyond and drop_beyond.
+	Opened(g GroupID) bool
+	Open(g GroupID, c Chunk)
+	// Invalid says whether g was dropped (its state is INVALID).
+	Invalid(g GroupID) bool
+	// Received and Rebuilt say whether the node holds chunk i of g from the network, or from its
+	// own decode.
+	Received(g GroupID, i uint32) bool
+	Rebuilt(g GroupID, i uint32) bool
+	// Store keeps c as chunk i of g, records its id as stored, and sets the chunk received (net) or
+	// rebuilt.
+	Store(g GroupID, i uint32, c Chunk, net bool)
+	// ClosePromises is close_promises for chunk i of g, which arrived from anyone; a probe's own
+	// promise stays open (probe_promise).
+	ClosePromises(g GroupID, i uint32)
+	// ServeStanding answers the WANTs that waited for chunk i of g (serve_standing), and
+	// ServeWaitingProbe a probe that reached the node while it decoded.
+	ServeStanding(g GroupID, i uint32)
+	ServeWaitingProbe(g GroupID, i uint32)
+	// Claim sets chunk i of g in the node's claims (mine), and says whether it was not there yet.
+	Claim(g GroupID, i uint32) bool
+	// CheckCompletion is check_completion(g).
+	CheckCompletion(g GroupID)
+	// Scope is suppression_scope(g): whoever may push g's family to the node.
+	Scope(g GroupID) []P
+	// SendHave sends the node's holding of g to each of to (send_have). claim says it names a
+	// chunk newly claimed; otherwise it acknowledges a copy.
+	SendHave(to []P, g GroupID, claim bool)
+	// Duty is the node's duty on g (duty_for).
+	Duty(g GroupID) Duty
+	// Forward is forward(c, p, acting) (§4.4): c, from p, on the axes acting names.
+	Forward(p P, c Chunk, acting []Projection)
+}
+
+// OnChunk is on_chunk: c, under id mid, from p. A copy of an id seen or waiting goes no further:
+// where a chunk was stored under the id, it answers p's probe and is acknowledged; where a copy
+// waits for its gate, p is tied too. A chunk of an expired group, or whose slot is out of the
+// live window, is ignored. Otherwise level 1 decides (OnValidated).
+func OnChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string) {
+	if env.Seen(mid) || env.Pending(mid) {
+		if env.Accepted(mid) {
+			for _, x := range env.Project(c) {
+				env.ProbeAnswer(x.Group, x.Index, p)
+			}
+			env.SendHave([]P{p}, c.Group, false)
+		} else if env.Pending(mid) {
+			env.Tie(p, c)
+		}
+		return
+	}
+	if env.Expired(c.Group) || !env.Live(c) {
+		return
+	}
+	OnValidated(env, asks, p, c, mid, env.Verify(c))
+}
+
+// OnValidated is on_validated: level 1's verdict v on c, under id mid, from p. It is ignored if
+// the group expired or the slot left the live window meanwhile. A chunk whose gate is closed is
+// deferred. Otherwise its id is seen, and a rejected chunk is a fault. An accepted one fills
+// every group it belongs to, and is forwarded on the axes that had not received its index, are
+// neither expired nor dropped, where the node's duty on one of them is FORWARD.
+func OnValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string, v Verdict) {
+	if env.Expired(c.Group) || !env.Live(c) {
+		return
+	}
+	if v == VerdictDefer {
+		env.Defer(p, c)
+		return
+	}
+	env.MarkSeen(mid)
+	if v == VerdictReject {
+		env.Fault(p, FaultChunkRejected)
+		return
+	}
+	proj := env.Project(c)
+	var fresh []Projection
+	for _, x := range proj {
+		if !env.Received(x.Group, x.Index) {
+			fresh = append(fresh, x)
+		}
+	}
+	for _, x := range proj {
+		Fill(env, asks, x.Group, x.Index, c, p, true)
+	}
+	var acting []Projection
+	forward := false
+	for _, x := range fresh {
+		if env.Expired(x.Group) || env.Invalid(x.Group) {
+			continue
+		}
+		acting = append(acting, x)
+		forward = forward || env.Duty(x.Group) == DutyForward
+	}
+	if forward {
+		env.Forward(p, c, acting)
+	}
+}
+
+// Fill is fill: c as chunk i of g, from p when net, else from the node's own decode. An expired
+// group is not taken up again; a group not open yet opens; a dropped one goes no further. A copy
+// of a chunk held answers p's probe and is acknowledged to p. Otherwise the chunk is stored, p's
+// probe is answered, the asks and promises for it close, the asks and the probe that waited for
+// it are answered, and it is claimed. The group machine then checks the group's completion, and
+// the holding goes to the suppression scope when the chunk is newly claimed, and to p (HaveTargets).
+func Fill[P comparable](env ChunkEnv[P], asks *Asks[P], g GroupID, i uint32, c Chunk, p P, net bool) {
+	if env.Expired(g) {
+		return
+	}
+	if !env.Opened(g) {
+		env.Open(g, c)
+	}
+	if env.Invalid(g) {
+		return
+	}
+	if env.Received(g, i) || env.Rebuilt(g, i) {
+		if net {
+			env.ProbeAnswer(g, i, p)
+			env.SendHave([]P{p}, g, false)
+		}
+		return
+	}
+	env.Store(g, i, c, net)
+	if net {
+		env.ProbeAnswer(g, i, p)
+	}
+	asks.Forget(g, i)
+	env.ClosePromises(g, i)
+	env.ServeStanding(g, i)
+	env.ServeWaitingProbe(g, i)
+	claim := env.Claim(g, i)
+	env.CheckCompletion(g)
+	if to := HaveTargets(env.Scope(g), p, net, claim); len(to) > 0 {
+		env.SendHave(to, g, claim)
+	}
+}

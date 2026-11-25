@@ -13,12 +13,12 @@ import (
 // An in-memory binding, for tests: nodes in one process, each link two in-memory streams that
 // carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
 // peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
-// choice of whom to push and offer to, the intake of a holding, whom the node's holding goes to,
-// the answer to an ask, and the asks on an offer. What the core has no rule for yet (what the source
-// sends, the store of a chunk accepted, and the asks on a quiet network) this binding supplies in
-// the simplest form itself. Every
-// rule it applies, its own or the core's, is named below as a memRule and counted. Its own are the
-// list of what a core node has still to take over before a binding can be this thin.
+// choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
+// whom the node's holding goes to, the answer to an ask, and the asks on an offer. What the core
+// has no rule for yet (what the source sends, level 1, the seen cache and the store, and the asks
+// on a quiet network) this binding supplies in the simplest form itself. Every rule it applies,
+// its own or the core's, is named below as a memRule and counted. Its own are the list of what a
+// core node has still to take over before a binding can be this thin.
 
 // memRule names a rule this binding applies: one of its own, or the core's where the binding still
 // calls it by hand.
@@ -27,9 +27,9 @@ type memRule string
 const (
 	ruleSourceHolding memRule = "the source sends its whole holding to every link before any chunk"
 	ruleSourceStripe  memRule = "the source pushes chunk i to its link i mod degree, once"
-	ruleAccept        memRule = "a chunk not held that passes level 1 is stored, held, and checked for completion"
-	ruleHolding       memRule = "after each chunk accepted, the whole holding, complete when the group is, goes to the core's HaveTargets with a claim: every link (with the core's relations, its in-pushers) and the sender"
-	ruleAck           memRule = "a chunk already held is acknowledged: the holding goes to the core's HaveTargets without a claim, the sender alone"
+	ruleAccept        memRule = "a chunk goes through the core's OnChunk (level 1 the bytes the source published, nothing waiting for a gate, expiring or out of the live window, the net's group open from the start, no probe, promise or standing ask), and one it fills is stored under its index and its id"
+	ruleHolding       memRule = "after each chunk the core's OnChunk fills, the whole holding, complete when the group is, goes where it sends it with a claim: every link (with the core's relations, its in-pushers) and the sender"
+	ruleAck           memRule = "a copy of a chunk held, or under an id stored, is acknowledged where the core's OnChunk sends it: the sender alone"
 	ruleForward       memRule = "a FORWARD node forwards an accepted chunk by the core's Forward, every link its pusher, every link wanting every index; this counts its pushes"
 	ruleForwardRel    memRule = "with the core's relations, the same over its out-pushees"
 	ruleOffer         memRule = "the core's Forward's offers go out as one-index offers, less what OfferBits drops"
@@ -50,6 +50,7 @@ type memNode struct {
 	asked   map[GroupID]*Bits // every index the node asked, by either rule, for the tests
 	asks    Asks[int]
 	store   map[GroupID]map[uint32]Chunk
+	seen    map[string]bool // the seen cache by chunk id: true where a chunk was stored under the id
 	served  Served[int]
 	m       *Machine[struct{}]
 	rel     *Relations[int]
@@ -95,7 +96,7 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2}
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
-			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{},
+			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{},
 			served: Served[int]{}, m: NewMachine[struct{}](), rel: NewRelations[int](), net: net})
 	}
 	for _, l := range links {
@@ -193,17 +194,42 @@ func (n *memNode) joined(p int, t TypeID) bool {
 	return t == TypePayload
 }
 
+// hold stores c and claims it, as the source does and as a test puts a chunk at a node directly.
 func (n *memNode) hold(c Chunk) {
+	n.keep(c)
+	n.claim(c.Group, c.Index)
+}
+
+// keep stores c under its index and records its id as stored: seen, and a copy of it acknowledged.
+func (n *memNode) keep(c Chunk) {
 	if n.store[c.Group] == nil {
 		n.store[c.Group] = map[uint32]Chunk{}
 	}
 	n.store[c.Group][c.Index] = c
-	e := n.mine[c.Group]
+	n.seen[n.net.chunkID(c)] = true
+}
+
+// claim sets index i of g in the node's holding, and says whether it was not there yet.
+func (n *memNode) claim(g GroupID, i uint32) bool {
+	e := n.mine[g]
 	if e == nil {
 		e = &Holding{}
-		n.mine[c.Group] = e
+		n.mine[g] = e
 	}
-	e.Bits.Set(c.Index)
+	if e.Bits.Has(i) {
+		return false
+	}
+	e.Bits.Set(i)
+	return true
+}
+
+// chunkID is c's id (ChunkID); every chunk a test here sends has one.
+func (net *memNet) chunkID(c Chunk) string {
+	id, err := ChunkID(c)
+	if err != nil {
+		net.t.Fatalf("a chunk without an id: %v", err)
+	}
+	return id
 }
 
 func (n *memNode) push(p int, c Chunk) {
@@ -230,42 +256,8 @@ func (n *memNode) publish(chunks []Chunk) {
 func (n *memNode) onMessage(from int, m Message) {
 	switch m := m.(type) {
 	case Chunk:
-		if want, ok := n.net.valid[m.Index]; !ok || m.Group != n.net.group || !bytes.Equal(m.Data, want) {
-			n.fault(from, FaultChunkRejected)
-			return
-		}
-		if n.mine.Held(m.Group, m.Index) { // the same bytes as the copy held: a duplicate
-			n.net.rule(ruleAck)
-			n.sendHolding(m.Group, HaveTargets(n.scope(m.Group), from, true, false))
-			return
-		}
 		n.net.rule(ruleAccept)
-		n.hold(m)
-		n.asks.Forget(m.Group, m.Index) // close_promises: what was kept to ask for it goes
-		n.m.CheckCompletion(n.env(), m.Group)
-		n.net.rule(ruleHolding)
-		n.sendHolding(m.Group, HaveTargets(n.scope(m.Group), from, true, true))
-		if !n.forward {
-			return
-		}
-		pushers, rule := n.links, ruleForward
-		if n.net.relations { // the payload's one family and, at M = 1, its one colour
-			pushers, rule = n.rel.OutPushees(m.Group.Type(), 0, 0), ruleForwardRel
-		}
-		push, offer := Forward(n.peers, n.pushed, m.Group, m.Index, from, pushers, n.net.rNode,
-			func(int) bool { return true }, memPushChoice)
-		for _, p := range push {
-			n.net.rule(rule)
-			n.push(p, m)
-		}
-		var one Bits
-		one.Set(m.Index)
-		for _, p := range offer {
-			if b := OfferBits(n.peers, n.pushed, p, m.Group, one, nil); len(b) > 0 {
-				n.net.rule(ruleOffer)
-				n.net.send(n.id, p, Have{Group: m.Group, Bits: b, Offer: true})
-			}
-		}
+		OnChunk(memChunkEnv{n}, &n.asks, from, m, n.net.chunkID(m))
 	case Join:
 		n.rel.OnJoin(n.relEnv(), from, m)
 	case Graft:
@@ -383,6 +375,91 @@ func (e memEnv) DropGroup(GroupID)                         {}
 func (e memEnv) StartDecode(GroupID, uint64) (int, bool)   { return 0, false }
 func (e memEnv) JudgeProbe(GroupID)                        {}
 func (e memEnv) SettleByClaims(GroupID) bool               { return false }
+
+// memChunkEnv is on_chunk's ChunkEnv for a memNode. Level 1 is the bytes the source published.
+// Nothing waits for a gate, expires or leaves the live window; the net's group is open from the
+// start, and a chunk fills it alone, at its own index. The node keeps no probe, promise, standing
+// ask or rebuilt chunk. The group machine is the node's, and a forwarding node forwards by the
+// core's Forward.
+type memChunkEnv struct{ n *memNode }
+
+func (e memChunkEnv) Seen(mid string) bool                       { _, ok := e.n.seen[mid]; return ok }
+func (e memChunkEnv) Pending(string) bool                        { return false }
+func (e memChunkEnv) Accepted(mid string) bool                   { return e.n.seen[mid] }
+func (e memChunkEnv) Project(c Chunk) []Projection               { return []Projection{{c.Group, c.Index}} }
+func (e memChunkEnv) ProbeAnswer(GroupID, uint32, int)           {}
+func (e memChunkEnv) Expired(GroupID) bool                       { return false }
+func (e memChunkEnv) Live(Chunk) bool                            { return true }
+func (e memChunkEnv) Fault(p int, f Fault)                       { e.n.fault(p, f) }
+func (e memChunkEnv) Opened(g GroupID) bool                      { return g == e.n.net.group }
+func (e memChunkEnv) Received(g GroupID, i uint32) bool          { _, ok := e.n.store[g][i]; return ok }
+func (e memChunkEnv) Rebuilt(GroupID, uint32) bool               { return false }
+func (e memChunkEnv) ClosePromises(GroupID, uint32)              {}
+func (e memChunkEnv) ServeStanding(GroupID, uint32)              {}
+func (e memChunkEnv) ServeWaitingProbe(GroupID, uint32)          {}
+func (e memChunkEnv) Claim(g GroupID, i uint32) bool             { return e.n.claim(g, i) }
+func (e memChunkEnv) CheckCompletion(g GroupID)                  { e.n.m.CheckCompletion(e.n.env(), g) }
+func (e memChunkEnv) Scope(g GroupID) []int                      { return e.n.scope(g) }
+func (e memChunkEnv) Store(_ GroupID, _ uint32, c Chunk, _ bool) { e.n.keep(c) }
+func (e memChunkEnv) Invalid(g GroupID) bool {
+	s := e.n.m.Lookup(g)
+	return s != nil && s.State == Invalid
+}
+func (e memChunkEnv) MarkSeen(mid string) {
+	if _, ok := e.n.seen[mid]; !ok {
+		e.n.seen[mid] = false
+	}
+}
+func (e memChunkEnv) Verify(c Chunk) Verdict {
+	if want, ok := e.n.net.valid[c.Index]; !ok || c.Group != e.n.net.group || !bytes.Equal(c.Data, want) {
+		return VerdictReject
+	}
+	return VerdictAccept
+}
+func (e memChunkEnv) SendHave(to []int, g GroupID, claim bool) {
+	if claim {
+		e.n.net.rule(ruleHolding)
+	} else {
+		e.n.net.rule(ruleAck)
+	}
+	e.n.sendHolding(g, to)
+}
+func (e memChunkEnv) Duty(GroupID) Duty {
+	if e.n.forward {
+		return DutyForward
+	}
+	return DutyNone
+}
+func (e memChunkEnv) Forward(from int, c Chunk, _ []Projection) {
+	n := e.n
+	pushers, rule := n.links, ruleForward
+	if n.net.relations { // the payload's one family and, at M = 1, its one colour
+		pushers, rule = n.rel.OutPushees(c.Group.Type(), 0, 0), ruleForwardRel
+	}
+	push, offer := Forward(n.peers, n.pushed, c.Group, c.Index, from, pushers, n.net.rNode,
+		func(int) bool { return true }, memPushChoice)
+	for _, p := range push {
+		n.net.rule(rule)
+		n.push(p, c)
+	}
+	var one Bits
+	one.Set(c.Index)
+	for _, p := range offer {
+		if b := OfferBits(n.peers, n.pushed, p, c.Group, one, nil); len(b) > 0 {
+			n.net.rule(ruleOffer)
+			n.net.send(n.id, p, Have{Group: c.Group, Bits: b, Offer: true})
+		}
+	}
+}
+func (e memChunkEnv) Tie(p int, _ Chunk) {
+	e.n.net.t.Fatalf("node %d: %d tied, where nothing waits for a gate", e.n.id, p)
+}
+func (e memChunkEnv) Defer(p int, _ Chunk) {
+	e.n.net.t.Fatalf("node %d: a chunk from %d deferred, where no gate is closed", e.n.id, p)
+}
+func (e memChunkEnv) Open(GroupID, Chunk) {
+	e.n.net.t.Fatalf("node %d: a group opened, where the net's is open from the start", e.n.id)
+}
 
 // memHoldEnv is on_holding's HoldingEnv for a memNode: no group expires, every group is admitted,
 // a holding lives one heartbeat, and there is no window to release and no source to acknowledge.
@@ -778,12 +855,12 @@ func TestMemNetBudget(t *testing.T) {
 	net.logRules()
 }
 
-// TestMemNetAck runs fill's two sends of the holding (§4.2). Three nodes, none forwarding, on links
-// 0-1 and 1-2. The group has 4 indices and nobody publishes it. Node 0 writes chunk 1 to node 1
-// twice, by hand. The first copy is new to node 1, so it claims the chunk and sends its holding to
-// HaveTargets with a claim: every link and the sender, so nodes 0 and 2. The second copy is a
-// duplicate, so its holding goes to the sender alone, node 0. Nodes 0 and 2 each record node 1 as
-// holding index 1, and nobody faults anybody. The frames: CHUNK 2, HAVE 3.
+// TestMemNetAck runs the two sends of the holding on a chunk's arrival (§4.2). Three nodes, none
+// forwarding, on links 0-1 and 1-2. The group has 4 indices and nobody publishes it. Node 0 writes
+// chunk 1 to node 1 twice, by hand. The first copy is new to node 1, so it claims the chunk and
+// sends its holding with a claim to every link and the sender, so nodes 0 and 2. The second copy is
+// under an id stored, so its holding goes to the sender alone, node 0. Nodes 0 and 2 each record
+// node 1 as holding index 1, and nobody faults anybody. The frames: CHUNK 2, HAVE 3.
 func TestMemNetAck(t *testing.T) {
 	net := newMemNet(t, 3, []bool{false, false, false}, [][2]int{{0, 1}, {1, 2}})
 	chunks := net.payload(4)
@@ -903,6 +980,48 @@ func TestMemNetOffer(t *testing.T) {
 	if net.used[ruleOffered] != 2 || net.used[ruleServe] != 1 || net.used[ruleAsk] != 0 {
 		t.Fatalf("offers taken %d, served %d, asked on a quiet network %d; want 2, 1, 0",
 			net.used[ruleOffered], net.used[ruleServe], net.used[ruleAsk])
+	}
+	net.logRules()
+}
+
+// TestMemNetSeen runs the seen cache that the core's OnChunk reads (§4.2). Two nodes, neither
+// forwarding, share one link. The group has 8 indices and nobody publishes it. Node 0 writes node 1
+// chunk 3 with forged data, then chunk 2, and then both again, by hand. The forged copy fails
+// level 1, a fault, and its id is seen. Its second copy is under that id, seen with nothing stored
+// under it, so it goes no further, with no second fault. Chunk 2 is stored and claimed, and node
+// 1's holding goes to node 0; its second copy is under an id stored, so it is acknowledged to node
+// 0. Node 1 holds 2 alone and has one fault against node 0, and node 0 none. The frames: CHUNK 4,
+// HAVE 2. The rules used: 4 chunks through OnChunk, 1 holding on a claim, 1 acknowledgement, 2
+// holdings taken and 1 fault.
+func TestMemNetSeen(t *testing.T) {
+	net := newMemNet(t, 2, []bool{false, false}, [][2]int{{0, 1}})
+	chunks := net.payload(8)
+	g := net.group
+	n0, n1 := net.nodes[0], net.nodes[1]
+	forged := chunks[3]
+	forged.Data = []byte("forged")
+	for range 2 {
+		net.send(0, 1, forged)
+		net.send(0, 1, chunks[2])
+	}
+	net.deliver()
+
+	if want := []memFault{{0, FaultChunkRejected}}; !slices.Equal(n1.faults, want) {
+		t.Fatalf("node 1's faults %v, want %v", n1.faults, want)
+	}
+	if len(n0.faults) != 0 {
+		t.Fatalf("node 0's faults %v, want none", n0.faults)
+	}
+	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{2}) {
+		t.Fatalf("node 1 holds %v, want 2 only", got)
+	}
+	if want := map[Kind]int{KindPayloadChunk: 4, KindHave: 2}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	if net.used[ruleAccept] != 4 || net.used[ruleHolding] != 1 || net.used[ruleAck] != 1 || net.used[rulePeerHas] != 2 ||
+		net.used[ruleFault] != 1 {
+		t.Fatalf("chunks %d, holdings on a claim %d, acknowledgements %d, holdings taken %d, faults %d; want 4, 1, 1, 2, 1",
+			net.used[ruleAccept], net.used[ruleHolding], net.used[ruleAck], net.used[rulePeerHas], net.used[ruleFault])
 	}
 	net.logRules()
 }
