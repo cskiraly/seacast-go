@@ -67,6 +67,17 @@ func (a *Asks[P]) Beyond(g GroupID, n uint32) []uint32 {
 	return bits.Indices()
 }
 
+// ForgetPeer drops p's tries: its connection closed (seacast-lite.md §8.1). When each chunk was
+// last asked stays: it is per ask, and the retry moves on to the other announcers.
+func (a *Asks[P]) ForgetPeer(p P) {
+	for k, t := range a.tried {
+		delete(t, p)
+		if len(t) == 0 {
+			delete(a.tried, k)
+		}
+	}
+}
+
 // Forget drops what was kept to ask for chunk i of g, which has arrived (close_promises).
 func (a *Asks[P]) Forget(g GroupID, i uint32) {
 	k := chunkKey{g, i}

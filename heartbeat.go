@@ -41,6 +41,12 @@ func (l *IHaveLimits[P]) Over(p P, maxMessages, maxLength int) bool {
 	return OverIHaveLimits(l.frames[p], l.asked[p], maxMessages, maxLength)
 }
 
+// Forget drops p's counts: its connection closed (seacast-lite.md §8.1).
+func (l *IHaveLimits[P]) Forget(p P) {
+	delete(l.frames, p)
+	delete(l.asked, p)
+}
+
 // HeldBack is held_back: the chunks whose ask a limit held back, once each, in the order first held.
 // The zero value is ready to use.
 type HeldBack struct {

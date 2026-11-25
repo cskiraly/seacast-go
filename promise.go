@@ -89,6 +89,14 @@ func (s *Promises[P]) CloseGroup(g GroupID) {
 	}
 }
 
+// ForgetPeer closes every promise of p: its connection closed, and the asks or their answers went
+// with it (seacast-lite.md §6.1, §8.1). p's parks stay: they are kept across reconnections.
+func (s *Promises[P]) ForgetPeer(p P) {
+	for k := range s.open {
+		s.drop(k, p)
+	}
+}
+
 // CloseFrom is close_promises(g, i, of=p): p alone answered, with a copy that waits (§4.2), or its
 // offers of the chunk were dropped. Its promise closes, and nothing else.
 func (s *Promises[P]) CloseFrom(g GroupID, i uint32, p P) { s.drop(chunkKey{g, i}, p) }

@@ -148,6 +148,17 @@ func (l *LastResorts[P]) Asked(g GroupID, i uint32, p P) bool { return l.asked[c
 // per chunk.
 func (l *LastResorts[P]) Forget(g GroupID, i uint32) { delete(l.asked, chunkKey{g, i}) }
 
+// ForgetPeer clears p from every chunk's count: its connection closed (seacast-lite.md §8.1,
+// asked_parked as tried).
+func (l *LastResorts[P]) ForgetPeer(p P) {
+	for k, asked := range l.asked {
+		delete(asked, p)
+		if len(asked) == 0 {
+			delete(l.asked, k)
+		}
+	}
+}
+
 // Discard clears p from the count of chunk i of g (asked_parked[(g, i)].discard(p)): its tie to the
 // group's root was released (§4.2).
 func (l *LastResorts[P]) Discard(g GroupID, i uint32, p P) {
