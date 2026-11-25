@@ -14,8 +14,8 @@ import (
 // carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
 // peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
 // choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
-// whom the node's holding goes to, the answer to an ask, the asks on an offer, and the source's
-// paced holding. What the core has no rule for yet (whom the source pushes, level 1, the seen cache
+// whom the node's holding goes to, the answer to an ask, the asks on an offer and their retry, and
+// the source's paced holding. What the core has no rule for yet (whom the source pushes, level 1, the seen cache
 // and the store, and the asks on a quiet network) this binding supplies in the simplest form
 // itself. Every rule it applies,
 // its own or the core's, is named below as a memRule and counted. Its own are the list of what a
@@ -36,8 +36,9 @@ const (
 	ruleForward       memRule = "a FORWARD node forwards an accepted chunk by the core's Forward, every link its pusher, every link wanting every index; this counts its pushes"
 	ruleForwardRel    memRule = "with the core's relations, the same over its out-pushees"
 	ruleOffer         memRule = "the core's Forward's offers go out as one-index offers, less what OfferBits drops"
-	ruleOffered       memRule = "an offer received is counted; with the net's askOnOffer it goes through the core's OnOffer (nothing expired or deferred, every group admitted, every index wanted, no offer table, gate, tie, park, open ask or IHAVE limit) and the indices it asks go to the sender as one WANT, and otherwise it is checked by ValidHave and ignored: the sender's holding, sent after each chunk it accepts, already names it"
+	ruleOffered       memRule = "an offer received is counted; with the net's askOnOffer it goes through the core's OnOffer (nothing expired or deferred, every group admitted, every index wanted, no gate, tie, park or IHAVE limit, its offerers kept in the order they offered, and an ask open only with the net's retry) and the indices it asks go to the sender as one WANT, and otherwise it is checked by ValidHave and ignored: the sender's holding, sent after each chunk it accepts, already names it"
 	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, HAVE_TTL 1 and no window; a chunk it newly names is acknowledged at its source (ruleOriginAcked)"
+	ruleRetry         memRule = "with the net's retry, an ask on an offer or by the retry opens a promise until the chunk arrives, and one window and RETRY_SLACK later the core's RetryOffer runs over the chunk's offerers in the order they offered it (nobody parked or tied) and asks the one it names; this counts its runs"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index of the first link whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
@@ -56,11 +57,15 @@ type memNode struct {
 	seen    map[string]bool // the seen cache by chunk id: true where a chunk was stored under the id
 	served  Served[int]
 	origin  map[GroupID]*Origin[int] // the groups the node publishes, with the net's paced source
-	m       *Machine[struct{}]
-	rel     *Relations[int]
-	net     *memNet
-	events  []Event
-	faults  []memFault // what the node's score would be told, in order
+	// offers is each chunk's offerers, in the order they offered it, until it arrives.
+	offers map[chunkKey][]int
+	// promised is, with the net's retry, the asks of each chunk written and not answered, by peer.
+	promised map[chunkKey]map[int]bool
+	m        *Machine[struct{}]
+	rel      *Relations[int]
+	net      *memNet
+	events   []Event
+	faults   []memFault // what the node's score would be told, in order
 }
 
 // memFault is one Fault against a peer.
@@ -97,14 +102,22 @@ type memNet struct {
 	// paced: the source paces its holding through the core's Origin ([P4], §4.7): leads and
 	// acknowledgements in place of its whole holding before any chunk.
 	paced bool
+	// retry: an ask on an offer opens a promise and arms the core's RetryOffer (seacast-lite.md
+	// §6.1), and the clock moves to the next timer when the net is quiet.
+	retry bool
+	// now is the binding's clock: memNow until a timer fires.
+	now    time.Time
+	timers []memTimer // armed and not yet run, in the order armed
 }
 
 func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
-	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2}
+	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
+		now: memNow}
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
 			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{},
-			served: Served[int]{}, origin: map[GroupID]*Origin[int]{}, m: NewMachine[struct{}](), rel: NewRelations[int](),
+			served: Served[int]{}, origin: map[GroupID]*Origin[int]{}, offers: map[chunkKey][]int{}, promised: map[chunkKey]map[int]bool{},
+			m: NewMachine[struct{}](), rel: NewRelations[int](),
 			net: net})
 	}
 	for _, l := range links {
@@ -315,12 +328,12 @@ func (n *memNode) onMessage(from int, m Message) {
 			n.net.rule(ruleOffered)
 			if n.net.askOnOffer {
 				var w Bits
-				for _, i := range OnOffer(memOfferEnv{n}, &n.asks, from, m, memNow, memWindow) {
+				for _, i := range OnOffer(memOfferEnv{n}, &n.asks, from, m, n.net.now, memWindow) {
 					w.Set(i)
 					n.noteAsked(m.Group, i)
 				}
 				if len(w) > 0 {
-					n.net.send(n.id, from, Want{Group: m.Group, Bits: w})
+					n.want(from, m.Group, w)
 				}
 				return
 			}
@@ -342,11 +355,66 @@ func (n *memNode) onMessage(from int, m Message) {
 	}
 }
 
-// memNow is the binding's clock, which stands still, and memWindow its IWANT_WINDOW.
+// memNow is where the binding's clock starts, which stands still until a timer fires, memWindow
+// its IWANT_WINDOW and memRetrySlack its RETRY_SLACK.
 var (
-	memNow    = time.Unix(0, 0)
-	memWindow = 200 * time.Millisecond
+	memNow        = time.Unix(0, 0)
+	memWindow     = 200 * time.Millisecond
+	memRetrySlack = 5 * time.Millisecond
 )
+
+// memTimer is a duty armed for a later instant.
+type memTimer struct {
+	at time.Time
+	f  func()
+}
+
+// after arms f for d from now.
+func (net *memNet) after(d time.Duration, f func()) {
+	net.timers = append(net.timers, memTimer{net.now.Add(d), f})
+}
+
+// fire moves the clock to the earliest timer, the first armed of those due at the same instant,
+// and runs it. It says whether one ran.
+func (net *memNet) fire() bool {
+	if len(net.timers) == 0 {
+		return false
+	}
+	k := 0
+	for j, tm := range net.timers {
+		if tm.at.Before(net.timers[k].at) {
+			k = j
+		}
+	}
+	tm := net.timers[k]
+	net.timers = slices.Delete(net.timers, k, k+1)
+	net.now = tm.at
+	tm.f()
+	return true
+}
+
+// want sends p one WANT of w's indices of g. With the net's retry each opens a promise, and arms
+// the retry for when the window has closed.
+func (n *memNode) want(p int, g GroupID, w Bits) {
+	n.net.send(n.id, p, Want{Group: g, Bits: w})
+	if !n.net.retry {
+		return
+	}
+	for _, i := range w.Indices() {
+		k := chunkKey{g, i}
+		if n.promised[k] == nil {
+			n.promised[k] = map[int]bool{}
+		}
+		n.promised[k][p] = true
+		n.net.after(memWindow+memRetrySlack, func() { n.retry(g, i) })
+	}
+}
+
+// retry is the retry's timer: the core's RetryOffer for chunk i of g.
+func (n *memNode) retry(g GroupID, i uint32) {
+	n.net.rule(ruleRetry)
+	RetryOffer(memRetryEnv{n}, &n.asks, g, i, n.net.now, memWindow)
+}
 
 // noteAsked records that the node asked index i of g.
 func (n *memNode) noteAsked(g GroupID, i uint32) {
@@ -370,7 +438,7 @@ func (n *memNode) ask(g GroupID) bool {
 		}
 		for _, p := range n.links {
 			if h := n.peers.Of(p, g); h != nil && h.Bits.Has(idx) {
-				if n.asks.MayAsk(g, idx, p, memNow, memWindow) {
+				if n.asks.MayAsk(g, idx, p, n.net.now, memWindow) {
 					if wants[p] == nil {
 						wants[p] = &Bits{}
 					}
@@ -394,7 +462,7 @@ func (n *memNode) ask(g GroupID) bool {
 // at k = n and has no decode and no later duty.
 type memEnv struct{ n *memNode }
 
-func (e memEnv) Now() time.Time { return memNow }
+func (e memEnv) Now() time.Time { return e.n.net.now }
 func (e memEnv) After(time.Duration, Timer) {
 	e.n.net.t.Fatal("a later duty armed, for a type without one")
 }
@@ -440,7 +508,6 @@ func (e memChunkEnv) Fault(p int, f Fault)                       { e.n.fault(p, 
 func (e memChunkEnv) Opened(g GroupID) bool                      { return g == e.n.net.group }
 func (e memChunkEnv) Received(g GroupID, i uint32) bool          { _, ok := e.n.store[g][i]; return ok }
 func (e memChunkEnv) Rebuilt(GroupID, uint32) bool               { return false }
-func (e memChunkEnv) ClosePromises(GroupID, uint32)              {}
 func (e memChunkEnv) ServeStanding(GroupID, uint32)              {}
 func (e memChunkEnv) ServeWaitingProbe(GroupID, uint32)          {}
 func (e memChunkEnv) Claim(g GroupID, i uint32) bool             { return e.n.claim(g, i) }
@@ -496,6 +563,12 @@ func (e memChunkEnv) Forward(from int, c Chunk, _ []Projection) {
 			n.net.send(n.id, p, Have{Group: c.Group, Bits: b, Offer: true})
 		}
 	}
+}
+
+// ClosePromises is close_promises: chunk i of g arrived, and what was kept to ask for it goes.
+func (e memChunkEnv) ClosePromises(g GroupID, i uint32) {
+	delete(e.n.promised, chunkKey{g, i})
+	delete(e.n.offers, chunkKey{g, i})
 }
 func (e memChunkEnv) Tie(p int, _ Chunk) {
 	e.n.net.t.Fatalf("node %d: %d tied, where nothing waits for a gate", e.n.id, p)
@@ -565,26 +638,62 @@ func (e memWantEnv) ServeProbe(p int, _ GroupID, _ uint32) {
 // park, open ask or IHAVE limit. Its draw keeps the candidates' order.
 type memOfferEnv struct{ n *memNode }
 
-func (e memOfferEnv) Expired(GroupID) bool                  { return false }
-func (e memOfferEnv) IndexCount(GroupID) int                { return e.n.net.n }
-func (e memOfferEnv) Admitted(int, GroupID) bool            { return true }
-func (e memOfferEnv) Deferred(int, Have) bool               { return false }
-func (e memOfferEnv) Wants(GroupID, uint32) bool            { return true }
-func (e memOfferEnv) Holds(g GroupID, i uint32) bool        { return e.n.mine.Held(g, i) }
-func (e memOfferEnv) AddOffer(int, GroupID, uint32)         {}
-func (e memOfferEnv) Gated(GroupID, uint32) bool            { return false }
-func (e memOfferEnv) Tied(int, GroupID, uint32) bool        { return false }
-func (e memOfferEnv) Parked(int, GroupID) bool              { return false }
-func (e memOfferEnv) Outstanding(int, GroupID, uint32) bool { return false }
-func (e memOfferEnv) Intn(n int) int                        { return n - 1 }
-func (e memOfferEnv) OverLimits(int) bool                   { return false }
-func (e memOfferEnv) Asked(int)                             {}
-func (e memOfferEnv) Fault(p int, f Fault)                  { e.n.fault(p, f) }
+func (e memOfferEnv) Expired(GroupID) bool           { return false }
+func (e memOfferEnv) IndexCount(GroupID) int         { return e.n.net.n }
+func (e memOfferEnv) Admitted(int, GroupID) bool     { return true }
+func (e memOfferEnv) Deferred(int, Have) bool        { return false }
+func (e memOfferEnv) Wants(GroupID, uint32) bool     { return true }
+func (e memOfferEnv) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
+func (e memOfferEnv) Gated(GroupID, uint32) bool     { return false }
+func (e memOfferEnv) Tied(int, GroupID, uint32) bool { return false }
+func (e memOfferEnv) Parked(int, GroupID) bool       { return false }
+func (e memOfferEnv) Outstanding(p int, g GroupID, i uint32) bool {
+	return e.n.promised[chunkKey{g, i}][p]
+}
+func (e memOfferEnv) Intn(n int) int       { return n - 1 }
+func (e memOfferEnv) OverLimits(int) bool  { return false }
+func (e memOfferEnv) Asked(int)            {}
+func (e memOfferEnv) Fault(p int, f Fault) { e.n.fault(p, f) }
+func (e memOfferEnv) AddOffer(p int, g GroupID, i uint32) {
+	if k := (chunkKey{g, i}); !slices.Contains(e.n.offers[k], p) {
+		e.n.offers[k] = append(e.n.offers[k], p)
+	}
+}
 func (e memOfferEnv) LastResort(GroupID, uint32) {
 	e.n.net.t.Fatalf("node %d: a last resort, which no rule here needs", e.n.id)
 }
 func (e memOfferEnv) HoldBack(p int, _ GroupID, _ uint32) {
 	e.n.net.t.Fatalf("node %d: an ask of %d held back, which no rule here does", e.n.id, p)
+}
+
+// memRetryEnv is retry_offer's RetryEnv for a memNode: nothing expires, nobody is parked or tied,
+// and a chunk's announcers are its offerers, in the order they offered it. The pull stops as the
+// node's machine stops it. No rule here needs the last resort.
+type memRetryEnv struct{ n *memNode }
+
+func (e memRetryEnv) Held(g GroupID, i uint32) bool        { return e.n.mine.Held(g, i) }
+func (e memRetryEnv) Expired(GroupID) bool                 { return false }
+func (e memRetryEnv) Announcers(g GroupID, i uint32) []int { return e.n.offers[chunkKey{g, i}] }
+func (e memRetryEnv) Parked(int, GroupID) bool             { return false }
+func (e memRetryEnv) Tied(int, GroupID, uint32) bool       { return false }
+func (e memRetryEnv) Outstanding(p int, g GroupID, i uint32) bool {
+	return e.n.promised[chunkKey{g, i}][p]
+}
+func (e memRetryEnv) StopPull(g GroupID) bool {
+	s := e.n.m.Lookup(g)
+	return s != nil && s.StopPull
+}
+func (e memRetryEnv) RetryLater(g GroupID, i uint32) {
+	e.n.net.after(memWindow+memRetrySlack, func() { e.n.retry(g, i) })
+}
+func (e memRetryEnv) Ask(p int, g GroupID, i uint32) {
+	var w Bits
+	w.Set(i)
+	e.n.noteAsked(g, i)
+	e.n.want(p, g, w)
+}
+func (e memRetryEnv) LastResort(GroupID, uint32) {
+	e.n.net.t.Fatalf("node %d: a last resort, which no rule here needs", e.n.id)
 }
 
 // memRelEnv is the relations' RelationEnv for a memNode: the payload only, its one family, at
@@ -692,7 +801,7 @@ func (net *memNet) settle() {
 		for _, nd := range net.nodes {
 			asked = nd.ask(net.group) || asked
 		}
-		if !asked {
+		if !asked && !net.fire() {
 			break
 		}
 	}
@@ -742,7 +851,7 @@ func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
 	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleOriginAcked, ruleAccept, ruleHolding, ruleAck, ruleForward,
-		ruleForwardRel, ruleOffer, ruleOffered, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
+		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
 }
@@ -1132,6 +1241,62 @@ func TestMemNetSource(t *testing.T) {
 		t.Fatalf("leads %d, whole holdings %d, acknowledgements %d, offers taken %d, holdings taken %d, asks %d, "+
 			"served %d; want 2, 0, 4, 4, 18, 2, 4", u[ruleSourceLead], u[ruleSourceHolding], u[ruleOriginAcked],
 			u[ruleOffered], u[rulePeerHas], u[ruleAsk], u[ruleServe])
+	}
+	net.logRules()
+}
+
+// TestMemNetRetry runs the retry (seacast-lite.md §6.1) through the core's RetryOffer, with the
+// net's retry and its asks on an offer. Node 0 links to nodes 1 and 2, and none forwards. Node 2
+// holds the group's one chunk; node 1 holds nothing. Both offer it to node 0, node 1 first: node 0
+// asks node 1, and node 2's offer finds the ask in flight. Node 1 answers nothing, and its promise
+// stays open. One window and RETRY_SLACK later the retry passes over node 1, outstanding, and asks
+// node 2, which serves; node 0 completes and sends its holding to both. Node 1 then asks node 0 on
+// the quiet network and is served. The retry armed by the second ask finds the chunk held. The
+// frames:
+//   - HAVE 5: the 2 offers, node 0's holding to nodes 1 and 2, and node 1's to node 0;
+//   - WANT 3: node 0's to node 1 and to node 2, and node 1's to node 0;
+//   - CHUNK 2.
+//
+// The rules used: 2 offers taken, 2 retries, 1 ask on the quiet network, 2 chunks served and 3
+// holdings taken. The clock ends at two windows and two RETRY_SLACKs.
+func TestMemNetRetry(t *testing.T) {
+	net := newMemNet(t, 3, []bool{false, false, false}, [][2]int{{0, 1}, {0, 2}})
+	net.askOnOffer, net.retry = true, true
+	chunks := net.payload(1)
+	net.nodes[2].hold(chunks[0])
+	var b Bits
+	b.Set(0)
+	net.send(1, 0, Have{Group: net.group, Bits: b, Offer: true})
+	net.send(2, 0, Have{Group: net.group, Bits: b, Offer: true})
+	net.settle()
+	n0 := net.nodes[0]
+	if s := n0.m.Lookup(net.group); s == nil || s.State != Complete || !n0.mine.Held(net.group, 0) {
+		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.mine, net.group))
+	}
+	if !net.nodes[1].mine.Held(net.group, 0) {
+		t.Fatalf("node 1 holds %v, want 0", heldBy(net.nodes[1].mine, net.group))
+	}
+	if a, b, c := net.nodes[2].served.Of(net.group, 0), net.nodes[1].served.Of(net.group, 0), n0.served.Of(net.group, 1); a != 1 || b != 0 || c != 1 {
+		t.Fatalf("node 2 served node 0 %d times, node 1 served it %d, node 0 served node 1 %d; want 1, 0, 1", a, b, c)
+	}
+	if len(n0.promised) != 0 || len(n0.offers) != 0 {
+		t.Fatalf("node 0 kept promises %v and offers %v after the chunk arrived", n0.promised, n0.offers)
+	}
+	if want := memNow.Add(2 * (memWindow + memRetrySlack)); !net.now.Equal(want) || len(net.timers) != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	}
+	for _, nd := range net.nodes {
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 2, KindWant: 3, KindHave: 5}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleOffered] != 2 || u[ruleRetry] != 2 || u[ruleAsk] != 1 || u[ruleServe] != 2 || u[rulePeerHas] != 3 {
+		t.Fatalf("offers taken %d, retries %d, asks on the quiet network %d, served %d, holdings taken %d; want 2, 2, 1, 2, 3",
+			u[ruleOffered], u[ruleRetry], u[ruleAsk], u[ruleServe], u[rulePeerHas])
 	}
 	net.logRules()
 }

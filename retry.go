@@ -1,0 +1,96 @@
+package seacast
+
+import "time"
+
+// The retry (seacast-lite.md §6.1's retry_offer, untried and least_recently_tried, as seacast.md
+// §4.3 carries them for every object type). One window after each ask of a chunk, the node looks
+// again: if the chunk is still missing and no ask of it is in flight, it asks the chunk's first
+// announcer it has not asked yet, or else the one it asked longest ago, passing over those parked,
+// tied or with an ask of it outstanding. The core decides whom to ask. The announcers' list and
+// order, the park, the ties, the promises, the last resort, the sends and the timers stay the
+// binding's.
+
+// RetryEnv is what retry_offer reads of the node and asks of it.
+type RetryEnv[P comparable] interface {
+	// Held says whether the node holds chunk i of g.
+	Held(g GroupID, i uint32) bool
+	// StopPull says whether g's pull has stopped (stop_pull, seacast-lite.md §6.2).
+	StopPull(g GroupID) bool
+	// Expired says whether g is past its active lifetime.
+	Expired(g GroupID) bool
+	// Announcers is announcers(a): the chunk's ordered list, in announcement order, then every
+	// other connected peer on the topic that offered it, in the node's own order (OwnOrder).
+	Announcers(g GroupID, i uint32) []P
+	// Parked says whether p is parked for g.
+	Parked(p P, g GroupID) bool
+	// Tied says whether p's copy of chunk i of g waits for its root (tied_to_root).
+	Tied(p P, g GroupID, i uint32) bool
+	// Outstanding says whether an ask of chunk i of g to p is promised or still queued.
+	Outstanding(p P, g GroupID, i uint32) bool
+	// LastResort is last_resort(a): every announcer is parked or tied.
+	LastResort(g GroupID, i uint32)
+	// RetryLater arms retry_offer again, IWANT_WINDOW + RETRY_SLACK from now: every announcer
+	// left has an ask outstanding.
+	RetryLater(g GroupID, i uint32)
+	// Ask is enqueue(p, IWANT([a]), urgent=False). As for every ask MayAsk allows, the binding
+	// arms the retry for it.
+	Ask(p P, g GroupID, i uint32)
+}
+
+// RetryOffer is retry_offer: chunk i of g, one window after an ask of it. It does nothing for a
+// chunk held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less
+// than window (IWANT_WINDOW) ago. Otherwise it passes over the announcers parked or tied (the
+// last resort when none is left) and those with an ask outstanding (a look again later when none
+// is left), asks the one Pick names if MayAsk allows, and returns it.
+func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window time.Duration) (pick P, ok bool) {
+	var none P
+	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
+		return none, false
+	}
+	if at, in := asks.at[chunkKey{g, i}]; in && now.Sub(at) < window {
+		return none, false
+	}
+	var cands []P
+	for _, q := range env.Announcers(g, i) {
+		if !env.Parked(q, g) && !env.Tied(q, g, i) {
+			cands = append(cands, q)
+		}
+	}
+	if len(cands) == 0 {
+		env.LastResort(g, i)
+		return none, false
+	}
+	var free []P
+	for _, q := range cands {
+		if !env.Outstanding(q, g, i) {
+			free = append(free, q)
+		}
+	}
+	if len(free) == 0 {
+		env.RetryLater(g, i)
+		return none, false
+	}
+	pick, _ = Pick(free, func(q P) (time.Time, bool) { return asks.Tried(g, i, q) })
+	if !asks.MayAsk(g, i, pick, now, window) {
+		return none, false
+	}
+	env.Ask(pick, g, i)
+	return pick, true
+}
+
+// Pick is untried, else least_recently_tried: the first of cands that tried says was not asked
+// yet, else the one asked longest ago, the first of those asked at the same instant. ok is false
+// for no cands.
+func Pick[P comparable](cands []P, tried func(P) (time.Time, bool)) (pick P, ok bool) {
+	var oldest time.Time
+	for _, q := range cands {
+		t, was := tried(q)
+		if !was {
+			return q, true
+		}
+		if !ok || t.Before(oldest) {
+			pick, ok, oldest = q, true, t
+		}
+	}
+	return pick, ok
+}

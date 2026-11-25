@@ -11,7 +11,7 @@ import (
 // (asked_at, tried), and decides which offered indices to ask of the offerer now. What it doesn't
 // hold yet stays the binding's: the offer table (offered, the ordered lists), the start delay's
 // deferred offers, stop-pull and the gate, the ties, the park and its last resort, the open asks
-// and promises, the IHAVE limits and the held-back asks, the retry, and the timers.
+// and promises, the IHAVE limits and the held-back asks, and the timers. The retry is retry.go's.
 
 // chunkKey names one chunk: an index of a group.
 type chunkKey struct {
