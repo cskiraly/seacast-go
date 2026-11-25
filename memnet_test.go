@@ -25,12 +25,14 @@ const (
 	ruleSourceStripe  memRule = "the source pushes chunk i to its link i mod degree, once"
 	ruleAccept        memRule = "a chunk not held that passes level 1 is stored, held, and checked for completion"
 	ruleHolding       memRule = "after each chunk accepted, the whole holding goes to every link, complete when the group is"
-	ruleForward       memRule = "a FORWARD node pushes an accepted chunk to every link but its sender whose holding lacks it and which it hasn't pushed it"
-	ruleForwardRel    memRule = "with the core's relations, a FORWARD node pushes an accepted chunk to each of its out-pushees but its sender whose holding lacks it and which it hasn't pushed it"
+	ruleForward       memRule = "a FORWARD node forwards an accepted chunk by the core's Forward, every link its pusher, every link wanting every index; this counts its pushes"
+	ruleForwardRel    memRule = "with the core's relations, the same over its out-pushees"
+	ruleOffer         memRule = "the core's Forward's offers go out as one-index offers, less what OfferBits drops"
+	ruleOffered       memRule = "an offer received is counted and otherwise ignored: the sender's holding, sent after each chunk it accepts, already names it"
 	rulePeerHas       memRule = "a holding received is ORed into the sender's peer_has, its flags too"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index once, of the first link whose holding has it"
 	ruleServe         memRule = "a WANT is answered with each index asked that the node holds, recorded as pushed"
-	ruleFault         memRule = "a chunk failing level 1, a holding failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
+	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
 
 type memNode struct {
@@ -69,6 +71,7 @@ type memNet struct {
 	order   [][2]int
 	group   GroupID
 	n, k    int
+	rNode   int // R_NODE, the forward's push budget
 	valid   map[uint32][]byte
 	frames  map[Kind]int
 	used    map[memRule]int
@@ -78,7 +81,7 @@ type memNet struct {
 }
 
 func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
-	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}}
+	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2}
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
 			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{},
@@ -136,6 +139,13 @@ func (net *memNet) deliver() bool {
 }
 
 func (n *memNode) env() memEnv { return memEnv{n} }
+
+// memPushChoice is the binding's choose_push: the peer's index as the tie-break, a draw that
+// always takes the first place left, and no guard.
+var memPushChoice = PushChoice[int]{
+	Rank: func(p int) uint64 { return uint64(p) }, // lint:ignore uintcast -- a node index.
+	Intn: func(int) int { return 0 },
+}
 
 func (n *memNode) holding(g GroupID) Have {
 	h := Have{Group: g, Complete: n.m.Lookup(g) != nil && n.m.Lookup(g).State == Complete}
@@ -204,22 +214,23 @@ func (n *memNode) onMessage(from int, m Message) {
 		if !n.forward {
 			return
 		}
-		targets, rule := n.links, ruleForward
+		pushers, rule := n.links, ruleForward
 		if n.net.relations { // the payload's one family and, at M = 1, its one colour
-			targets, rule = n.rel.OutPushees(m.Group.Type(), 0, 0), ruleForwardRel
+			pushers, rule = n.rel.OutPushees(m.Group.Type(), 0, 0), ruleForwardRel
 		}
-		for _, p := range targets {
-			if p == from {
-				continue
-			}
-			if h := n.peers.Of(p, m.Group); h != nil && h.Bits.Has(m.Index) {
-				continue
-			}
-			if e := n.pushed.Of(p, m.Group); e != nil && e.Bits.Has(m.Index) {
-				continue
-			}
+		push, offer := Forward(n.peers, n.pushed, m.Group, m.Index, from, pushers, n.net.rNode,
+			func(int) bool { return true }, memPushChoice)
+		for _, p := range push {
 			n.net.rule(rule)
 			n.push(p, m)
+		}
+		var one Bits
+		one.Set(m.Index)
+		for _, p := range offer {
+			if b := OfferBits(n.peers, n.pushed, p, m.Group, one, nil); len(b) > 0 {
+				n.net.rule(ruleOffer)
+				n.net.send(n.id, p, Have{Group: m.Group, Bits: b, Offer: true})
+			}
 		}
 	case Join:
 		n.rel.OnJoin(n.relEnv(), from, m)
@@ -228,11 +239,16 @@ func (n *memNode) onMessage(from int, m Message) {
 	case Prune:
 		n.rel.OnPrune(n.relEnv(), from, m)
 	case Have:
-		if m.Offer {
-			n.net.t.Fatalf("node %d: an offer, which no rule here sends", n.id)
-		}
 		if !ValidHave(m, n.net.n) {
-			n.fault(from, FaultInvalidHolding)
+			f := FaultInvalidHolding
+			if m.Offer {
+				f = FaultInvalidOffer
+			}
+			n.fault(from, f)
+			return
+		}
+		if m.Offer {
+			n.net.rule(ruleOffered)
 			return
 		}
 		n.net.rule(rulePeerHas)
@@ -458,7 +474,7 @@ func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding supplied, with their uses:")
 	for _, r := range []memRule{ruleSourceHolding, ruleSourceStripe, ruleAccept, ruleHolding, ruleForward,
-		ruleForwardRel, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
+		ruleForwardRel, ruleOffer, ruleOffered, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
 }
@@ -589,6 +605,51 @@ func TestMemNetFaults(t *testing.T) {
 	}
 	if net.used[ruleFault] != 3 || net.used[ruleServe] != 1 {
 		t.Fatalf("faults %d, served %d; want 3 and 1", net.used[ruleFault], net.used[ruleServe])
+	}
+	net.logRules()
+}
+
+// TestMemNetBudget runs the core's forward where the push budget is short. Node 0 publishes 4
+// chunks to node 1, its one link. Node 1 has links to 0, 2, 3 and 4. R_NODE is 2, and node 0's
+// holding names every chunk, so node 1 pushes each chunk to one of 2, 3 and 4 and offers it to the
+// other two. Its choice, with the binding's tie-break (the larger index first) and its draw (the
+// first place left), goes by what each is known to hold, which is what node 1 pushed it:
+//   - chunk 0: none holds anything, so 4;
+//   - chunk 1: 4 holds 1, so 3 or 2, and 3 by the tie-break;
+//   - chunk 2: 2 holds none, so 2;
+//   - chunk 3: each holds 1, so 4.
+//
+// Nodes 2, 3 and 4 push nothing on: node 1 holds every chunk they get. Then each asks node 1 once
+// for what it misses, and node 1 serves 3 to node 2, 3 to node 3 and 2 to node 4. The frames:
+//   - CHUNK 16: the source's 4, node 1's 4 pushes, and 8 served;
+//   - HAVE 37: the source's holding; node 1's holding to its 4 links after each of its 4 chunks;
+//     node 1's 8 offers; and the holding of nodes 2, 3 and 4 to node 1 after each of the 12 chunks
+//     they accept;
+//   - WANT 3.
+func TestMemNetBudget(t *testing.T) {
+	net := newMemNet(t, 5, []bool{true, true, true, true, true}, [][2]int{{0, 1}, {1, 2}, {1, 3}, {1, 4}})
+	net.run(net.payload(4))
+	net.complete()
+	for p, want := range map[int][]uint32{2: {2}, 3: {1}, 4: {0, 3}} {
+		var got []uint32 // node 1's pushes to p that p didn't ask for
+		asked := net.nodes[p].asked[net.group]
+		if e := net.nodes[1].pushed.Of(p, net.group); e != nil {
+			for _, i := range e.Bits.Indices() {
+				if asked == nil || !asked.Has(i) {
+					got = append(got, i)
+				}
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("node 1 pushed node %d %v unasked, want %v", p, got, want)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 16, KindHave: 37, KindWant: 3}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	if net.used[ruleForward] != 4 || net.used[ruleOffer] != 8 || net.used[ruleOffered] != 8 || net.used[ruleAsk] != 3 || net.used[ruleServe] != 8 {
+		t.Fatalf("pushes %d, offers %d sent and %d received, asks %d, served %d; want 4, 8, 8, 3, 8",
+			net.used[ruleForward], net.used[ruleOffer], net.used[ruleOffered], net.used[ruleAsk], net.used[ruleServe])
 	}
 	net.logRules()
 }

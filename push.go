@@ -1,0 +1,182 @@
+package seacast
+
+import (
+	"cmp"
+	"slices"
+	"time"
+)
+
+// Forwarding (seacast.md §4.4, over seacast-lite.md §5.2 and §5.3): a forwarding node pushes each
+// chunk it accepts to at most a budget of the peers in the chunk's push relation that don't hold
+// it, chosen furthest behind first, and offers it to the others. Writing the pushes and the offers,
+// and noting each push, is the binding's.
+
+// PushChoice is what choose_push reads besides the peers' holdings and the node's pushes.
+type PushChoice[P cmp.Ordered] struct {
+	// Rank is the tie-break: a hash of the chunk's id and the peer, finalised. Larger goes first,
+	// then the larger peer.
+	Rank func(p P) uint64
+	// Intn draws an int in [0, n) for the lower-half draw.
+	Intn func(n int) int
+	// Now, GuardGrace and GuardPushes are the proof guard's: a peer we chose to push at least
+	// GuardPushes chunks of the group (R_NODE), the first more than GuardGrace (GUARD_GRACE)
+	// before Now, and that has said nothing of the group, ranks last. A zero GuardGrace is no guard.
+	Now         time.Time
+	GuardGrace  time.Duration
+	GuardPushes int
+	// Demoted, when set, hears the first time the guard demotes each peer for the group.
+	Demoted func(p P)
+}
+
+// Known is what choose_push counts of p for g: the chunks p told us it holds and those we chose to
+// push it, as one union.
+func Known[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID) int {
+	var u Bits
+	if e := peers.Of(p, g); e != nil {
+		u.Or(e.Bits)
+	}
+	if e := pushed.Of(p, g); e != nil {
+		u.Or(e.Bits)
+	}
+	return u.Count()
+}
+
+// GuardFails is guard_fails: the proof guard demotes p for g. The first demotion of the pair is
+// marked on the push record and told to c.Demoted.
+func GuardFails[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID, c PushChoice[P]) bool {
+	if c.GuardGrace <= 0 {
+		return false
+	}
+	e := pushed.Of(p, g)
+	if e == nil || e.Bits.Count() < c.GuardPushes || c.Now.Sub(e.First) <= c.GuardGrace {
+		return false
+	}
+	if peers.Of(p, g) != nil {
+		return false // anything from p for g is the proof
+	}
+	if !e.Demoted {
+		e.Demoted = true
+		if c.Demoted != nil {
+			c.Demoted(p)
+		}
+	}
+	return true
+}
+
+// RankPush is choose_push's ranking of cands for g: the peers the guard demotes last, the others
+// by Known, fewest first, ties by Rank, larger first, then the larger peer. It returns the order,
+// and each candidate's count and demotion.
+func RankPush[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, cands []P, c PushChoice[P]) ([]P, map[P]int, map[P]bool) {
+	known := make(map[P]int, len(cands))
+	demoted := make(map[P]bool, len(cands))
+	for _, p := range cands {
+		known[p] = Known(peers, pushed, p, g)
+		demoted[p] = GuardFails(peers, pushed, p, g, c)
+	}
+	order := slices.Clone(cands)
+	slices.SortFunc(order, func(a, b P) int {
+		if da, db := demoted[a], demoted[b]; da != db {
+			if da {
+				return 1
+			}
+			return -1
+		}
+		if ka, kb := known[a], known[b]; ka != kb {
+			return cmp.Compare(ka, kb)
+		}
+		return cmp.Or(cmp.Compare(c.Rank(b), c.Rank(a)), cmp.Compare(b, a))
+	})
+	return order, known, demoted
+}
+
+// ChoosePush is choose_push (seacast-lite.md §5.3, card 16's safer form): cands in the order the
+// node takes them, its first budget pushed and the rest offered. When the budget covers them all
+// they come back as given. Otherwise they are ranked (RankPush); away from the source the first
+// places are then drawn at random among the peers not demoted whose count is at or below their
+// median, the rest following in rank order. At the source the ranking is the order.
+func ChoosePush[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, cands []P, budget int, atSource bool, c PushChoice[P]) []P {
+	if budget >= len(cands) {
+		return cands
+	}
+	order, known, demoted := RankPush(peers, pushed, g, cands, c)
+	if atSource {
+		return order
+	}
+	return lowerHalf(order, known, demoted, budget, c.Intn)
+}
+
+// lowerHalf is the draw: k = min(budget, pool) places, each drawn uniformly from what is left of
+// the pool, the rest of order behind them in its own order.
+func lowerHalf[P cmp.Ordered](order []P, known map[P]int, demoted map[P]bool, budget int, intn func(int) int) []P {
+	fast := 0
+	for fast < len(order) && !demoted[order[fast]] {
+		fast++
+	}
+	if fast == 0 || budget <= 0 {
+		return order
+	}
+	median := known[order[(fast-1)/2]]
+	e := 0
+	for e < fast && known[order[e]] <= median {
+		e++
+	}
+	pool := slices.Clone(order[:e])
+	k := min(budget, len(pool))
+	chosen := make(map[P]bool, k)
+	out := make([]P, 0, len(order))
+	for i := range k {
+		j := i + intn(len(pool)-i)
+		pool[i], pool[j] = pool[j], pool[i]
+		chosen[pool[i]] = true
+		out = append(out, pool[i])
+	}
+	for _, p := range order {
+		if !chosen[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// Forward is §4.4's forward of chunk i of g at a node whose duty on g is FORWARD. pushers is the
+// push relation for the chunk's colour; from is the peer the chunk came from; wants says whether
+// a peer's interest has i. Each pusher known to hold i takes one from rNode (R_NODE; 0 for a type
+// that only offers); the candidates are the other pushers but from that want i and are not
+// complete. It returns the candidates to push, in order, and those to offer instead.
+func Forward[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool, c PushChoice[P]) (push, offer []P) {
+	holding := 0
+	var cands []P
+	for _, q := range pushers {
+		h := peers.Of(q, g)
+		switch {
+		case h != nil && h.Bits.Has(i):
+			holding++
+		case q == from || !wants(q) || h != nil && h.Complete:
+		default:
+			cands = append(cands, q)
+		}
+	}
+	budget := max(0, rNode-holding)
+	order := ChoosePush(peers, pushed, g, cands, budget, false, c)
+	n := min(budget, len(order))
+	return order[:n], order[n:]
+}
+
+// OfferBits is what announce offers p of bits in g: not what we chose to push it, not what it
+// holds, and within its interest (nil: all). An empty result is not sent.
+func OfferBits[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID, bits Bits, interest *Bits) Bits {
+	var b Bits
+	for _, i := range bits.Indices() {
+		if e := pushed.Of(p, g); e != nil && e.Bits.Has(i) {
+			continue
+		}
+		if h := peers.Of(p, g); h != nil && h.Bits.Has(i) {
+			continue
+		}
+		if interest != nil && !interest.Has(i) {
+			continue
+		}
+		b.Set(i)
+	}
+	return b
+}
