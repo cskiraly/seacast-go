@@ -15,14 +15,60 @@ func (b Bits) Has(i uint32) bool {
 	return n < len(b) && b[n]&(1<<(i%8)) != 0
 }
 
-// Set sets index i, growing b as needed.
+// Set sets index i, growing b as needed. An index past MaxHaveBytes's bound is ignored rather than
+// grown into.
 func (b *Bits) Set(i uint32) {
+	if i >= MaxHaveBytes*8 {
+		return
+	}
 	n := int(i / 8)
 	for len(*b) <= n {
 		*b = append(*b, 0)
 	}
 	(*b)[n] |= 1 << (i % 8)
 }
+
+// Clear clears index i; an index past the stored bytes is already clear.
+func (b *Bits) Clear(i uint32) {
+	if n := int(i / 8); n < len(*b) {
+		(*b)[n] &^= 1 << (i % 8)
+	}
+}
+
+// Or folds an encoded bitmap into b and returns the indices that were clear before, in order.
+func (b *Bits) Or(enc []byte) []uint32 {
+	var newly []uint32
+	for len(*b) < len(enc) {
+		*b = append(*b, 0)
+	}
+	for i, x := range enc {
+		if flipped := x &^ (*b)[i]; flipped != 0 {
+			for bit := uint32(0); bit < 8; bit++ {
+				if flipped&(1<<bit) != 0 {
+					newly = append(newly, uint32(i)*8+bit) // lint:ignore uintcast -- i < MaxHaveBytes.
+				}
+			}
+		}
+		(*b)[i] |= x
+	}
+	return newly
+}
+
+// AndNot is a copy of b with other's indices cleared; a nil other clears nothing.
+func (b *Bits) AndNot(other *Bits) *Bits {
+	out := append(Bits(nil), (*b)...)
+	if other != nil {
+		for i := range out {
+			if i < len(*other) {
+				out[i] &^= (*other)[i]
+			}
+		}
+	}
+	return &out
+}
+
+// Bytes is the wire form, b without its trailing zero bytes (Trim), as a byte slice.
+func (b Bits) Bytes() []byte { return b.Trim() }
 
 // Count is the number of indices set.
 func (b Bits) Count() int {

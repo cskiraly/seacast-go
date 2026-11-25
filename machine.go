@@ -13,9 +13,10 @@ import (
 // (reconsider). A decode carries a token, so a result for an earlier one is stale; a failed decode
 // leaves the group INVALID.
 //
-// The machine owns each group's state and its transitions. What it reads (the node's holdings and
-// interest, the type's parameters, the clock) and what it does (drop asks, close promises, send the
-// holding, start the decode) go through Env, which the binding gives on each call. The machine is
+// The machine owns each group's state and its transitions, and reads the node's holdings
+// (Holdings). What else it reads (the node's interest, the type's parameters, the clock) and what
+// it does (drop asks, close promises, send the holding, start the decode) go through Env, which the
+// binding gives on each call. The machine is
 // single-threaded: every call, and every timer's return, comes on one goroutine.
 
 // GroupState is a group's place in the machine.
@@ -74,11 +75,12 @@ type Env interface {
 	// Known says whether the binding knows g's object type; a later duty of an unknown one does
 	// nothing more.
 	Known(g GroupID) bool
-	// Satisfied is interest_satisfied(g) for the node's own interest; false for no interest.
-	Satisfied(g GroupID) bool
-	// Whole says whether the node holds every index of g.
-	Whole(g GroupID) bool
-	// Threshold is K, the count a decode needs.
+	// Holdings is the node's holdings.
+	Holdings() Holdings
+	// Interest is the node's own interest in g; nil or empty for none.
+	Interest(g GroupID) *Bits
+	// IndexCount is g's number of indices, and Threshold K, the count a decode needs.
+	IndexCount(g GroupID) int
 	Threshold(g GroupID) int
 	// DecodeAtK says whether the node decodes g as soon as it completes.
 	DecodeAtK(g GroupID) bool
@@ -154,7 +156,7 @@ func (m *Machine[E]) All() iter.Seq2[GroupID, *Group[E]] {
 // decodes at once or arms its later duty. The holding the binding sends next carries the claims.
 func (m *Machine[E]) CheckCompletion(env Env, g GroupID) {
 	s := m.Group(g)
-	if s.State != Collecting || !env.Satisfied(g) {
+	if s.State != Collecting || !env.Holdings().InterestSatisfied(g, env.Interest(g), env.IndexCount(g), env.Threshold(g)) {
 		return
 	}
 	s.StopPull = true
@@ -202,7 +204,7 @@ func (m *Machine[E]) Reconsider(env Env, g GroupID, at time.Time) {
 		return
 	}
 	env.JudgeProbe(g)
-	if env.Whole(g) {
+	if h := env.Holdings()[g]; h != nil && h.Bits.Count() >= env.IndexCount(g) {
 		env.Event(g, EvDutyCancelled)
 		return
 	}

@@ -11,9 +11,10 @@ import (
 type fakeEnv struct {
 	now       time.Time
 	known     bool
-	satisfied bool
-	whole     bool
+	n         int // the group's index count
 	threshold int
+	holdings  Holdings
+	interest  *Bits
 	atK       bool
 	later     time.Duration // 0: the type sets none
 	knownAt   time.Time     // zero: not recorded
@@ -32,8 +33,9 @@ func (e *fakeEnv) Event(_ GroupID, ev Event) {
 	e.log = append(e.log, [...]string{"completed", "armed", "cancelled", "late", "started", "stale", "failed", "done"}[ev])
 }
 func (e *fakeEnv) Known(GroupID) bool     { return e.known }
-func (e *fakeEnv) Satisfied(GroupID) bool { return e.satisfied }
-func (e *fakeEnv) Whole(GroupID) bool     { return e.whole }
+func (e *fakeEnv) Holdings() Holdings     { return e.holdings }
+func (e *fakeEnv) Interest(GroupID) *Bits { return e.interest }
+func (e *fakeEnv) IndexCount(GroupID) int { return e.n }
 func (e *fakeEnv) Threshold(GroupID) int  { return e.threshold }
 func (e *fakeEnv) DecodeAtK(GroupID) bool { return e.atK }
 func (e *fakeEnv) DecodeLater(GroupID) (time.Duration, bool) {
@@ -58,6 +60,33 @@ func (e *fakeEnv) SettleByClaims(GroupID) bool {
 	return e.settle
 }
 
+// hold makes the node hold g's first count indices.
+func (e *fakeEnv) hold(g GroupID, count int) {
+	var b Bits
+	for i := range count {
+		b.Set(uint32(i)) // lint:ignore uintcast -- a small index.
+	}
+	e.holdings[g] = &Holding{Bits: b}
+}
+
+// complete makes g complete for the node: an interest of every index, K = 2 of 4, both held.
+func (e *fakeEnv) complete(g GroupID) {
+	e.n, e.threshold = 4, 2
+	e.interest = new(Bits)
+	for i := range uint32(4) {
+		e.interest.Set(i)
+	}
+	e.hold(g, 2)
+}
+
+func env(e fakeEnv) *fakeEnv {
+	e.holdings = Holdings{}
+	if e.n == 0 {
+		e.n = 4
+	}
+	return &e
+}
+
 func (e *fakeEnv) expect(t *testing.T, what string, want ...string) {
 	t.Helper()
 	if !slices.Equal(e.log, want) {
@@ -75,7 +104,7 @@ func TestMachine(t *testing.T) {
 	g := NewGroupID(TypePayload, key, 0)
 
 	t.Run("interest not satisfied: nothing", func(t *testing.T) {
-		m, e := NewMachine[int](), &fakeEnv{now: t0}
+		m, e := NewMachine[int](), env(fakeEnv{now: t0})
 		m.CheckCompletion(e, g)
 		e.expect(t, "unsatisfied")
 		if s := m.Lookup(g); s == nil || s.State != Collecting || s.StopPull {
@@ -84,7 +113,8 @@ func TestMachine(t *testing.T) {
 	})
 
 	t.Run("decode at K", func(t *testing.T) {
-		m, e := NewMachine[int](), &fakeEnv{now: t0, satisfied: true, atK: true, decodes: true, held: 5}
+		m, e := NewMachine[int](), env(fakeEnv{now: t0, atK: true, decodes: true, held: 5})
+		e.complete(g)
 		m.CheckCompletion(e, g)
 		e.expect(t, "at K", "completed", "drop asks", "close promises", "started", "decode op 1")
 		s := m.Lookup(g)
@@ -96,30 +126,34 @@ func TestMachine(t *testing.T) {
 	})
 
 	t.Run("later duty from known_at, then from now", func(t *testing.T) {
-		m, e := NewMachine[int](), &fakeEnv{now: t0, satisfied: true, later: 2 * time.Second, knownAt: t0.Add(-500 * time.Millisecond)}
+		m, e := NewMachine[int](), env(fakeEnv{now: t0, later: 2 * time.Second, knownAt: t0.Add(-500 * time.Millisecond)})
+		e.complete(g)
 		m.CheckCompletion(e, g)
 		e.expect(t, "from known_at", "completed", "drop asks", "armed", "after 1.5s at 1.5s", "close promises")
 		if s := m.Lookup(g); s.State != Complete || !s.ReconsiderAt.Equal(t0.Add(1500*time.Millisecond)) {
 			t.Fatalf("group %+v", s)
 		}
-		m2, e2 := NewMachine[int](), &fakeEnv{now: t0, satisfied: true, later: 2 * time.Second}
+		m2, e2 := NewMachine[int](), env(fakeEnv{now: t0, later: 2 * time.Second})
+		e2.complete(g)
 		m2.CheckCompletion(e2, g)
 		e2.expect(t, "from now", "completed", "drop asks", "armed", "after 2s at 2s", "close promises")
-		m3, e3 := NewMachine[int](), &fakeEnv{now: t0, satisfied: true, later: time.Second, knownAt: t0.Add(-5 * time.Second)}
+		m3, e3 := NewMachine[int](), env(fakeEnv{now: t0, later: time.Second, knownAt: t0.Add(-5 * time.Second)})
+		e3.complete(g)
 		m3.CheckCompletion(e3, g)
 		e3.expect(t, "past", "completed", "drop asks", "armed", "after 0s at -4s", "close promises")
 	})
 
 	armed := func(e *fakeEnv) (*Machine[int], time.Time) {
 		m := NewMachine[int]()
-		e.satisfied, e.later = true, 2*time.Second
+		e.complete(g)
+		e.later = 2 * time.Second
 		m.CheckCompletion(e, g)
 		e.log = nil
 		return m, m.Lookup(g).ReconsiderAt
 	}
 
 	t.Run("later duty: stale, unknown, whole, settled, late decode", func(t *testing.T) {
-		e := &fakeEnv{now: t0, known: true}
+		e := env(fakeEnv{now: t0, known: true})
 		m, at := armed(e)
 		m.Reconsider(e, g, at.Add(time.Millisecond))
 		e.expect(t, "another instant")
@@ -127,7 +161,7 @@ func TestMachine(t *testing.T) {
 			t.Fatal("a stale timer disarmed the duty")
 		}
 
-		e = &fakeEnv{now: t0}
+		e = env(fakeEnv{now: t0})
 		m, at = armed(e)
 		m.Timer(e, Timer{Group: g, At: at})
 		e.expect(t, "unknown type")
@@ -135,12 +169,13 @@ func TestMachine(t *testing.T) {
 			t.Fatalf("group %+v, want disarmed and COMPLETE", s)
 		}
 
-		e = &fakeEnv{now: t0, known: true, whole: true}
+		e = env(fakeEnv{now: t0, known: true})
 		m, at = armed(e)
+		e.hold(g, 4)
 		m.Reconsider(e, g, at)
 		e.expect(t, "whole", "judge", "cancelled")
 
-		e = &fakeEnv{now: t0, known: true, settle: true}
+		e = env(fakeEnv{now: t0, known: true, settle: true})
 		m, at = armed(e)
 		m.Reconsider(e, g, at)
 		e.expect(t, "settled", "judge", "claims")
@@ -148,7 +183,7 @@ func TestMachine(t *testing.T) {
 			t.Fatal("settled by the claims, yet not COMPLETE")
 		}
 
-		e = &fakeEnv{now: t0, known: true, decodes: true, held: 3}
+		e = env(fakeEnv{now: t0, known: true, decodes: true, held: 3})
 		m, at = armed(e)
 		m.Reconsider(e, g, at)
 		e.expect(t, "late", "judge", "claims", "late", "holding", "started", "decode op 1")
@@ -160,7 +195,8 @@ func TestMachine(t *testing.T) {
 	})
 
 	t.Run("a type without a decode keeps its token", func(t *testing.T) {
-		m, e := NewMachine[int](), &fakeEnv{now: t0, satisfied: true, atK: true}
+		m, e := NewMachine[int](), env(fakeEnv{now: t0, atK: true})
+		e.complete(g)
 		m.CheckCompletion(e, g)
 		e.expect(t, "no decode", "completed", "drop asks", "close promises", "started")
 		if s := m.Lookup(g); s.DecodeOp != 0 || s.State != Decoding {
@@ -170,15 +206,18 @@ func TestMachine(t *testing.T) {
 
 	decoding := func(e *fakeEnv) *Machine[int] {
 		m := NewMachine[int]()
-		e.satisfied, e.atK, e.decodes = true, true, true
+		th := e.threshold
+		e.complete(g)
+		e.atK, e.decodes = true, true
 		m.CheckCompletion(e, g)
+		e.threshold = th // the decode's own K, for DecodedOK
 		m.Group(g).Ext = 7
 		e.log = nil
 		return m
 	}
 
 	t.Run("decode results", func(t *testing.T) {
-		e := &fakeEnv{now: t0, held: 4, threshold: 4}
+		e := env(fakeEnv{now: t0, held: 4, threshold: 4})
 		m := decoding(e)
 		if m.Decoded(e, g, 2, true) {
 			t.Fatal("another decode's result installed")
@@ -207,13 +246,13 @@ func TestMachine(t *testing.T) {
 		}
 		e.expect(t, "after install", "stale")
 
-		e = &fakeEnv{now: t0, held: 3, threshold: 4}
+		e = env(fakeEnv{now: t0, held: 3, threshold: 4})
 		m = decoding(e)
 		if !m.Decoded(e, g, 1, true) || m.Lookup(g).DecodedOK {
 			t.Fatal("a decode from 3 held, K 4, marked DecodedOK")
 		}
 
-		e = &fakeEnv{now: t0}
+		e = env(fakeEnv{now: t0})
 		m = decoding(e)
 		if m.Decoded(e, g, 1, false) {
 			t.Fatal("a failed decode installed")
