@@ -30,6 +30,7 @@ const (
 	rulePeerHas       memRule = "a holding received is ORed into the sender's peer_has, its flags too"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index once, of the first link whose holding has it"
 	ruleServe         memRule = "a WANT is answered with each index asked that the node holds, recorded as pushed"
+	ruleFault         memRule = "a chunk failing level 1, a holding failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
 
 type memNode struct {
@@ -45,6 +46,18 @@ type memNode struct {
 	rel     *Relations[int]
 	net     *memNet
 	events  []Event
+	faults  []memFault // what the node's score would be told, in order
+}
+
+// memFault is one Fault against a peer.
+type memFault struct {
+	from int
+	f    Fault
+}
+
+func (n *memNode) fault(p int, f Fault) {
+	n.net.rule(ruleFault)
+	n.faults = append(n.faults, memFault{p, f})
 }
 
 // memNet is the nodes, their streams (from, to) and the group's level 1: the chunks the source
@@ -181,7 +194,8 @@ func (n *memNode) onMessage(from int, m Message) {
 			return
 		}
 		if want, ok := n.net.valid[m.Index]; !ok || m.Group != n.net.group || !bytes.Equal(m.Data, want) {
-			n.net.t.Fatalf("node %d: chunk %d from %d fails level 1", n.id, m.Index, from)
+			n.fault(from, FaultChunkRejected)
+			return
 		}
 		n.net.rule(ruleAccept)
 		n.hold(m)
@@ -217,6 +231,10 @@ func (n *memNode) onMessage(from int, m Message) {
 		if m.Offer {
 			n.net.t.Fatalf("node %d: an offer, which no rule here sends", n.id)
 		}
+		if !ValidHave(m, n.net.n) {
+			n.fault(from, FaultInvalidHolding)
+			return
+		}
 		n.net.rule(rulePeerHas)
 		e := n.peers.Entry(from, m.Group)
 		e.Bits.Or(m.Bits)
@@ -224,6 +242,10 @@ func (n *memNode) onMessage(from int, m Message) {
 		e.Complete = e.Complete || m.Complete
 	case Want:
 		for _, i := range m.Bits.Indices() {
+			if h := n.peers.Of(from, m.Group); h != nil && h.Bits.Has(i) {
+				n.fault(from, FaultAskedClaimed)
+				continue
+			}
 			if c, ok := n.store[m.Group][i]; ok {
 				n.net.rule(ruleServe)
 				n.push(from, c)
@@ -409,8 +431,8 @@ func (net *memNet) run(chunks []Chunk) {
 	}
 }
 
-// complete checks that every node is COMPLETE, once, holding every chunk, and knows every link
-// complete.
+// complete checks that every node is COMPLETE, once, holding every chunk, knows every link
+// complete, and has no fault against any peer.
 func (net *memNet) complete() {
 	t := net.t
 	for _, nd := range net.nodes {
@@ -420,6 +442,9 @@ func (net *memNet) complete() {
 		}
 		if !slices.Equal(nd.events, []Event{EvCompleted}) {
 			t.Fatalf("node %d: events %v, want one completion", nd.id, nd.events)
+		}
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 		for _, p := range nd.links {
 			if h := nd.peers.Of(p, net.group); h == nil || !h.Complete || h.Bits.Count() != net.n {
@@ -433,7 +458,7 @@ func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding supplied, with their uses:")
 	for _, r := range []memRule{ruleSourceHolding, ruleSourceStripe, ruleAccept, ruleHolding, ruleForward,
-		ruleForwardRel, rulePeerHas, ruleAsk, ruleServe} {
+		ruleForwardRel, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
 }
@@ -504,6 +529,66 @@ func TestMemNetRelations(t *testing.T) {
 	if net.used[ruleForwardRel] != 16 || net.used[ruleForward] != 0 || net.used[ruleAsk] != 0 {
 		t.Fatalf("forwarded %d along the relations and %d to links, asked %d; want 16, 0, 0",
 			net.used[ruleForwardRel], net.used[ruleForward], net.used[ruleAsk])
+	}
+	net.logRules()
+}
+
+// TestMemNetFaults runs the in-memory binding's three penalise points and some of the spec's
+// unpenalised cases. Two nodes, both FORWARD, share one link. The group has 8 indices and nobody
+// publishes it. Node 0 holds chunk 5, put there directly. Frames are written on the streams by
+// hand. From node 0 to node 1: chunk 3 with forged data (§4.2: rejected, a fault), a holding of
+// index 8 (§4.3: past the count, a fault), and a holding of index 7 (valid). From node 1 to node
+// 0: a holding of index 2, then a WANT of indices 2, 5 and 9. Index 2 is in the asker's own
+// holding (§4.5: a fault, not served). Index 5 is served. Index 9 is past the count, so it is
+// ignored without a fault. Then a JOIN for the column type, which neither runs, and a GRAFT on a
+// link that hasn't joined the payload (§4.1: both ignored, no fault). Node 1 accepts chunk 5 and
+// sends its holding back. The frames: CHUNK 2, HAVE 4, WANT 1, JOIN 1, GRAFT 1.
+func TestMemNetFaults(t *testing.T) {
+	net := newMemNet(t, 2, []bool{true, true}, [][2]int{{0, 1}})
+	chunks := net.payload(8)
+	g := net.group
+	n0, n1 := net.nodes[0], net.nodes[1]
+	n0.hold(chunks[5])
+	forged := chunks[3]
+	forged.Data = []byte("forged")
+	net.send(0, 1, forged)
+	net.send(0, 1, Have{Group: g, Bits: Bits{0, 1}}) // index 8
+	net.send(0, 1, Have{Group: g, Bits: Bits{0x80}}) // index 7
+	net.send(1, 0, Have{Group: g, Bits: Bits{0x04}}) // index 2
+	var asks Bits
+	for _, i := range []uint32{2, 5, 9} {
+		asks.Set(i)
+	}
+	net.send(1, 0, Want{Group: g, Bits: asks})
+	net.send(1, 0, n1.relEnv().OurJoin(TypeColumn))
+	net.send(1, 0, Graft{ObjectType: TypePayload, Direction: DirectionOut})
+	net.deliver()
+
+	if want := []memFault{{0, FaultChunkRejected}, {0, FaultInvalidHolding}}; !slices.Equal(n1.faults, want) {
+		t.Fatalf("node 1's faults %v, want %v", n1.faults, want)
+	}
+	if want := []memFault{{1, FaultAskedClaimed}}; !slices.Equal(n0.faults, want) {
+		t.Fatalf("node 0's faults %v, want %v", n0.faults, want)
+	}
+	if got := n1.mine[g].Bits.Indices(); !slices.Equal(got, []uint32{5}) {
+		t.Fatalf("node 1 holds %v, want 5 only", got)
+	}
+	if got := n1.peers.Of(0, g).Bits.Indices(); !slices.Equal(got, []uint32{7}) {
+		t.Fatalf("node 1's record of node 0: %v, want 7", got)
+	}
+	if got := n0.peers.Of(1, g).Bits.Indices(); !slices.Equal(got, []uint32{2, 5}) {
+		t.Fatalf("node 0's record of node 1: %v, want 2 and 5", got)
+	}
+	for _, nd := range net.nodes {
+		if l := nd.rel.Links(TypePayload); len(l) != 0 || nd.rel.Joined(1-nd.id, TypeColumn) {
+			t.Fatalf("node %d joined something: payload links %v", nd.id, l)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 2, KindHave: 4, KindWant: 1, KindJoin: 1, KindGraft: 1}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	if net.used[ruleFault] != 3 || net.used[ruleServe] != 1 {
+		t.Fatalf("faults %d, served %d; want 3 and 1", net.used[ruleFault], net.used[ruleServe])
 	}
 	net.logRules()
 }
