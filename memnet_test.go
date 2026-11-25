@@ -1,0 +1,356 @@
+package seacast
+
+import (
+	"bufio"
+	"bytes"
+	"fmt"
+	"maps"
+	"slices"
+	"testing"
+	"time"
+)
+
+// An in-memory binding, for tests: nodes in one process, each link two in-memory streams that
+// carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
+// peers' holdings, the pushes), the group machine and the encoding. The core has no rules yet for
+// whom a node pushes, when it sends its holding, or whom it asks, so this binding supplies the
+// simplest ones itself, each named below as memRule. They are the list of what a core node has
+// still to take over before a binding can be this thin.
+
+// memRule names a rule this binding supplies because the core doesn't have it yet.
+type memRule string
+
+const (
+	ruleSourceHolding memRule = "the source sends its whole holding to every link before any chunk"
+	ruleSourceStripe  memRule = "the source pushes chunk i to its link i mod degree, once"
+	ruleAccept        memRule = "a chunk not held that passes level 1 is stored, held, and checked for completion"
+	ruleHolding       memRule = "after each chunk accepted, the whole holding goes to every link, complete when the group is"
+	ruleForward       memRule = "a FORWARD node pushes an accepted chunk to every link but its sender whose holding lacks it and which it hasn't pushed it"
+	rulePeerHas       memRule = "a holding received is ORed into the sender's peer_has, its flags too"
+	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index once, of the first link whose holding has it"
+	ruleServe         memRule = "a WANT is answered with each index asked that the node holds, recorded as pushed"
+)
+
+type memNode struct {
+	id      int
+	forward bool
+	links   []int
+	mine    Holdings
+	peers   PeerHoldings[int]
+	pushed  Pushes[int]
+	asked   map[GroupID]*Bits
+	store   map[GroupID]map[uint32]Chunk
+	m       *Machine[struct{}]
+	net     *memNet
+	events  []Event
+}
+
+// memNet is the nodes, their streams (from, to) and the group's level 1: the chunks the source
+// published, against which a chunk is checked, as a commitment would check it.
+type memNet struct {
+	t       *testing.T
+	nodes   []*memNode
+	streams map[[2]int]*bytes.Buffer
+	order   [][2]int
+	group   GroupID
+	n, k    int
+	valid   map[uint32][]byte
+	frames  map[Kind]int
+	used    map[memRule]int
+}
+
+func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
+	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}}
+	for i := range n {
+		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
+			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{},
+			m: NewMachine[struct{}](), net: net})
+	}
+	for _, l := range links {
+		for _, d := range [][2]int{l, {l[1], l[0]}} {
+			net.streams[d] = &bytes.Buffer{}
+			net.order = append(net.order, d)
+			net.nodes[d[0]].links = append(net.nodes[d[0]].links, d[1])
+		}
+	}
+	return net
+}
+
+func (net *memNet) rule(r memRule) { net.used[r]++ }
+
+// send writes m's frame on the stream from a to b.
+func (net *memNet) send(a, b int, m Message) {
+	f, err := AppendFrame(nil, m)
+	if err != nil {
+		net.t.Fatalf("node %d to %d: %v", a, b, err)
+	}
+	net.streams[[2]int{a, b}].Write(f)
+}
+
+// deliver reads one frame from each non-empty stream in turn, until none has one. It says whether
+// any frame moved.
+func (net *memNet) deliver() bool {
+	moved := false
+	for progress := true; progress; {
+		progress = false
+		for _, d := range net.order {
+			s := net.streams[d]
+			if s.Len() == 0 {
+				continue
+			}
+			br := bytes.NewReader(s.Bytes())
+			r := bufio.NewReader(br)
+			k, body, err := ReadFrame(r)
+			if err != nil {
+				net.t.Fatalf("stream %d to %d: %v", d[0], d[1], err)
+			}
+			s.Next(s.Len() - br.Len() - r.Buffered()) // the one frame read
+			net.frames[k]++
+			m, err := DecodeBody(k, body)
+			if err != nil {
+				net.t.Fatalf("stream %d to %d, kind %#x: %v", d[0], d[1], k, err)
+			}
+			net.nodes[d[1]].onMessage(d[0], m)
+			progress, moved = true, true
+		}
+	}
+	return moved
+}
+
+func (n *memNode) env() memEnv { return memEnv{n} }
+
+func (n *memNode) holding(g GroupID) Have {
+	h := Have{Group: g, Complete: n.m.Lookup(g) != nil && n.m.Lookup(g).State == Complete}
+	if e := n.mine[g]; e != nil {
+		h.Bits = append(Bits(nil), e.Bits...)
+	}
+	return h
+}
+
+func (n *memNode) sendHolding(g GroupID) {
+	n.net.rule(ruleHolding)
+	h := n.holding(g)
+	for _, p := range n.links {
+		n.net.send(n.id, p, h)
+	}
+}
+
+func (n *memNode) hold(c Chunk) {
+	if n.store[c.Group] == nil {
+		n.store[c.Group] = map[uint32]Chunk{}
+	}
+	n.store[c.Group][c.Index] = c
+	e := n.mine[c.Group]
+	if e == nil {
+		e = &Holding{}
+		n.mine[c.Group] = e
+	}
+	e.Bits.Set(c.Index)
+}
+
+func (n *memNode) push(p int, c Chunk) {
+	e, _ := n.pushed.Entry(p, c.Group)
+	e.Bits.Set(c.Index)
+	n.net.send(n.id, p, c)
+}
+
+// publish is the source: its holding first, then each chunk to one link, striped.
+func (n *memNode) publish(chunks []Chunk) {
+	for _, c := range chunks {
+		n.hold(c)
+	}
+	g := chunks[0].Group
+	n.m.CheckCompletion(n.env(), g)
+	n.net.rule(ruleSourceHolding)
+	n.sendHolding(g)
+	for i, c := range chunks {
+		n.net.rule(ruleSourceStripe)
+		n.push(n.links[i%len(n.links)], c)
+	}
+}
+
+func (n *memNode) onMessage(from int, m Message) {
+	switch m := m.(type) {
+	case Chunk:
+		if n.mine.Held(m.Group, m.Index) {
+			return
+		}
+		if want, ok := n.net.valid[m.Index]; !ok || m.Group != n.net.group || !bytes.Equal(m.Data, want) {
+			n.net.t.Fatalf("node %d: chunk %d from %d fails level 1", n.id, m.Index, from)
+		}
+		n.net.rule(ruleAccept)
+		n.hold(m)
+		n.m.CheckCompletion(n.env(), m.Group)
+		n.sendHolding(m.Group)
+		if !n.forward {
+			return
+		}
+		for _, p := range n.links {
+			if p == from {
+				continue
+			}
+			if h := n.peers.Of(p, m.Group); h != nil && h.Bits.Has(m.Index) {
+				continue
+			}
+			if e := n.pushed.Of(p, m.Group); e != nil && e.Bits.Has(m.Index) {
+				continue
+			}
+			n.net.rule(ruleForward)
+			n.push(p, m)
+		}
+	case Have:
+		if m.Offer {
+			n.net.t.Fatalf("node %d: an offer, which no rule here sends", n.id)
+		}
+		n.net.rule(rulePeerHas)
+		e := n.peers.Entry(from, m.Group)
+		e.Bits.Or(m.Bits)
+		e.ClaimAll = e.ClaimAll || m.ClaimAll
+		e.Complete = e.Complete || m.Complete
+	case Want:
+		for _, i := range m.Bits.Indices() {
+			if c, ok := n.store[m.Group][i]; ok {
+				n.net.rule(ruleServe)
+				n.push(from, c)
+			}
+		}
+	default:
+		n.net.t.Fatalf("node %d: %T, which no rule here sends", n.id, m)
+	}
+}
+
+// ask is the quiet network's rule: each missing index, once, of the first link that holds it. It
+// says whether the node asked anything.
+func (n *memNode) ask(g GroupID) bool {
+	if s := n.m.Lookup(g); s != nil && s.State == Complete {
+		return false
+	}
+	asked := n.asked[g]
+	if asked == nil {
+		asked = &Bits{}
+		n.asked[g] = asked
+	}
+	wants := map[int]*Bits{}
+	for i := range n.net.n {
+		idx := uint32(i)
+		if n.mine.Held(g, idx) || asked.Has(idx) {
+			continue
+		}
+		for _, p := range n.links {
+			if h := n.peers.Of(p, g); h != nil && h.Bits.Has(idx) {
+				if wants[p] == nil {
+					wants[p] = &Bits{}
+				}
+				wants[p].Set(idx)
+				asked.Set(idx)
+				break
+			}
+		}
+	}
+	for _, p := range n.links {
+		if w := wants[p]; w != nil {
+			n.net.rule(ruleAsk)
+			n.net.send(n.id, p, Want{Group: g, Bits: *w})
+		}
+	}
+	return len(wants) > 0
+}
+
+// memEnv is the group machine's Env for a memNode: a type of n indices, all wanted, that completes
+// at k = n and has no decode and no later duty.
+type memEnv struct{ n *memNode }
+
+func (e memEnv) Now() time.Time { return time.Unix(0, 0) }
+func (e memEnv) After(time.Duration, Timer) {
+	e.n.net.t.Fatal("a later duty armed, for a type without one")
+}
+func (e memEnv) Event(_ GroupID, ev Event) { e.n.events = append(e.n.events, ev) }
+func (e memEnv) Known(GroupID) bool        { return true }
+func (e memEnv) Holdings() Holdings        { return e.n.mine }
+func (e memEnv) Interest(GroupID) *Bits {
+	var all Bits
+	for i := range e.n.net.n {
+		all.Set(uint32(i))
+	}
+	return &all
+}
+func (e memEnv) IndexCount(GroupID) int                    { return e.n.net.n }
+func (e memEnv) Threshold(GroupID) int                     { return e.n.net.k }
+func (e memEnv) DecodeAtK(GroupID) bool                    { return false }
+func (e memEnv) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
+func (e memEnv) KnownAt(GroupID) (time.Time, bool)         { return time.Time{}, false }
+func (e memEnv) Expired(GroupID) bool                      { return false }
+func (e memEnv) DropQueuedAsks(GroupID)                    {}
+func (e memEnv) ClosePromises(GroupID)                     {}
+func (e memEnv) SendHolding(g GroupID)                     { e.n.sendHolding(g) }
+func (e memEnv) DropGroup(GroupID)                         {}
+func (e memEnv) StartDecode(GroupID, uint64) (int, bool)   { return 0, false }
+func (e memEnv) JudgeProbe(GroupID)                        {}
+func (e memEnv) SettleByClaims(GroupID) bool               { return false }
+
+// TestMemNet completes a payload group over the in-memory binding. Node 0 publishes 8 chunks.
+// Nodes 1 and 2 forward, and node 3 only receives. With links 0-1, 0-2, 1-3 and 2-3, node 1 gets
+// the even chunks pushed and node 2 the odd ones. Each forwards its half to node 3, which pushes
+// nothing on, so nodes 1 and 2 complete by asking node 0. Every node ends COMPLETE, once, and
+// knows every link complete. The frames, counted by hand from the rules:
+//   - CHUNK 24: the source's 8, the 4 + 4 that nodes 1 and 2 forward to node 3, and the 4 + 4 that
+//     node 0 serves;
+//   - WANT 2: one from node 1 and one from node 2, each naming its 4 missing indices;
+//   - HAVE 50: the source's holding to its 2 links, then one holding to each of 2 links for every
+//     chunk accepted: 8 at each of nodes 1, 2 and 3.
+func TestMemNet(t *testing.T) {
+	const n = 8
+	net := newMemNet(t, 4, []bool{true, true, true, false}, [][2]int{{0, 1}, {0, 2}, {1, 3}, {2, 3}})
+	var k [32]byte
+	k[0] = 0x5e
+	net.group, net.n, net.k = NewGroupID(TypePayload, k, 0), n, n
+	net.valid = map[uint32][]byte{}
+	var chunks []Chunk
+	for i := range uint32(n) {
+		c := Chunk{Group: net.group, Index: i, Context: make([]byte, PayloadContextLen),
+			Header: make([]byte, DescriptorLen), Data: []byte(fmt.Sprintf("chunk %d", i))}
+		net.valid[i] = c.Data
+		chunks = append(chunks, c)
+	}
+	net.nodes[0].publish(chunks)
+	for round := 0; ; round++ {
+		if round > 10 {
+			t.Fatal("no end after 10 rounds")
+		}
+		net.deliver()
+		asked := false
+		for _, nd := range net.nodes {
+			asked = nd.ask(net.group) || asked
+		}
+		if !asked {
+			break
+		}
+	}
+	for _, nd := range net.nodes {
+		s := nd.m.Lookup(net.group)
+		if s == nil || s.State != Complete || nd.mine.Count(net.group) != n {
+			t.Fatalf("node %d: %d of %d held, state %v", nd.id, nd.mine.Count(net.group), n, s)
+		}
+		if !slices.Equal(nd.events, []Event{EvCompleted}) {
+			t.Fatalf("node %d: events %v, want one completion", nd.id, nd.events)
+		}
+		for _, p := range nd.links {
+			if h := nd.peers.Of(p, net.group); h == nil || !h.Complete || h.Bits.Count() != n {
+				t.Fatalf("node %d doesn't know link %d complete: %+v", nd.id, p, h)
+			}
+		}
+	}
+	for _, r := range []memRule{ruleAsk, ruleServe, ruleForward} {
+		if net.used[r] == 0 {
+			t.Fatalf("rule not exercised: %s", r)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 24, KindWant: 2, KindHave: 50}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	t.Logf("frames by kind: %v", net.frames)
+	t.Logf("rules this binding supplied, with their uses:")
+	for _, r := range []memRule{ruleSourceHolding, ruleSourceStripe, ruleAccept, ruleHolding, ruleForward, rulePeerHas, ruleAsk, ruleServe} {
+		t.Logf("  %3d  %s", net.used[r], r)
+	}
+}
