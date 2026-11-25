@@ -37,8 +37,8 @@ const (
 	ruleSourcePlan    memRule = "with the net's sourceR, the source pushes each chunk to sourceR links through the core's SourcePlan: every link wanting it a candidate (with the core's relations, its out-pushees), fewest known first, ties to the larger index, the first copy of every chunk before any second; this counts its pushes"
 	ruleDefer         memRule = "with the net's gate, a chunk whose gate is closed is deferred through the core's Pending.Defer: its sender is tied to its root through the core's Ties, and the copy is kept within the net's pendingPerPeer reservations per peer (0 by default: every reservation refused)"
 	ruleTieWait       memRule = "with the net's gate, another copy of one that waits ties its sender through the core's Ties, and goes no further"
-	ruleResume        memRule = "with the net's gate, a copy kept while the gate was closed resumes level 1 at its opening, through the core's Pending.Resume and OnValidated, before the ties release"
-	ruleGate          memRule = "with the net's gate, a node's gate opens at its time: the copies kept resume, then the core's Ties.Release makes each tied index its sender's offer again, and the core's RetryOffer runs for every chunk offered (the ledger)"
+	ruleResume        memRule = "with the net's gate, a copy kept while the gate was closed resumes level 1 at its opening, through the core's OpenGate and OnValidated, before the ties release"
+	ruleGate          memRule = "with the net's gate, a node's gate opens at its time, through the core's OpenGate: the copies kept resume, the core's Ties.Release makes each tied index its sender's offer again, and the core's RetryOffer runs for every chunk offered and not held (the ledger)"
 	ruleAccept        memRule = "a chunk goes through the core's OnChunk (level 1 the bytes the source published, what waits for its gate the core's Pending, nothing expiring or out of the live window, the net's group open from the start, no probe or standing ask), and one it fills is stored under its index and its id"
 	ruleHolding       memRule = "after each chunk the core's OnChunk fills, the whole holding, complete when the group is, goes where it sends it with a claim: every link (with the core's relations, its in-pushers) and the sender"
 	ruleAck           memRule = "a copy of a chunk held, or under an id stored, is acknowledged where the core's OnChunk sends it: the sender alone"
@@ -499,26 +499,13 @@ func (net *memNet) closeGate(d time.Duration, nodes ...int) {
 	}
 }
 
-// openGate is the gate's opening for the group (on_block_installed): the copies the core's
-// Pending kept under the group's root resume level 1, in the order they came; then the core's
-// Ties.Release over the root, then the ledger, the core's RetryOffer for every chunk offered, in
-// index order.
+// openGate is the gate's opening for the group (on_block_installed), through the core's OpenGate:
+// the net's group is the one its root commits, and every group under the root is released.
 func (n *memNode) openGate() {
 	n.net.rule(ruleGate)
 	n.gateClosed = false
 	g := n.net.group
-	all := func(GroupID) bool { return true }
-	for _, w := range n.pending.Resume(g.Key(), all) {
-		n.net.rule(ruleResume)
-		e := memChunkEnv{n}
-		OnValidated(e, &n.asks, w.Peer, w.Chunk, w.ID, e.Verify(w.Chunk))
-	}
-	n.ties.Release(memReleaseEnv{n}, g.Key(), all)
-	for i := range memCount(n) {
-		if len(n.offers[chunkKey{g, i}]) > 0 {
-			RetryOffer(memRetryEnv{n}, &n.asks, g, i, n.net.now, memWindow)
-		}
-	}
+	OpenGate(memGateEnv{memReleaseEnv{n}}, &n.pending, &n.ties, g.Key(), func(GroupID) bool { return true }, []GroupID{g})
 }
 
 // fire moves the clock to the earliest timer, the first armed of those due at the same instant,
@@ -876,6 +863,30 @@ func (e memReleaseEnv) DropOffer(p int, g GroupID, i uint32) {
 	k := chunkKey{g, i}
 	e.n.offers[k] = slices.DeleteFunc(e.n.offers[k], func(q int) bool { return q == p })
 	e.n.promises.CloseFrom(g, i, p)
+}
+
+// memGateEnv is the gate's opening's GateEnv for a memNode: a release's, a copy resumed through the
+// core's OnValidated with level 1, no ask from before the gate to test, the ledger the chunks offered
+// and not held, in index order, and its retry the core's RetryOffer at once.
+type memGateEnv struct{ memReleaseEnv }
+
+func (e memGateEnv) Resume(w Waiting[int]) {
+	e.n.net.rule(ruleResume)
+	c := memChunkEnv(e.memReleaseEnv)
+	OnValidated(c, &e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
+}
+func (e memGateEnv) DropOutside(GroupID) {}
+func (e memGateEnv) Ledger(g GroupID) []uint32 {
+	var out []uint32
+	for i := range memCount(e.n) {
+		if len(e.n.offers[chunkKey{g, i}]) > 0 && !e.n.mine.Held(g, i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+func (e memGateEnv) RetryOffer(g GroupID, i uint32) {
+	RetryOffer(memRetryEnv(e.memReleaseEnv), &e.n.asks, g, i, e.n.net.now, memWindow)
 }
 
 // memHoldEnv is on_holding's HoldingEnv for a memNode: no group expires, every group is admitted,
