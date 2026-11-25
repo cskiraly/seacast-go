@@ -247,6 +247,30 @@ func (net *memNet) peek(a, b int) Message {
 	return m
 }
 
+// closeLink closes the link between a and b, as a connection closes: its two streams go, with what
+// waits on them, and each end drops the other from its links and forgets it (gone). Closing a link
+// that isn't there fails the test.
+func (net *memNet) closeLink(a, b int) {
+	for _, d := range [][2]int{{a, b}, {b, a}} {
+		if net.streams[d] == nil {
+			net.t.Fatalf("node %d to %d: no link to close", d[0], d[1])
+		}
+		delete(net.streams, d)
+		net.order = slices.DeleteFunc(net.order, func(e [2]int) bool { return e == d })
+		n := net.nodes[d[0]]
+		n.links = slices.DeleteFunc(n.links, func(p int) bool { return p == d[1] })
+		n.gone(d[1])
+	}
+}
+
+// gone is the close of the node's connection to p (seacast-lite.md §8.1): the core's per-connection
+// state goes through PeerGone, and p's relations through Relations.Close.
+func (n *memNode) gone(p int) {
+	PeerGone(PeerState[int]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
+		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
+	n.rel.Close(p)
+}
+
 func (n *memNode) env() memEnv { return memEnv{n} }
 
 // memPushChoice is the binding's choose_push: the peer's index as the tie-break, a draw that
@@ -2252,6 +2276,98 @@ func TestMemNetDeferred(t *testing.T) {
 			"holdings with a claim %d, acks %d, holdings taken %d, served %d, asks on the quiet network %d; want 4, "+
 			"7, 5, 1, 3, 1, 4, 0, 5, 1, 0", u[ruleSourceStripe], u[ruleAccept], u[ruleDefer], u[ruleTieWait],
 			u[ruleResume], u[ruleGate], u[ruleHolding], u[ruleAck], u[rulePeerHas], u[ruleServe], u[ruleAsk])
+	}
+	net.logRules()
+}
+
+// TestMemNetClose runs a connection's close (seacast-lite.md §8.1) through the core's PeerGone,
+// with the net's retry and its asks on an offer. The net and the offers are TestMemNetRetry's:
+// node 0 asks node 1, and node 2's offer finds the ask in flight. Node 1 answers nothing. Node 0's
+// link to node 1 then closes, and node 1's offer, its place in the chunk's ordered list, its try,
+// its promise and its IHAVE counts go with it. Node 2's offer and counts stay, and so does the time
+// the chunk was asked. One window and RETRY_SLACK after the ask, the retry finds node 2 the one
+// announcer left and asks it. Node 2 serves, and node 0 completes and sends its holding to node 2,
+// its one link. Node 1's promise, falling due PROMISE after its ask, closed with the link, and
+// node 2's closed when the chunk arrived: nobody is parked. The retry armed by the second ask finds
+// the chunk held. Node 1 ends holding nothing, and the clock at the second ask's promise: one
+// window, one RETRY_SLACK and PROMISE. The frames:
+//   - HAVE 3: the 2 offers and node 0's holding to node 2;
+//   - WANT 2: node 0's to node 1, before the close, and to node 2;
+//   - CHUNK 1.
+//
+// The rules used: 2 offers taken, 2 retries, 2 promises falling due, no last resort, no ask on the
+// quiet network, 1 chunk served and 1 holding taken.
+func TestMemNetClose(t *testing.T) {
+	net := newMemNet(t, 3, []bool{false, false, false}, [][2]int{{0, 1}, {0, 2}})
+	net.askOnOffer, net.retry = true, true
+	chunks := net.payload(1)
+	net.nodes[2].hold(chunks[0])
+	var b Bits
+	b.Set(0)
+	net.send(1, 0, Have{Group: net.group, Bits: b, Offer: true})
+	net.send(2, 0, Have{Group: net.group, Bits: b, Offer: true})
+	net.deliver()
+	n0, g := net.nodes[0], net.group
+	_, tried := n0.asks.Tried(g, 0, 1)
+	if !n0.offers.Offered(1, g, 0) || !n0.offers.Offered(2, g, 0) || !slices.Equal(n0.offers.List(g, 0), []int{1, 2}) ||
+		!tried || !n0.promises.Promised(1, g, 0) {
+		t.Fatalf("before the close: node 0's offers %v, node 1 tried %v and promised %v; want both offers, listed 1 then 2, "+
+			"node 1 tried and promised", n0.offers, tried, n0.promises.Promised(1, g, 0))
+	}
+	if n0.ihave.frames[1] != 1 || n0.ihave.asked[1] != 1 || n0.ihave.frames[2] != 1 {
+		t.Fatalf("before the close: node 0's IHAVE frames %v and asks %v; want frames 1 from each, and 1 ask of node 1",
+			n0.ihave.frames, n0.ihave.asked)
+	}
+	net.closeLink(0, 1)
+	if !slices.Equal(n0.links, []int{2}) || len(net.nodes[1].links) != 0 {
+		t.Fatalf("after the close: node 0's links %v, node 1's %v; want 2 alone, and none", n0.links, net.nodes[1].links)
+	}
+	_, tried = n0.asks.Tried(g, 0, 1)
+	if n0.offers.Offered(1, g, 0) || !n0.offers.Offered(2, g, 0) || !slices.Equal(n0.offers.List(g, 0), []int{2}) ||
+		tried || n0.promises.Promised(1, g, 0) {
+		t.Fatalf("after the close: node 0's offers %v, node 1 tried %v and promised %v; want node 2's offer alone, "+
+			"listed, and node 1 neither tried nor promised", n0.offers, tried, n0.promises.Promised(1, g, 0))
+	}
+	if at, ok := n0.asks.at[chunkKey{g, 0}]; !ok || !at.Equal(memNow) {
+		t.Fatalf("after the close: node 0 asked chunk 0 at %v (%v), want %v kept", at, ok, memNow)
+	}
+	if n0.ihave.frames[1] != 0 || n0.ihave.asked[1] != 0 || n0.ihave.frames[2] != 1 {
+		t.Fatalf("after the close: node 0's IHAVE frames %v and asks %v; want node 1's gone and node 2's frame kept",
+			n0.ihave.frames, n0.ihave.asked)
+	}
+	net.settle()
+	if s := n0.m.Lookup(g); s == nil || s.State != Complete || !n0.mine.Held(g, 0) {
+		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.mine, g))
+	}
+	if got := heldBy(net.nodes[1].mine, g); len(got) != 0 {
+		t.Fatalf("node 1 holds %v, want nothing", got)
+	}
+	if a, b := net.nodes[2].served.Of(g, 0), net.nodes[1].served.Of(g, 0); a != 1 || b != 0 {
+		t.Fatalf("node 2 served node 0 %d times, node 1 served it %d; want 1, 0", a, b)
+	}
+	if n0.promises.Promised(1, g, 0) || n0.promises.Promised(2, g, 0) || !n0.offers.Empty() {
+		t.Fatalf("node 0 kept a promise or its offers %v after the chunk arrived", n0.offers)
+	}
+	if n0.promises.Parked(1, g, net.now) || n0.promises.Parked(2, g, net.now) {
+		t.Fatalf("node 0 parked node 1 or node 2")
+	}
+	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || len(net.timers) != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	}
+	for _, nd := range net.nodes {
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 1, KindWant: 2, KindHave: 3}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleOffered] != 2 || u[ruleRetry] != 2 || u[rulePromise] != 2 || u[ruleLastResort] != 0 || u[ruleAsk] != 0 ||
+		u[ruleServe] != 1 || u[rulePeerHas] != 1 {
+		t.Fatalf("offers taken %d, retries %d, promises due %d, last resorts %d, asks on the quiet network %d, served %d, "+
+			"holdings taken %d; want 2, 2, 2, 0, 0, 1, 1", u[ruleOffered], u[ruleRetry], u[rulePromise], u[ruleLastResort],
+			u[ruleAsk], u[ruleServe], u[rulePeerHas])
 	}
 	net.logRules()
 }
