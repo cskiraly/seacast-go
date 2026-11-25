@@ -16,7 +16,7 @@ import (
 // choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
 // whom the node's holding goes to, the answer to an ask, the asks on an offer, their retry, the
 // promises and the park, the last resort, the IHAVE limits and what they hold back, the heartbeat's
-// gossip, and the source's paced holding. What the core has no rule
+// gossip and its pacing, and the source's paced holding. What the core has no rule
 // for yet (whom the source pushes, level 1, the seen cache and the store, and the asks on a quiet
 // network) this binding supplies in the simplest form itself. Every rule it applies,
 // its own or the core's, is named below as a memRule and counted. Its own are the list of what a
@@ -44,8 +44,9 @@ const (
 	ruleLastResort    memRule = "the last resort, when every announcer of a chunk is parked or tied: with the net's lastResort the core's LastResorts.Arm, which arms AskParked PROMISE × 2ⁿ later, and otherwise nothing; this counts its calls"
 	ruleAskParked     memRule = "with the net's lastResort, the last resort's timer runs the core's AskParked over the chunk's offerers in the order they offered it (nobody tied, the park the core's Promises keeps), the queue taking every ask; this counts its runs"
 	ruleHoldBack      memRule = "with the net's IHAVE limits, an ask on an offer over them is held back through the core's HeldBack, and the node's next heartbeat is armed for it; this counts them"
-	ruleHeartbeat     memRule = "a node's heartbeat, armed only while an ask is held back or, with the net's gossip, its history holds a chunk, runs the core's HeartbeatLimits (the IHAVE limits start again, and the retry runs for each chunk held back) and, with the gossip, its HeartbeatGossip; this counts the heartbeats"
-	ruleGossip        memRule = "with the net's gossip, a heartbeat offers the chunks the node forwarded or published in the last 3 heartbeats, less what each holds or was pushed, to a sample of the links outside its relations, drawn in turn; this counts the offers"
+	ruleHeartbeat     memRule = "a node's heartbeat, armed only while an ask is held back or, with the net's gossip, its history holds a chunk, runs the core's HeartbeatLimits (the IHAVE limits start again, and the retry runs for each chunk held back) and, with the gossip, its HeartbeatGossip, or with the paced gossip its PaceHeartbeat; this counts the heartbeats"
+	ruleGossip        memRule = "with the net's gossip, a heartbeat offers the chunks the node forwarded or published in the last 3 heartbeats, less what each holds or was pushed, to a sample of the links outside its relations, drawn in turn (with the paced gossip, the ticks offer them, one link a tick); this counts the offers"
+	rulePace          memRule = "with the net's paced gossip, a heartbeat queues a job for each link drawn through the core's PaceHeartbeat, and a tick every HEARTBEAT / 16, armed from the first job queued while any waits, runs the core's OnPaceTick: the first job still fresh and to a link is offered, one a tick; this counts the ticks"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index of the first link whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
@@ -79,6 +80,10 @@ type memNode struct {
 	// and draw where the gossip's next draw starts among the eligible links.
 	history GossipHistory
 	draw    int
+	// pace is, with the net's paced gossip, the jobs the heartbeats queued, and ticking says whether
+	// the next tick is armed.
+	pace    PaceQueue[int]
+	ticking bool
 	m       *Machine[struct{}]
 	rel     *Relations[int]
 	net     *memNet
@@ -135,6 +140,9 @@ type memNet struct {
 	gossip       bool
 	dLazy        int
 	gossipFactor float64
+	// pacedGossip: with gossip, the heartbeat queues its offers, and a tick every memPaceTick offers
+	// one ([c15]), through the core's PaceHeartbeat and OnPaceTick.
+	pacedGossip bool
 	// now is the binding's clock: memNow until a timer fires.
 	now    time.Time
 	timers []memTimer // armed and not yet run, in the order armed
@@ -393,8 +401,8 @@ func (n *memNode) onMessage(from int, m Message) {
 }
 
 // memNow is where the binding's clock starts, which stands still until a timer fires, memWindow
-// its IWANT_WINDOW, memRetrySlack its RETRY_SLACK, memPromise its PROMISE and memParkTTL its
-// PARK_TTL.
+// its IWANT_WINDOW, memRetrySlack its RETRY_SLACK, memPromise its PROMISE, memParkTTL its
+// PARK_TTL, memHeartbeat its HEARTBEAT, and memPaceTick the paced gossip's tick, HEARTBEAT / 16.
 var (
 	memNow        = time.Unix(0, 0)
 	memWindow     = 200 * time.Millisecond
@@ -402,6 +410,7 @@ var (
 	memPromise    = 400 * time.Millisecond
 	memHeartbeat  = 700 * time.Millisecond
 	memParkTTL    = 30 * time.Second
+	memPaceTick   = memHeartbeat / 16
 )
 
 // memTimer is a duty armed for a later instant.
@@ -499,19 +508,43 @@ func (n *memNode) armBeat() {
 }
 
 // heartbeat is the node's heartbeat: the core's HeartbeatLimits, whose retry is the node's, and,
-// with the net's gossip, its HeartbeatGossip, the next heartbeat armed while the history holds a
-// chunk.
+// with the net's gossip, its HeartbeatGossip, or with the paced gossip its PaceHeartbeat, the next
+// heartbeat armed while the history holds a chunk.
 func (n *memNode) heartbeat() {
 	n.net.rule(ruleHeartbeat)
 	n.beat = false
 	HeartbeatLimits(&n.ihave, &n.heldBack, n.retry)
 	if n.net.gossip {
-		HeartbeatGossip(memGossipEnv{n}, &n.history, n.peers, n.pushed, n.net.dLazy, n.net.gossipFactor,
-			memGossipWindows)
+		if n.net.pacedGossip {
+			PaceHeartbeat(memGossipEnv{n}, &n.history, &n.pace, n.net.now, n.net.dLazy, n.net.gossipFactor,
+				memGossipWindows)
+			n.armPace()
+		} else {
+			HeartbeatGossip(memGossipEnv{n}, &n.history, n.peers, n.pushed, n.net.dLazy, n.net.gossipFactor,
+				memGossipWindows)
+		}
 		if !n.history.Empty() {
 			n.armBeat()
 		}
 	}
+}
+
+// armPace arms the node's next pace tick, memPaceTick from now, if it isn't armed and a job waits.
+// Heartbeats fall at whole ticks from memNow, so the ticks fall where a ticker started at the first
+// job and never stopped would put them; at a heartbeat's instant the tick comes after it.
+func (n *memNode) armPace() {
+	if !n.ticking && n.pace.Len() > 0 {
+		n.ticking = true
+		n.net.after(memPaceTick, n.paceTick)
+	}
+}
+
+// paceTick is the paced gossip's tick: the core's OnPaceTick, the next tick armed while a job waits.
+func (n *memNode) paceTick() {
+	n.net.rule(rulePace)
+	n.ticking = false
+	OnPaceTick(memGossipEnv{n}, &n.pace, n.peers, n.pushed, n.net.now, memHeartbeat)
+	n.armPace()
 }
 
 // askParked is the last resort's timer: the core's AskParked for chunk i of g.
@@ -815,7 +848,8 @@ func (e memRetryEnv) Enqueue(p int, g GroupID, i uint32) bool {
 // neither to it nor from it; without them, every link of a node that doesn't forward and none of
 // one that does, which pushes to each. Every link is joined, and admitted. Its draw takes the
 // eligible in turn, from where the last draw stopped. Every group is gossiped (the payload's
-// ANNOUNCE_EXTRA is SAMPLE), every link's interest is ALL, and every offer is sent.
+// ANNOUNCE_EXTRA is SAMPLE), every link's interest is ALL, and every offer is sent. It is the paced
+// gossip's PaceEnv too: a link stays connected.
 type memGossipEnv struct{ n *memNode }
 
 // memGossipWindows is how many heartbeats' chunks the history keeps: stock gossipsub's 3.
@@ -846,6 +880,7 @@ func (e memGossipEnv) Sample(ps []int, k int) []int {
 	e.n.draw += k
 	return out
 }
+func (e memGossipEnv) Connected(p int) bool        { return slices.Contains(e.n.links, p) }
 func (e memGossipEnv) Gossiped(GroupID) bool       { return true }
 func (e memGossipEnv) Interest(int, GroupID) *Bits { return nil }
 func (e memGossipEnv) Announce(p int, g GroupID, b Bits) {
@@ -1008,7 +1043,7 @@ func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
 	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleOriginAcked, ruleAccept, ruleHolding, ruleAck, ruleForward,
-		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePromise, ruleLastResort, ruleAskParked, ruleHoldBack, ruleHeartbeat, ruleGossip, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
+		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePromise, ruleLastResort, ruleAskParked, ruleHoldBack, ruleHeartbeat, ruleGossip, rulePace, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
 }
@@ -1781,6 +1816,81 @@ func TestMemNetGossip(t *testing.T) {
 		t.Fatalf("heartbeats %d, offers sent by the gossip %d, offers taken %d, asks on the quiet network %d, served %d, "+
 			"holdings taken %d; want 3, 3, 3, 0, 6, 6", u[ruleHeartbeat], u[ruleGossip], u[ruleOffered], u[ruleAsk],
 			u[ruleServe], u[rulePeerHas])
+	}
+	net.logRules()
+}
+
+// TestMemNetPacedGossip runs the heartbeat's gossip paced ([c15], seacast-lite.md §6.4's pace_queue
+// and on_pace_tick) through the core's PaceHeartbeat and OnPaceTick: TestMemNetGossip's net and
+// holdings, with the net's paced gossip. Each heartbeat draws 2 of node 0's 3 links in turn, as
+// there, and queues a job for each. A tick every HEARTBEAT / 16 = 43.75 ms, armed from the first job
+// queued while any waits, offers the first job's chunks, less what the link holds or was pushed by
+// then, one link a tick.
+//   - At 700 ms node 0 queues nodes 1 and 2. At 743.75 ms it offers node 1 both chunks. Node 1 asks
+//     for both in one WANT, node 0 serves them, and node 1 sends node 0 its holding after each.
+//   - At 744 ms, a timer of the test's own finds node 1 holding both chunks, nodes 2 and 3 none.
+//   - At 787.5 ms node 2 is offered both and gets them as node 1 did. No job waits, so no tick is
+//     armed.
+//   - At 1.4 s node 0 queues nodes 3 and 1. At 1443.75 ms node 3 is offered both and gets them. At
+//     1487.5 ms node 1's job has nothing left to offer, so nothing is sent, and the tick is spent.
+//   - At 2.1 s node 0 queues nodes 2 and 3, and its history lets the chunks go, so no heartbeat is
+//     armed again. The ticks at 2143.75 and 2187.5 ms find nothing left to offer either.
+//
+// Nodes 1, 2 and 3 end complete, each served twice by node 0. Node 0's history and queue are empty,
+// no heartbeat or tick is armed, and the clock is at the sixth tick, 2187.5 ms. The frames are
+// TestMemNetGossip's: HAVE 9, WANT 3 and CHUNK 6. The rules used: 3 heartbeats, 6 ticks, 3 offers
+// sent by the gossip and 3 taken, no ask on the quiet network, 6 chunks served and 6 holdings taken.
+func TestMemNetPacedGossip(t *testing.T) {
+	net := newMemNet(t, 4, []bool{false, false, false, false}, [][2]int{{0, 1}, {0, 2}, {0, 3}})
+	net.askOnOffer, net.gossip, net.pacedGossip, net.dLazy, net.gossipFactor = true, true, true, 2, 0.25
+	chunks := net.payload(2)
+	n0, g := net.nodes[0], net.group
+	for _, c := range chunks {
+		n0.hold(c)
+		n0.remember(c)
+	}
+	net.after(744*time.Millisecond, func() {
+		for p, want := range [][]uint32{1: {0, 1}, 2: nil, 3: nil} {
+			if p == 0 {
+				continue
+			}
+			if got := heldBy(net.nodes[p].mine, g); !slices.Equal(got, want) {
+				t.Fatalf("node %d at 744 ms: holding %v, want %v", p, got, want)
+			}
+		}
+	})
+	net.settle()
+	for p := 1; p <= 3; p++ {
+		nd := net.nodes[p]
+		s, got := nd.m.Lookup(g), heldBy(nd.mine, g)
+		if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
+			t.Fatalf("node %d: state %v, holding %v; want complete, holding both", p, s, got)
+		}
+		if got := n0.served.Of(g, p); got != 2 {
+			t.Fatalf("node 0 served node %d %d chunks, want 2", p, got)
+		}
+	}
+	if !n0.history.Empty() || n0.beat || n0.pace.Len() != 0 || n0.ticking {
+		t.Fatalf("node 0: history empty %v, heartbeat armed %v, %d jobs, tick armed %v; want empty, not armed, none, "+
+			"not armed", n0.history.Empty(), n0.beat, n0.pace.Len(), n0.ticking)
+	}
+	if want := memNow.Add(3*memHeartbeat + 2*memPaceTick); !net.now.Equal(want) || len(net.timers) != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	}
+	for _, nd := range net.nodes {
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 6, KindWant: 3, KindHave: 9}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleHeartbeat] != 3 || u[rulePace] != 6 || u[ruleGossip] != 3 || u[ruleOffered] != 3 || u[ruleAsk] != 0 ||
+		u[ruleServe] != 6 || u[rulePeerHas] != 6 {
+		t.Fatalf("heartbeats %d, ticks %d, offers sent by the gossip %d, offers taken %d, asks on the quiet network %d, "+
+			"served %d, holdings taken %d; want 3, 6, 3, 3, 0, 6, 6", u[ruleHeartbeat], u[rulePace], u[ruleGossip],
+			u[ruleOffered], u[ruleAsk], u[ruleServe], u[rulePeerHas])
 	}
 	net.logRules()
 }
