@@ -73,8 +73,9 @@ type memNode struct {
 	seen    map[string]bool // the seen cache by chunk id: true where a chunk was stored under the id
 	served  Served[int]
 	origin  map[GroupID]*Origin[int] // the groups the node publishes, with the net's paced source
-	// offers is each chunk's offerers, in the order they offered it, until it arrives.
-	offers map[chunkKey][]int
+	// offers is the core's offer table: each link's offers, and each chunk's offerers in the order
+	// they offered it, until it arrives.
+	offers Offers[int]
 	// promises is, with the net's retry, the asks written and not answered, and the parks.
 	promises Promises[int]
 	// lastResorts is, with the net's lastResort, the last resort's count and timers.
@@ -173,7 +174,7 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
 			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{},
-			served: Served[int]{}, origin: map[GroupID]*Origin[int]{}, offers: map[chunkKey][]int{},
+			served: Served[int]{}, origin: map[GroupID]*Origin[int]{},
 			m: NewMachine[struct{}](), rel: NewRelations[int](),
 			net: net})
 	}
@@ -799,7 +800,7 @@ func (e memChunkEnv) Forward(from int, c Chunk, _ []Projection) {
 // promises, its offers and the last resort's count.
 func (e memChunkEnv) ClosePromises(g GroupID, i uint32) {
 	e.n.promises.Close(g, i)
-	delete(e.n.offers, chunkKey{g, i})
+	e.n.offers.Close(g, i)
 	e.n.lastResorts.Forget(g, i)
 }
 func (e memChunkEnv) Tie(p int, c Chunk) {
@@ -860,8 +861,7 @@ func (e memReleaseEnv) ClearAskedParked(g GroupID, i uint32, p int) {
 	e.n.lastResorts.Discard(g, i, p)
 }
 func (e memReleaseEnv) DropOffer(p int, g GroupID, i uint32) {
-	k := chunkKey{g, i}
-	e.n.offers[k] = slices.DeleteFunc(e.n.offers[k], func(q int) bool { return q == p })
+	e.n.offers.Drop(p, g, i)
 	e.n.promises.CloseFrom(g, i, p)
 }
 
@@ -877,13 +877,7 @@ func (e memGateEnv) Resume(w Waiting[int]) {
 }
 func (e memGateEnv) DropOutside(GroupID) {}
 func (e memGateEnv) Ledger(g GroupID) []uint32 {
-	var out []uint32
-	for i := range memCount(e.n) {
-		if len(e.n.offers[chunkKey{g, i}]) > 0 && !e.n.mine.Held(g, i) {
-			out = append(out, i)
-		}
-	}
-	return out
+	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
 }
 func (e memGateEnv) RetryOffer(g GroupID, i uint32) {
 	RetryOffer(memRetryEnv(e.memReleaseEnv), &e.n.asks, g, i, e.n.net.now, memWindow)
@@ -969,26 +963,25 @@ func (e memOfferEnv) Intn(n int) int { return n - 1 }
 func (e memOfferEnv) OverLimits(p int) bool {
 	return e.n.net.limits && e.n.ihave.Over(p, e.n.net.maxIHaveMessages, e.n.net.maxIHaveLength)
 }
-func (e memOfferEnv) Asked(p int)          { e.n.ihave.Ask(p) }
-func (e memOfferEnv) Fault(p int, f Fault) { e.n.fault(p, f) }
-func (e memOfferEnv) AddOffer(p int, g GroupID, i uint32) {
-	if k := (chunkKey{g, i}); !slices.Contains(e.n.offers[k], p) {
-		e.n.offers[k] = append(e.n.offers[k], p)
-	}
-}
+func (e memOfferEnv) Asked(p int)                         { e.n.ihave.Ask(p) }
+func (e memOfferEnv) Fault(p int, f Fault)                { e.n.fault(p, f) }
+func (e memOfferEnv) AddOffer(p int, g GroupID, i uint32) { e.n.offers.Add(p, g, i) }
 func (e memOfferEnv) LastResort(g GroupID, i uint32)      { e.n.lastResort(g, i) }
 func (e memOfferEnv) HoldBack(_ int, g GroupID, i uint32) { e.n.holdBack(g, i) }
 
 // memRetryEnv is retry_offer's RetryEnv for a memNode: nothing expires, the ties are the core's
-// Ties, the park is the core's Promises', and a chunk's announcers are its offerers, in the order they offered it.
+// Ties, the park is the core's Promises', and a chunk's announcers are the core's Offers', among the
+// node's links, ranked alike (the larger link first beyond the ordered list).
 // The pull stops as the node's machine stops it. It is the last resort's LastResortEnv too, its
 // queue taking every ask; the last resort itself is the node's (lastResort).
 type memRetryEnv struct{ n *memNode }
 
-func (e memRetryEnv) Held(g GroupID, i uint32) bool        { return e.n.mine.Held(g, i) }
-func (e memRetryEnv) Expired(GroupID) bool                 { return false }
-func (e memRetryEnv) Announcers(g GroupID, i uint32) []int { return e.n.offers[chunkKey{g, i}] }
-func (e memRetryEnv) Parked(p int, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.net.now) }
+func (e memRetryEnv) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
+func (e memRetryEnv) Expired(GroupID) bool          { return false }
+func (e memRetryEnv) Announcers(g GroupID, i uint32) []int {
+	return e.n.offers.Announcers(g, i, e.n.links, func(int) uint64 { return 0 })
+}
+func (e memRetryEnv) Parked(p int, g GroupID) bool { return e.n.promises.Parked(p, g, e.n.net.now) }
 func (e memRetryEnv) Tied(p int, g GroupID, i uint32) bool {
 	return e.n.ties.Tied(p, g, i)
 }
@@ -1647,7 +1640,7 @@ func TestMemNetRetry(t *testing.T) {
 	if a, b, c := net.nodes[2].served.Of(net.group, 0), net.nodes[1].served.Of(net.group, 0), n0.served.Of(net.group, 1); a != 1 || b != 0 || c != 1 {
 		t.Fatalf("node 2 served node 0 %d times, node 1 served it %d, node 0 served node 1 %d; want 1, 0, 1", a, b, c)
 	}
-	if n0.promises.Promised(1, net.group, 0) || n0.promises.Promised(2, net.group, 0) || len(n0.offers) != 0 {
+	if n0.promises.Promised(1, net.group, 0) || n0.promises.Promised(2, net.group, 0) || !n0.offers.Empty() {
 		t.Fatalf("node 0 kept a promise or its offers %v after the chunk arrived", n0.offers)
 	}
 	if n0.promises.Parked(1, net.group, net.now) || n0.promises.Parked(2, net.group, net.now) {
