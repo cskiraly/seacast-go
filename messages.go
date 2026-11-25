@@ -53,7 +53,11 @@ type Frame []Message
 // Join is a node's declaration for one object type, per link, sent by both ends ([D11]). On the
 // gossipsub binding JOIN is the subscription, and the rest comes from the application's table.
 type Join struct {
-	ObjectType   TypeID
+	ObjectType TypeID
+	// ForkDigest is the fork at which the sender runs the type: a link carries the type only where
+	// both ends' JOINs name the same digest (seacast-bindings.md §1.2's JoinMsg). The gossipsub
+	// binding carries it in the topic's name instead.
+	ForkDigest   [4]byte
 	Interest     Interest
 	CustodyCount uint64 // the input to derived interest (the ENR's cgc), else 0
 	Duty         Duty
