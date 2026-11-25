@@ -710,10 +710,17 @@ func (e memEnv) Expired(GroupID) bool                      { return false }
 func (e memEnv) DropQueuedAsks(GroupID)                    {}
 func (e memEnv) ClosePromises(g GroupID)                   { e.n.promises.CloseGroup(g) }
 func (e memEnv) SendHolding(g GroupID)                     { e.n.sendHolding(g, e.n.scope(g)) }
-func (e memEnv) DropGroup(GroupID)                         {}
+func (e memEnv) DropGroup(g GroupID)                       { DropGroup(memDropEnv{}, &e.n.history, &e.n.pace, g) }
 func (e memEnv) StartDecode(GroupID, uint64) (int, bool)   { return 0, false }
 func (e memEnv) JudgeProbe(GroupID)                        {}
 func (e memEnv) SettleByClaims(GroupID) bool               { return false }
+
+// memDropEnv is drop_group's DropGroupEnv for a memNode: its streams are the wire, so nothing waits
+// in a queue to be discarded. A memNode never decodes, so its groups never fail and drop_group never
+// runs.
+type memDropEnv struct{}
+
+func (memDropEnv) DiscardQueued(GroupID) {}
 
 // memChunkEnv is on_chunk's ChunkEnv for a memNode. Level 1 is the bytes the source published,
 // and with the net's gate a chunk is deferred while the node's gate is closed; the deferred copy
