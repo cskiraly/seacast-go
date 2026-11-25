@@ -15,7 +15,8 @@ import (
 // peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
 // choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
 // whom the node's holding goes to, the answer to an ask, the asks on an offer, their retry, the
-// promises and the park, the last resort, and the source's paced holding. What the core has no rule
+// promises and the park, the last resort, the IHAVE limits and what they hold back, and the source's
+// paced holding. What the core has no rule
 // for yet (whom the source pushes, level 1, the seen cache and the store, and the asks on a quiet
 // network) this binding supplies in the simplest form itself. Every rule it applies,
 // its own or the core's, is named below as a memRule and counted. Its own are the list of what a
@@ -42,6 +43,8 @@ const (
 	rulePromise       memRule = "with the net's retry, an ask written opens a promise through the core's Promises, once per chunk and peer while one is open, closed when the chunk arrives; PROMISE later the core's Due parks the peer for the group for PARK_TTL if it is still open; this counts the promises falling due"
 	ruleLastResort    memRule = "the last resort, when every announcer of a chunk is parked or tied: with the net's lastResort the core's LastResorts.Arm, which arms AskParked PROMISE × 2ⁿ later, and otherwise nothing; this counts its calls"
 	ruleAskParked     memRule = "with the net's lastResort, the last resort's timer runs the core's AskParked over the chunk's offerers in the order they offered it (nobody tied, the park the core's Promises keeps), the queue taking every ask; this counts its runs"
+	ruleHoldBack      memRule = "with the net's IHAVE limits, an ask on an offer over them is held back through the core's HeldBack, and the node's next heartbeat is armed for it; this counts them"
+	ruleHeartbeat     memRule = "a node's heartbeat, armed only while an ask is held back, runs the core's HeartbeatLimits: the IHAVE limits start again, and the retry runs for each chunk held back; this counts the heartbeats"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index of the first link whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
@@ -66,11 +69,16 @@ type memNode struct {
 	promises Promises[int]
 	// lastResorts is, with the net's lastResort, the last resort's count and timers.
 	lastResorts LastResorts[int]
-	m           *Machine[struct{}]
-	rel         *Relations[int]
-	net         *memNet
-	events      []Event
-	faults      []memFault // what the node's score would be told, in order
+	// ihave and heldBack are, with the net's IHAVE limits, this heartbeat's counts per peer and the
+	// asks they held back; beat says whether the next heartbeat is armed.
+	ihave    IHaveLimits[int]
+	heldBack HeldBack
+	beat     bool
+	m        *Machine[struct{}]
+	rel      *Relations[int]
+	net      *memNet
+	events   []Event
+	faults   []memFault // what the node's score would be told, in order
 }
 
 // memFault is one Fault against a peer.
@@ -113,6 +121,10 @@ type memNet struct {
 	// lastResort: with the retry, a chunk whose announcers are all parked is asked of them once
 	// more each, through the core's LastResorts (seacast-lite.md §6.1), instead of being left.
 	lastResort bool
+	// limits: with askOnOffer, §8.2's IHAVE limits per peer and heartbeat, maxIHaveMessages frames
+	// and maxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH), through the core's IHaveLimits.
+	limits                           bool
+	maxIHaveMessages, maxIHaveLength int
 	// now is the binding's clock: memNow until a timer fires.
 	now    time.Time
 	timers []memTimer // armed and not yet run, in the order armed
@@ -340,6 +352,7 @@ func (n *memNode) onMessage(from int, m Message) {
 		if m.Offer {
 			n.net.rule(ruleOffered)
 			if n.net.askOnOffer {
+				n.ihave.Frame(from)
 				var w Bits
 				for _, i := range OnOffer(memOfferEnv{n}, &n.asks, from, m, n.net.now, memWindow) {
 					w.Set(i)
@@ -376,6 +389,7 @@ var (
 	memWindow     = 200 * time.Millisecond
 	memRetrySlack = 5 * time.Millisecond
 	memPromise    = 400 * time.Millisecond
+	memHeartbeat  = 700 * time.Millisecond
 	memParkTTL    = 30 * time.Second
 )
 
@@ -444,6 +458,24 @@ func (n *memNode) lastResort(g GroupID, i uint32) {
 	if n.net.lastResort {
 		n.lastResorts.Arm(memRetryEnv{n}, g, i, memPromise)
 	}
+}
+
+// holdBack keeps the ask of chunk i of g for the node's next heartbeat, armed now if it isn't:
+// heartbeats fall every memHeartbeat from memNow.
+func (n *memNode) holdBack(g GroupID, i uint32) {
+	n.net.rule(ruleHoldBack)
+	n.heldBack.Hold(g, i)
+	if !n.beat {
+		n.beat = true
+		n.net.after(memHeartbeat-n.net.now.Sub(memNow)%memHeartbeat, n.heartbeat)
+	}
+}
+
+// heartbeat is the node's heartbeat: the core's HeartbeatLimits, whose retry is the node's.
+func (n *memNode) heartbeat() {
+	n.net.rule(ruleHeartbeat)
+	n.beat = false
+	HeartbeatLimits(&n.ihave, &n.heldBack, n.retry)
 }
 
 // askParked is the last resort's timer: the core's AskParked for chunk i of g.
@@ -672,7 +704,8 @@ func (e memWantEnv) ServeProbe(p int, _ GroupID, _ uint32) {
 }
 
 // memOfferEnv is on_offer's OfferEnv for a memNode: nothing expires or waits for a start delay,
-// every group is admitted, every index wanted, and the binding keeps no gate, tie or IHAVE limit.
+// every group is admitted, every index wanted, and the binding keeps no gate or tie. With the net's
+// limits, its IHAVE limits and what they hold back are the core's IHaveLimits and HeldBack.
 // Its offer table is each chunk's offerers in order; with the net's retry, its open asks and parks
 // are the core's Promises, and its last resort is the node's (lastResort). Its draw keeps the
 // candidates' order.
@@ -690,19 +723,19 @@ func (e memOfferEnv) Parked(p int, g GroupID) bool   { return e.n.promises.Parke
 func (e memOfferEnv) Outstanding(p int, g GroupID, i uint32) bool {
 	return e.n.promises.Promised(p, g, i)
 }
-func (e memOfferEnv) Intn(n int) int       { return n - 1 }
-func (e memOfferEnv) OverLimits(int) bool  { return false }
-func (e memOfferEnv) Asked(int)            {}
+func (e memOfferEnv) Intn(n int) int { return n - 1 }
+func (e memOfferEnv) OverLimits(p int) bool {
+	return e.n.net.limits && e.n.ihave.Over(p, e.n.net.maxIHaveMessages, e.n.net.maxIHaveLength)
+}
+func (e memOfferEnv) Asked(p int)          { e.n.ihave.Ask(p) }
 func (e memOfferEnv) Fault(p int, f Fault) { e.n.fault(p, f) }
 func (e memOfferEnv) AddOffer(p int, g GroupID, i uint32) {
 	if k := (chunkKey{g, i}); !slices.Contains(e.n.offers[k], p) {
 		e.n.offers[k] = append(e.n.offers[k], p)
 	}
 }
-func (e memOfferEnv) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
-func (e memOfferEnv) HoldBack(p int, _ GroupID, _ uint32) {
-	e.n.net.t.Fatalf("node %d: an ask of %d held back, which no rule here does", e.n.id, p)
-}
+func (e memOfferEnv) LastResort(g GroupID, i uint32)      { e.n.lastResort(g, i) }
+func (e memOfferEnv) HoldBack(_ int, g GroupID, i uint32) { e.n.holdBack(g, i) }
 
 // memRetryEnv is retry_offer's RetryEnv for a memNode: nothing expires, nobody is tied, the park is
 // the core's Promises', and a chunk's announcers are its offerers, in the order they offered it.
@@ -895,7 +928,7 @@ func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
 	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleOriginAcked, ruleAccept, ruleHolding, ruleAck, ruleForward,
-		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePromise, ruleLastResort, ruleAskParked, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
+		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePromise, ruleLastResort, ruleAskParked, ruleHoldBack, ruleHeartbeat, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
 }
@@ -1503,6 +1536,95 @@ func TestMemNetLastResort(t *testing.T) {
 		t.Fatalf("offers taken %d, retries %d, promises due %d, last resorts %d, its asks %d, asks on the quiet network %d, "+
 			"served %d, holdings taken %d; want 2, 5, 4, 1, 1, 1, 3, 5", u[ruleOffered], u[ruleRetry], u[rulePromise],
 			u[ruleLastResort], u[ruleAskParked], u[ruleAsk], u[ruleServe], u[rulePeerHas])
+	}
+	net.logRules()
+}
+
+// TestMemNetHeldBack runs §8.2's IHAVE limits and the retry of what they hold back (seacast-lite.md
+// §4.4's over_ihave_limits and held_back, and §6.4's on_heartbeat) through the core's IHaveLimits
+// and HeldBack, with the net's asks on an offer and its limits at one IHAVE-bearing frame and three
+// asks per peer and heartbeat. The net is two linked nodes, neither forwarding. Node 1 holds all
+// five chunks of the group and offers them to node 0 in one frame.
+//   - Node 0 counts the frame, the one allowed, and draws the candidates in order. It asks node 1
+//     for chunks 0, 1 and 2, which reaches the three asks allowed, and holds chunks 3 and 4 back.
+//     The first held back arms its next heartbeat, 700 ms from the start, and the second finds it
+//     armed. Node 1 serves the three, and node 0 sends it its holding after each.
+//   - At 1 ms, a timer of the test's own finds node 0 holding chunks 0 to 2, chunks 3 and 4 held
+//     back and no other, the heartbeat armed, and one frame and three asks counted of node 1.
+//   - At the heartbeat the limits start again, and the retry of chunk 3, then of chunk 4, finds
+//     its one announcer, node 1, neither parked nor asked for it, and asks it, in a WANT of its
+//     own. Node 1 serves them, and node 0 completes.
+//
+// Node 0 ends complete, holding all five chunks, with nothing held back, nothing counted, no
+// heartbeat armed, and the clock at the heartbeat. Node 1 served it five chunks. The frames:
+//   - HAVE 6: the offer, and node 0's holding after each chunk;
+//   - WANT 3: chunks 0 to 2 in one, and chunks 3 and 4 in one each;
+//   - CHUNK 5.
+//
+// The rules used: 1 offer taken, 2 asks held back, 1 heartbeat, 2 retries, no ask on the quiet
+// network (node 0 never learns node 1's holding), 5 chunks served and 5 holdings taken.
+func TestMemNetHeldBack(t *testing.T) {
+	net := newMemNet(t, 2, []bool{false, false}, [][2]int{{0, 1}})
+	net.askOnOffer, net.limits, net.maxIHaveMessages, net.maxIHaveLength = true, true, 1, 3
+	chunks := net.payload(5)
+	for _, c := range chunks {
+		net.nodes[1].hold(c)
+	}
+	n0, g := net.nodes[0], net.group
+	net.after(time.Millisecond, func() {
+		if got := heldBy(n0.mine, g); !slices.Equal(got, []uint32{0, 1, 2}) {
+			t.Fatalf("node 0 at 1 ms: holding %v, want chunks 0 to 2", got)
+		}
+		var back []uint32
+		for i := range uint32(5) {
+			if n0.heldBack.Holds(g, i) {
+				back = append(back, i)
+			}
+		}
+		if !slices.Equal(back, []uint32{3, 4}) || !n0.beat {
+			t.Fatalf("node 0 at 1 ms: chunks %v held back, heartbeat armed %v; want chunks 3 and 4, armed", back, n0.beat)
+		}
+		if f, a := n0.ihave.frames[1], n0.ihave.asked[1]; f != 1 || a != 3 {
+			t.Fatalf("node 0 at 1 ms: %d frames and %d asks counted of node 1, want 1 and 3", f, a)
+		}
+	})
+	var all Bits
+	for i := range uint32(5) {
+		all.Set(i)
+	}
+	net.send(1, 0, Have{Group: g, Bits: all, Offer: true})
+	net.settle()
+	s, got := n0.m.Lookup(g), heldBy(n0.mine, g)
+	if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1, 2, 3, 4}) {
+		t.Fatalf("node 0: state %v, holding %v; want complete, holding all five", s, got)
+	}
+	if got := net.nodes[1].served.Of(g, 0); got != 5 {
+		t.Fatalf("node 1 served node 0 %d chunks, want 5", got)
+	}
+	if len(n0.heldBack.order) != 0 || len(n0.heldBack.in) != 0 || n0.beat {
+		t.Fatalf("node 0: %d chunks held back (%d in the set), heartbeat armed %v; want none, not armed",
+			len(n0.heldBack.order), len(n0.heldBack.in), n0.beat)
+	}
+	if len(n0.ihave.frames) != 0 || len(n0.ihave.asked) != 0 {
+		t.Fatalf("node 0: frames %v and asks %v counted after the heartbeat, want none", n0.ihave.frames, n0.ihave.asked)
+	}
+	if want := memNow.Add(memHeartbeat); !net.now.Equal(want) || len(net.timers) != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	}
+	for _, nd := range net.nodes {
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
+		}
+	}
+	if want := map[Kind]int{KindPayloadChunk: 5, KindWant: 3, KindHave: 6}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleOffered] != 1 || u[ruleHoldBack] != 2 || u[ruleHeartbeat] != 1 || u[ruleRetry] != 2 || u[ruleAsk] != 0 ||
+		u[ruleServe] != 5 || u[rulePeerHas] != 5 {
+		t.Fatalf("offers taken %d, asks held back %d, heartbeats %d, retries %d, asks on the quiet network %d, served %d, "+
+			"holdings taken %d; want 1, 2, 1, 2, 0, 5, 5", u[ruleOffered], u[ruleHoldBack], u[ruleHeartbeat], u[ruleRetry],
+			u[ruleAsk], u[ruleServe], u[rulePeerHas])
 	}
 	net.logRules()
 }
