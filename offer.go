@@ -54,6 +54,19 @@ func (a *Asks[P]) Tried(g GroupID, i uint32, p P) (time.Time, bool) {
 	return t, ok
 }
 
+// Beyond is drop_beyond's indices of g from the asks: those at or past n the node asked for and
+// still keeps, in index order. A chunk tried has its time asked, so asked_at names every index
+// tried does.
+func (a *Asks[P]) Beyond(g GroupID, n uint32) []uint32 {
+	var bits Bits
+	for k := range a.at {
+		if k.g == g && k.i >= n {
+			bits.Set(k.i)
+		}
+	}
+	return bits.Indices()
+}
+
 // Forget drops what was kept to ask for chunk i of g, which has arrived (close_promises).
 func (a *Asks[P]) Forget(g GroupID, i uint32) {
 	k := chunkKey{g, i}

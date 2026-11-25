@@ -94,6 +94,23 @@ func (o *Offers[P]) Ledger(g GroupID, peers []P, held func(uint32) bool) []uint3
 	return out
 }
 
+// Beyond is drop_beyond's indices of g from the offers: those at or past n that any peer offered,
+// in index order. Every listed announcer has its bit, so the bitmaps name every index the lists
+// do.
+func (o *Offers[P]) Beyond(g GroupID, n uint32) []uint32 {
+	var bits Bits
+	for _, byGroup := range o.offered {
+		if b := byGroup[g]; b != nil {
+			for _, i := range b.Indices() {
+				if i >= n {
+					bits.Set(i)
+				}
+			}
+		}
+	}
+	return bits.Indices()
+}
+
 // Close is close_promises(g, i)'s part for the offers: chunk i of g arrived, so its ordered list
 // goes, and every peer's offer of it.
 func (o *Offers[P]) Close(g GroupID, i uint32) {
