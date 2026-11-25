@@ -26,6 +26,7 @@ const (
 	ruleAccept        memRule = "a chunk not held that passes level 1 is stored, held, and checked for completion"
 	ruleHolding       memRule = "after each chunk accepted, the whole holding goes to every link, complete when the group is"
 	ruleForward       memRule = "a FORWARD node pushes an accepted chunk to every link but its sender whose holding lacks it and which it hasn't pushed it"
+	ruleForwardRel    memRule = "with the core's relations, a FORWARD node pushes an accepted chunk to each of its out-pushees but its sender whose holding lacks it and which it hasn't pushed it"
 	rulePeerHas       memRule = "a holding received is ORed into the sender's peer_has, its flags too"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index once, of the first link whose holding has it"
 	ruleServe         memRule = "a WANT is answered with each index asked that the node holds, recorded as pushed"
@@ -41,6 +42,7 @@ type memNode struct {
 	asked   map[GroupID]*Bits
 	store   map[GroupID]map[uint32]Chunk
 	m       *Machine[struct{}]
+	rel     *Relations[int]
 	net     *memNet
 	events  []Event
 }
@@ -57,6 +59,9 @@ type memNet struct {
 	valid   map[uint32][]byte
 	frames  map[Kind]int
 	used    map[memRule]int
+	// relations: the links are joined and grafted through the core's relations, and a forwarding
+	// node pushes to its out-pushees instead of to every link.
+	relations bool
 }
 
 func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
@@ -64,7 +69,7 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
 			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{},
-			m: NewMachine[struct{}](), net: net})
+			m: NewMachine[struct{}](), rel: NewRelations[int](), net: net})
 	}
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
@@ -185,7 +190,11 @@ func (n *memNode) onMessage(from int, m Message) {
 		if !n.forward {
 			return
 		}
-		for _, p := range n.links {
+		targets, rule := n.links, ruleForward
+		if n.net.relations { // the payload's one family and, at M = 1, its one colour
+			targets, rule = n.rel.OutPushees(m.Group.Type(), 0, 0), ruleForwardRel
+		}
+		for _, p := range targets {
 			if p == from {
 				continue
 			}
@@ -195,9 +204,15 @@ func (n *memNode) onMessage(from int, m Message) {
 			if e := n.pushed.Of(p, m.Group); e != nil && e.Bits.Has(m.Index) {
 				continue
 			}
-			n.net.rule(ruleForward)
+			n.net.rule(rule)
 			n.push(p, m)
 		}
+	case Join:
+		n.rel.OnJoin(n.relEnv(), from, m)
+	case Graft:
+		n.rel.OnGraft(n.relEnv(), from, m)
+	case Prune:
+		n.rel.OnPrune(n.relEnv(), from, m)
 	case Have:
 		if m.Offer {
 			n.net.t.Fatalf("node %d: an offer, which no rule here sends", n.id)
@@ -288,19 +303,80 @@ func (e memEnv) StartDecode(GroupID, uint64) (int, bool)   { return 0, false }
 func (e memEnv) JudgeProbe(GroupID)                        {}
 func (e memEnv) SettleByClaims(GroupID) bool               { return false }
 
-// TestMemNet completes a payload group over the in-memory binding. Node 0 publishes 8 chunks.
-// Nodes 1 and 2 forward, and node 3 only receives. With links 0-1, 0-2, 1-3 and 2-3, node 1 gets
-// the even chunks pushed and node 2 the odd ones. Each forwards its half to node 3, which pushes
-// nothing on, so nodes 1 and 2 complete by asking node 0. Every node ends COMPLETE, once, and
-// knows every link complete. The frames, counted by hand from the rules:
-//   - CHUNK 24: the source's 8, the 4 + 4 that nodes 1 and 2 forward to node 3, and the 4 + 4 that
-//     node 0 serves;
-//   - WANT 2: one from node 1 and one from node 2, each naming its 4 missing indices;
-//   - HAVE 50: the source's holding to its 2 links, then one holding to each of 2 links for every
-//     chunk accepted: 8 at each of nodes 1, 2 and 3.
-func TestMemNet(t *testing.T) {
-	const n = 8
-	net := newMemNet(t, 4, []bool{true, true, true, false}, [][2]int{{0, 1}, {0, 2}, {1, 3}, {2, 3}})
+// memRelEnv is the relations' RelationEnv for a memNode: the payload only, its one family, at
+// M = 1, kept as seacast-lite.md's mesh is (SYMMETRIC; §6.1), every link with interest ALL. Its
+// draws take the first candidates, and its queues admit every message.
+type memRelEnv struct{ n *memNode }
+
+var (
+	memDigest    = [4]byte{0xde, 0xad, 0xbe, 0xef}
+	memRelParams = RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+)
+
+func (n *memNode) relEnv() memRelEnv { return memRelEnv{n} }
+
+func (e memRelEnv) Now() time.Time                       { return time.Unix(0, 0) }
+func (e memRelEnv) RunsType(t TypeID) bool               { return t == TypePayload }
+func (e memRelEnv) RelationParams(TypeID) RelationParams { return memRelParams }
+func (e memRelEnv) OurJoin(t TypeID) Join {
+	d := DutyNone
+	if e.n.forward {
+		d = DutyForward
+	}
+	return Join{ObjectType: t, ForkDigest: memDigest, Interest: InterestAll, Duty: d, Colours: memRelParams.M}
+}
+func (e memRelEnv) Send(p int, m Message, _ bool) bool { e.n.net.send(e.n.id, p, m); return true }
+func (e memRelEnv) HasRoom(int) bool                   { return true }
+func (e memRelEnv) Wake(int)                           {}
+func (e memRelEnv) FamiliesWithDuty(TypeID) []FamilyID {
+	if e.n.forward {
+		return []FamilyID{0}
+	}
+	return nil
+}
+func (e memRelEnv) WantsFamily(TypeID, FamilyID) bool { return true }
+func (e memRelEnv) Covers(_ int, _ TypeID, j Join, _ FamilyID) bool {
+	return j.Interest == InterestAll
+}
+func (e memRelEnv) FastUplink() bool             { return false }
+func (e memRelEnv) Sample(ps []int, k int) []int { return ps[:k] }
+func (e memRelEnv) Announce(p int, _ TypeID, _ FamilyID, _ Colour) {
+	if len(e.n.mine) > 0 {
+		e.n.net.t.Fatalf("node %d: an announcement to %d, which no rule here makes", e.n.id, p)
+	}
+}
+
+// join opens every link: each end sends its JOIN as it opens the link (§4.1's send_join), so the
+// two cross and neither is answered.
+func (net *memNet) join() {
+	for _, n := range net.nodes {
+		for _, p := range n.links {
+			n.rel.SendJoin(n.relEnv(), p, n.relEnv().OurJoin(TypePayload))
+		}
+	}
+	net.deliver()
+}
+
+// heartbeats runs each node's relation upkeep in turn, delivering after each, until a round of
+// them moves no frame. It returns the rounds run, the quiet one included.
+func (net *memNet) heartbeats() int {
+	for round := 1; ; round++ {
+		if round > 10 {
+			net.t.Fatal("the relations still moving after 10 rounds")
+		}
+		moved := false
+		for _, n := range net.nodes {
+			n.rel.MaintainRelations(n.relEnv(), TypePayload)
+			moved = net.deliver() || moved
+		}
+		if !moved {
+			return round
+		}
+	}
+}
+
+// payload gives the net a group of n chunks, complete at k = n, and returns its chunks.
+func (net *memNet) payload(n int) []Chunk {
 	var k [32]byte
 	k[0] = 0x5e
 	net.group, net.n, net.k = NewGroupID(TypePayload, k, 0), n, n
@@ -312,10 +388,15 @@ func TestMemNet(t *testing.T) {
 		net.valid[i] = c.Data
 		chunks = append(chunks, c)
 	}
+	return chunks
+}
+
+// run publishes the chunks at node 0, then delivers and lets the nodes ask until none asks.
+func (net *memNet) run(chunks []Chunk) {
 	net.nodes[0].publish(chunks)
 	for round := 0; ; round++ {
 		if round > 10 {
-			t.Fatal("no end after 10 rounds")
+			net.t.Fatal("no end after 10 rounds")
 		}
 		net.deliver()
 		asked := false
@@ -326,20 +407,51 @@ func TestMemNet(t *testing.T) {
 			break
 		}
 	}
+}
+
+// complete checks that every node is COMPLETE, once, holding every chunk, and knows every link
+// complete.
+func (net *memNet) complete() {
+	t := net.t
 	for _, nd := range net.nodes {
 		s := nd.m.Lookup(net.group)
-		if s == nil || s.State != Complete || nd.mine.Count(net.group) != n {
-			t.Fatalf("node %d: %d of %d held, state %v", nd.id, nd.mine.Count(net.group), n, s)
+		if s == nil || s.State != Complete || nd.mine.Count(net.group) != net.n {
+			t.Fatalf("node %d: %d of %d held, state %v", nd.id, nd.mine.Count(net.group), net.n, s)
 		}
 		if !slices.Equal(nd.events, []Event{EvCompleted}) {
 			t.Fatalf("node %d: events %v, want one completion", nd.id, nd.events)
 		}
 		for _, p := range nd.links {
-			if h := nd.peers.Of(p, net.group); h == nil || !h.Complete || h.Bits.Count() != n {
+			if h := nd.peers.Of(p, net.group); h == nil || !h.Complete || h.Bits.Count() != net.n {
 				t.Fatalf("node %d doesn't know link %d complete: %+v", nd.id, p, h)
 			}
 		}
 	}
+}
+
+func (net *memNet) logRules() {
+	net.t.Logf("frames by kind: %v", net.frames)
+	net.t.Logf("rules this binding supplied, with their uses:")
+	for _, r := range []memRule{ruleSourceHolding, ruleSourceStripe, ruleAccept, ruleHolding, ruleForward,
+		ruleForwardRel, rulePeerHas, ruleAsk, ruleServe} {
+		net.t.Logf("  %3d  %s", net.used[r], r)
+	}
+}
+
+// TestMemNet completes a payload group over the in-memory binding. Node 0 publishes 8 chunks.
+// Nodes 1 and 2 forward, and node 3 only receives. With links 0-1, 0-2, 1-3 and 2-3, node 1 gets
+// the even chunks pushed and node 2 the odd ones. Each forwards its half to node 3, which pushes
+// nothing on, so nodes 1 and 2 complete by asking node 0. Every node ends COMPLETE, once, and
+// knows every link complete. The frames, counted by hand from the rules:
+//   - CHUNK 24: the source's 8, the 4 + 4 that nodes 1 and 2 forward to node 3, and the 4 + 4 that
+//     node 0 serves;
+//   - WANT 2: one from node 1 and one from node 2, each naming its 4 missing indices;
+//   - HAVE 50: the source's holding to its 2 links, then one holding to each of 2 links for every
+//     chunk accepted: 8 at each of nodes 1, 2 and 3.
+func TestMemNet(t *testing.T) {
+	net := newMemNet(t, 4, []bool{true, true, true, false}, [][2]int{{0, 1}, {0, 2}, {1, 3}, {2, 3}})
+	net.run(net.payload(8))
+	net.complete()
 	for _, r := range []memRule{ruleAsk, ruleServe, ruleForward} {
 		if net.used[r] == 0 {
 			t.Fatalf("rule not exercised: %s", r)
@@ -348,9 +460,50 @@ func TestMemNet(t *testing.T) {
 	if want := map[Kind]int{KindPayloadChunk: 24, KindWant: 2, KindHave: 50}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
-	t.Logf("frames by kind: %v", net.frames)
-	t.Logf("rules this binding supplied, with their uses:")
-	for _, r := range []memRule{ruleSourceHolding, ruleSourceStripe, ruleAccept, ruleHolding, ruleForward, rulePeerHas, ruleAsk, ruleServe} {
-		t.Logf("  %3d  %s", net.used[r], r)
+	net.logRules()
+}
+
+// TestMemNetRelations runs the in-memory binding over the core's relations. Four nodes, all with
+// duty FORWARD as every node on the payload is (§1.2), on links 0-1, 0-2, 1-3 and 2-3. Each end
+// opens each link with its JOIN: 8 JOIN frames, none answered. Then each node's upkeep runs in
+// turn, delivering after each, with the payload's relation symmetric at M = 1, F_LO 2, D_OUT 2 and
+// F_HI 3. Node 0 grafts both its links, and each says yes: 4 GRAFT frames. Node 1, with one
+// in-pusher, grafts node 3, which says yes; node 2 does the same: 4 more. Node 3 then has its 2, a
+// count between the floor and the cap, and the next round moves nothing. Every link is then a
+// relation both ways at both ends. Node 0 publishes 8 chunks as in TestMemNet: the even ones to
+// node 1 and the odd ones to node 2. A forwarding node pushes to its out-pushees: node 1 the evens
+// to node 3 and node 2 the odds, and node 3 the evens on to node 2 and the odds to node 1; node 0
+// holds them all. Every node completes without an ask. The frames: 8 JOIN, 8 GRAFT, no PRUNE;
+// CHUNK 24 (the source's 8 and 4 on each of the four links 1-3, 2-3, 3-2 and 3-1); HAVE 50, as in
+// TestMemNet; no WANT.
+func TestMemNetRelations(t *testing.T) {
+	links := [][2]int{{0, 1}, {0, 2}, {1, 3}, {2, 3}}
+	net := newMemNet(t, 4, []bool{true, true, true, true}, links)
+	net.relations = true
+	chunks := net.payload(8)
+	net.join()
+	if rounds := net.heartbeats(); rounds != 2 {
+		t.Fatalf("the relations rested after %d rounds, want 2", rounds)
 	}
+	for _, l := range links {
+		for _, d := range [][2]int{l, {l[1], l[0]}} {
+			a, b := net.nodes[d[0]], d[1]
+			if !a.rel.Pushes(b, TypePayload, 0, 0) || !a.rel.PushedBy(b, TypePayload, 0, 0) {
+				t.Fatalf("node %d: link %d not a relation both ways", a.id, b)
+			}
+		}
+	}
+	if want := map[Kind]int{KindJoin: 8, KindGraft: 8}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind before the publish: %v, want %v", net.frames, want)
+	}
+	net.run(chunks)
+	net.complete()
+	if want := map[Kind]int{KindJoin: 8, KindGraft: 8, KindPayloadChunk: 24, KindHave: 50}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	if net.used[ruleForwardRel] != 16 || net.used[ruleForward] != 0 || net.used[ruleAsk] != 0 {
+		t.Fatalf("forwarded %d along the relations and %d to links, asked %d; want 16, 0, 0",
+			net.used[ruleForwardRel], net.used[ruleForward], net.used[ruleAsk])
+	}
+	net.logRules()
 }
