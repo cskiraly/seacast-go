@@ -1,0 +1,75 @@
+package seacast
+
+import (
+	"slices"
+	"testing"
+)
+
+// TestOrigin: the lead once per peer, naming what is acknowledged and its chunk; an
+// acknowledgement once per chunk, offered to the pool's peers not planned to be pushed it; the
+// plan and the holding kept apart from the caller's slices.
+func TestOrigin(t *testing.T) {
+	var o Origin[string]
+	targets := []string{"a"}
+	o.Plan(0, targets)
+	targets[0] = "z" // the caller's slice changes after the plan
+	o.Plan(1, []string{"b", "c"})
+	pool := []string{"a", "b", "c", "d"}
+	check := func(what string, got []uint32, want ...uint32) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: %v, want %v", what, got, want)
+		}
+	}
+
+	b, ok := o.Lead("a", 0)
+	if !ok {
+		t.Fatalf("a's first lead refused")
+	}
+	check("a's lead, nothing acknowledged", b.Indices(), 0)
+	if _, ok := o.Lead("a", 2); ok {
+		t.Fatalf("a led twice")
+	}
+
+	offer, newly := o.Ack(0, pool)
+	if !newly || !slices.Equal(offer, []string{"b", "c", "d"}) {
+		t.Fatalf("chunk 0's acknowledgement: %v %v, want b c d, newly", offer, newly)
+	}
+	if offer, newly := o.Ack(0, pool); newly || offer != nil {
+		t.Fatalf("chunk 0 acknowledged again: %v %v", offer, newly)
+	}
+	offer, _ = o.Ack(1, pool)
+	if !slices.Equal(offer, []string{"a", "d"}) {
+		t.Fatalf("chunk 1's offers %v, want a d", offer)
+	}
+	offer, _ = o.Ack(5, pool)
+	if !slices.Equal(offer, pool) {
+		t.Fatalf("chunk 5, planned to nobody: offers %v, want the whole pool", offer)
+	}
+	check("acknowledged", o.Acked().Indices(), 0, 1, 5)
+
+	b, ok = o.Lead("b", 3) // 3 shares chunk 0's byte: the lead's bitmap is its own
+	if !ok {
+		t.Fatalf("b's first lead refused")
+	}
+	check("b's lead, after three acknowledgements", b.Indices(), 0, 1, 3, 5)
+	check("acknowledged, after b's lead", o.Acked().Indices(), 0, 1, 5)
+
+	a := o.Acked()
+	a.Set(7)
+	check("acknowledged, after the caller set 7 in its copy", o.Acked().Indices(), 0, 1, 5)
+
+	for _, c := range []struct {
+		bits []uint32
+		n    int
+		want bool
+	}{{nil, 4, false}, {[]uint32{0, 1, 2}, 4, false}, {[]uint32{0, 1, 2, 3}, 4, true}, {[]uint32{0}, 0, false}} {
+		var bits Bits
+		for _, i := range c.bits {
+			bits.Set(i)
+		}
+		if all, done := OriginClaims(bits, c.n); all != c.want || done != c.want {
+			t.Fatalf("claims of %v over %d: %v %v, want both %v", c.bits, c.n, all, done, c.want)
+		}
+	}
+}

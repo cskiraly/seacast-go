@@ -14,9 +14,10 @@ import (
 // carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
 // peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
 // choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
-// whom the node's holding goes to, the answer to an ask, and the asks on an offer. What the core
-// has no rule for yet (what the source sends, level 1, the seen cache and the store, and the asks
-// on a quiet network) this binding supplies in the simplest form itself. Every rule it applies,
+// whom the node's holding goes to, the answer to an ask, the asks on an offer, and the source's
+// paced holding. What the core has no rule for yet (whom the source pushes, level 1, the seen cache
+// and the store, and the asks on a quiet network) this binding supplies in the simplest form
+// itself. Every rule it applies,
 // its own or the core's, is named below as a memRule and counted. Its own are the list of what a
 // core node has still to take over before a binding can be this thin.
 
@@ -25,7 +26,9 @@ import (
 type memRule string
 
 const (
-	ruleSourceHolding memRule = "the source sends its whole holding to every link before any chunk"
+	ruleSourceHolding memRule = "without the net's paced source, the source sends its whole holding to every link before any chunk"
+	ruleSourceLead    memRule = "with the net's paced source, a link hears the source's holding just before its first chunk, naming what is acknowledged and that chunk, once (the core's Origin.Lead)"
+	ruleOriginAcked   memRule = "with the net's paced source, a chunk acknowledged at the source joins its holding, which goes to every link, and is offered to the links not pushed it (the core's Origin.Ack)"
 	ruleSourceStripe  memRule = "the source pushes chunk i to its link i mod degree, once"
 	ruleAccept        memRule = "a chunk goes through the core's OnChunk (level 1 the bytes the source published, nothing waiting for a gate, expiring or out of the live window, the net's group open from the start, no probe, promise or standing ask), and one it fills is stored under its index and its id"
 	ruleHolding       memRule = "after each chunk the core's OnChunk fills, the whole holding, complete when the group is, goes where it sends it with a claim: every link (with the core's relations, its in-pushers) and the sender"
@@ -34,7 +37,7 @@ const (
 	ruleForwardRel    memRule = "with the core's relations, the same over its out-pushees"
 	ruleOffer         memRule = "the core's Forward's offers go out as one-index offers, less what OfferBits drops"
 	ruleOffered       memRule = "an offer received is counted; with the net's askOnOffer it goes through the core's OnOffer (nothing expired or deferred, every group admitted, every index wanted, no offer table, gate, tie, park, open ask or IHAVE limit) and the indices it asks go to the sender as one WANT, and otherwise it is checked by ValidHave and ignored: the sender's holding, sent after each chunk it accepts, already names it"
-	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, HAVE_TTL 1, no window and no source acknowledgement"
+	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, HAVE_TTL 1 and no window; a chunk it newly names is acknowledged at its source (ruleOriginAcked)"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index of the first link whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
@@ -52,6 +55,7 @@ type memNode struct {
 	store   map[GroupID]map[uint32]Chunk
 	seen    map[string]bool // the seen cache by chunk id: true where a chunk was stored under the id
 	served  Served[int]
+	origin  map[GroupID]*Origin[int] // the groups the node publishes, with the net's paced source
 	m       *Machine[struct{}]
 	rel     *Relations[int]
 	net     *memNet
@@ -90,6 +94,9 @@ type memNet struct {
 	// relations: the links are joined and grafted through the core's relations, and a forwarding
 	// node pushes to its out-pushees instead of to every link.
 	relations bool
+	// paced: the source paces its holding through the core's Origin ([P4], §4.7): leads and
+	// acknowledgements in place of its whole holding before any chunk.
+	paced bool
 }
 
 func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
@@ -97,7 +104,8 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
 			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{},
-			served: Served[int]{}, m: NewMachine[struct{}](), rel: NewRelations[int](), net: net})
+			served: Served[int]{}, origin: map[GroupID]*Origin[int]{}, m: NewMachine[struct{}](), rel: NewRelations[int](),
+			net: net})
 	}
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
@@ -150,6 +158,19 @@ func (net *memNet) deliver() bool {
 	return moved
 }
 
+// peek is the first frame waiting on the stream from a to b, decoded, left in place.
+func (net *memNet) peek(a, b int) Message {
+	k, body, err := ReadFrame(bufio.NewReader(bytes.NewReader(net.streams[[2]int{a, b}].Bytes())))
+	if err != nil {
+		net.t.Fatalf("stream %d to %d: %v", a, b, err)
+	}
+	m, err := DecodeBody(k, body)
+	if err != nil {
+		net.t.Fatalf("stream %d to %d, kind %#x: %v", a, b, k, err)
+	}
+	return m
+}
+
 func (n *memNode) env() memEnv { return memEnv{n} }
 
 // memPushChoice is the binding's choose_push: the peer's index as the tie-break, a draw that
@@ -159,7 +180,15 @@ var memPushChoice = PushChoice[int]{
 	Intn: func(int) int { return 0 },
 }
 
+// holding is the node's holding of g. It claims complete alone, never claim_all, which no rule here
+// sends. For a group the node publishes with the net's paced source, it names what is acknowledged
+// and is complete once that is every chunk (the core's OriginClaims).
 func (n *memNode) holding(g GroupID) Have {
+	if o := n.origin[g]; o != nil {
+		b := o.Acked()
+		_, done := OriginClaims(b, n.net.n)
+		return Have{Group: g, Bits: b, Complete: done}
+	}
 	h := Have{Group: g, Complete: n.m.Lookup(g) != nil && n.m.Lookup(g).State == Complete}
 	if e := n.mine[g]; e != nil {
 		h.Bits = append(Bits(nil), e.Bits...)
@@ -238,13 +267,30 @@ func (n *memNode) push(p int, c Chunk) {
 	n.net.send(n.id, p, c)
 }
 
-// publish is the source: its holding first, then each chunk to one link, striped.
+// publish is the source: its holding first, then each chunk to one link, striped. With the net's
+// paced source, a link's first chunk follows its lead in place of the whole holding.
 func (n *memNode) publish(chunks []Chunk) {
 	for _, c := range chunks {
 		n.hold(c)
 	}
 	g := chunks[0].Group
 	n.m.CheckCompletion(n.env(), g)
+	if n.net.paced {
+		o := &Origin[int]{}
+		n.origin[g] = o
+		for i, c := range chunks {
+			p := n.links[i%len(n.links)]
+			o.Plan(c.Index, []int{p})
+			if b, ok := o.Lead(p, c.Index); ok {
+				n.net.rule(ruleSourceLead)
+				_, done := OriginClaims(b, n.net.n)
+				n.net.send(n.id, p, Have{Group: g, Bits: b, Complete: done})
+			}
+			n.net.rule(ruleSourceStripe)
+			n.push(p, c)
+		}
+		return
+	}
 	n.net.rule(ruleSourceHolding)
 	n.sendHolding(g, n.links)
 	for i, c := range chunks {
@@ -462,8 +508,8 @@ func (e memChunkEnv) Open(GroupID, Chunk) {
 }
 
 // memHoldEnv is on_holding's HoldingEnv for a memNode: no group expires, every group is admitted,
-// a holding lives one heartbeat, and there is no window to release and no source to acknowledge.
-// No rule here sends a claim of a whole group.
+// a holding lives one heartbeat, and there is no window to release. A chunk is acknowledged at
+// its source only with the net's paced source. No rule here sends a claim of a whole group.
 type memHoldEnv struct{ n *memNode }
 
 func (e memHoldEnv) Expired(GroupID) bool         { return false }
@@ -473,7 +519,23 @@ func (e memHoldEnv) Joined(p int, t TypeID) bool  { return e.n.joined(p, t) }
 func (e memHoldEnv) HaveTTL() int                 { return 1 }
 func (e memHoldEnv) Fault(p int, f Fault)         { e.n.fault(p, f) }
 func (e memHoldEnv) Release(int, GroupID, uint32) {}
-func (e memHoldEnv) OriginAcked(GroupID, uint32)  {}
+func (e memHoldEnv) OriginAcked(g GroupID, i uint32) {
+	o := e.n.origin[g]
+	if o == nil {
+		return
+	}
+	offer, newly := o.Ack(i, e.n.links)
+	if !newly {
+		return
+	}
+	e.n.net.rule(ruleOriginAcked)
+	e.n.sendHolding(g, e.n.scope(g))
+	var b Bits
+	b.Set(i)
+	for _, p := range offer {
+		e.n.net.send(e.n.id, p, Have{Group: g, Bits: b, Offer: true})
+	}
+}
 func (e memHoldEnv) NoteClaim(p int, _ GroupID) {
 	e.n.net.t.Fatalf("node %d: a claim from %d, which no rule here makes", e.n.id, p)
 }
@@ -613,9 +675,14 @@ func (net *memNet) payload(n int) []Chunk {
 	return chunks
 }
 
-// run publishes the chunks at node 0, then delivers and lets the nodes ask until none asks.
+// run publishes the chunks at node 0, then settles.
 func (net *memNet) run(chunks []Chunk) {
 	net.nodes[0].publish(chunks)
+	net.settle()
+}
+
+// settle delivers and lets the nodes ask until none asks.
+func (net *memNet) settle() {
 	for round := 0; ; round++ {
 		if round > 10 {
 			net.t.Fatal("no end after 10 rounds")
@@ -674,7 +741,7 @@ func peerHeld(h PeerHoldings[int], p int, g GroupID) []uint32 {
 func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
-	for _, r := range []memRule{ruleSourceHolding, ruleSourceStripe, ruleAccept, ruleHolding, ruleAck, ruleForward,
+	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleOriginAcked, ruleAccept, ruleHolding, ruleAck, ruleForward,
 		ruleForwardRel, ruleOffer, ruleOffered, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
@@ -1022,6 +1089,49 @@ func TestMemNetSeen(t *testing.T) {
 		net.used[ruleFault] != 1 {
 		t.Fatalf("chunks %d, holdings on a claim %d, acknowledgements %d, holdings taken %d, faults %d; want 4, 1, 1, 2, 1",
 			net.used[ruleAccept], net.used[ruleHolding], net.used[ruleAck], net.used[rulePeerHas], net.used[ruleFault])
+	}
+	net.logRules()
+}
+
+// TestMemNetSource runs the source's paced holding ([P4], §4.7, at SOURCE_OFFERS = ACK) through
+// the core's Origin, with the net's paced source. Node 0 publishes 4 chunks to nodes 1 and 2, its
+// two links, which forward nothing and share no link. The stripe pushes 0 and 2 to node 1, and 1
+// and 3 to node 2. Before its first chunk each hears the lead, a holding naming that chunk alone
+// and not complete: 0 for node 1, 1 for node 2. Each chunk is acknowledged at the first holding
+// that names it, from the node it was pushed to; it then joins node 0's holding, which goes to
+// both links, and is offered to the other. The fourth acknowledgement's holding names all 4 and is
+// complete. Then node 1 asks node 0 for 1 and 3, and node 2 for 0 and 2; node 0 serves them, and
+// every node completes and knows every link complete. The frames:
+//   - CHUNK 8: the 4 pushed and the 4 served;
+//   - WANT 2;
+//   - HAVE 22: the 2 leads, node 0's holding to its 2 links at each of 4 acknowledgements, the 4
+//     offers, and the holding of nodes 1 and 2 to node 0 after each of the 8 chunks they accept.
+//
+// The rules used: 2 leads, no whole holding at the publish, 4 acknowledgements, 4 offers taken, 18
+// holdings taken (5 at each of nodes 1 and 2, 8 at node 0), 2 asks and 4 chunks served.
+func TestMemNetSource(t *testing.T) {
+	net := newMemNet(t, 3, []bool{false, false, false}, [][2]int{{0, 1}, {0, 2}})
+	net.paced = true
+	net.nodes[0].publish(net.payload(4))
+	for _, l := range []struct {
+		to int
+		i  uint32
+	}{{1, 0}, {2, 1}} {
+		if h, ok := net.peek(0, l.to).(Have); !ok || h.Offer || h.Complete || !slices.Equal(h.Bits.Indices(), []uint32{l.i}) {
+			t.Fatalf("node 0's first frame to node %d: %+v, want the lead naming %d alone", l.to, net.peek(0, l.to), l.i)
+		}
+	}
+	net.settle()
+	net.complete()
+	if want := map[Kind]int{KindPayloadChunk: 8, KindWant: 2, KindHave: 22}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleSourceLead] != 2 || u[ruleSourceHolding] != 0 || u[ruleOriginAcked] != 4 || u[ruleOffered] != 4 ||
+		u[rulePeerHas] != 18 || u[ruleAsk] != 2 || u[ruleServe] != 4 {
+		t.Fatalf("leads %d, whole holdings %d, acknowledgements %d, offers taken %d, holdings taken %d, asks %d, "+
+			"served %d; want 2, 0, 4, 4, 18, 2, 4", u[ruleSourceLead], u[ruleSourceHolding], u[ruleOriginAcked],
+			u[ruleOffered], u[rulePeerHas], u[ruleAsk], u[ruleServe])
 	}
 	net.logRules()
 }
