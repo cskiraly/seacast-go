@@ -18,10 +18,10 @@ import (
 // choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
 // whom the node's holding goes to, the answer to an ask, the asks on an offer, their retry, the
 // promises and the park, the last resort, the IHAVE limits and what they hold back, the heartbeat's
-// gossip and its pacing, the source's paced holding and, as an option, whom the source pushes. What
-// the core has no rule for yet (level 1, the seen cache and the store, and the asks on a quiet
-// network), and the source's stripe that the older tests keep, this binding supplies in the
-// simplest form itself. Every rule it applies,
+// gossip and its pacing, the source's paced holding and, as an option, whom the source pushes, and
+// the ties of a copy that waits for its gate. What the core has no rule for yet (level 1 and its
+// gate, the seen cache and the store, the deferred store, and the asks on a quiet network), and the
+// source's stripe that the older tests keep, this binding supplies in the simplest form itself. Every rule it applies,
 // its own or the core's, is named below as a memRule and counted. Its own are the list of what a
 // core node has still to take over before a binding can be this thin.
 
@@ -35,6 +35,8 @@ const (
 	ruleOriginAcked   memRule = "with the net's paced source, a chunk acknowledged at the source joins its holding, which goes to every link, and is offered to the links not pushed it (the core's Origin.Ack)"
 	ruleSourceStripe  memRule = "the source pushes chunk i to its link i mod degree, once"
 	ruleSourcePlan    memRule = "with the net's sourceR, the source pushes each chunk to sourceR links through the core's SourcePlan: every link wanting it a candidate (with the core's relations, its out-pushees), fewest known first, ties to the larger index, the first copy of every chunk before any second; this counts its pushes"
+	ruleDefer         memRule = "with the net's gate, a chunk whose gate is closed is deferred: its sender is tied to its root through the core's Ties, and the copy is not kept (the binding has no deferred store, so every reservation is refused)"
+	ruleGate          memRule = "with the net's gate, a node's gate opens at its time: the core's Ties.Release makes each tied index its sender's offer again, and the core's RetryOffer runs for every chunk offered (the ledger)"
 	ruleAccept        memRule = "a chunk goes through the core's OnChunk (level 1 the bytes the source published, nothing waiting for a gate, expiring or out of the live window, the net's group open from the start, no probe or standing ask), and one it fills is stored under its index and its id"
 	ruleHolding       memRule = "after each chunk the core's OnChunk fills, the whole holding, complete when the group is, goes where it sends it with a claim: every link (with the core's relations, its in-pushers) and the sender"
 	ruleAck           memRule = "a copy of a chunk held, or under an id stored, is acknowledged where the core's OnChunk sends it: the sender alone"
@@ -51,7 +53,7 @@ const (
 	ruleHeartbeat     memRule = "a node's heartbeat, armed only while an ask is held back or, with the net's gossip, its history holds a chunk, runs the core's HeartbeatLimits (the IHAVE limits start again, and the retry runs for each chunk held back) and, with the gossip, its HeartbeatGossip, or with the paced gossip its PaceHeartbeat; this counts the heartbeats"
 	ruleGossip        memRule = "with the net's gossip, a heartbeat offers the chunks the node forwarded or published in the last 3 heartbeats, less what each holds or was pushed, to a sample of the links outside its relations, drawn in turn (with the paced gossip, the ticks offer them, one link a tick); this counts the offers"
 	rulePace          memRule = "with the net's paced gossip, a heartbeat queues a job for each link drawn through the core's PaceHeartbeat, and a tick every HEARTBEAT / 16, armed from the first job queued while any waits, runs the core's OnPaceTick: the first job still fresh and to a link is offered, one a tick; this counts the ticks"
-	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index of the first link whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
+	ruleAsk           memRule = "on a quiet network, a node not complete, whose gate is open, asks each missing index of the first link not tied for it whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
@@ -88,11 +90,14 @@ type memNode struct {
 	// the next tick is armed.
 	pace    PaceQueue[int]
 	ticking bool
-	m       *Machine[struct{}]
-	rel     *Relations[int]
-	net     *memNet
-	events  []Event
-	faults  []memFault // what the node's score would be told, in order
+	// ties is the core's Ties; gateClosed, with the net's gate, says the group's gate is closed.
+	ties       Ties[int]
+	gateClosed bool
+	m          *Machine[struct{}]
+	rel        *Relations[int]
+	net        *memNet
+	events     []Event
+	faults     []memFault // what the node's score would be told, in order
 }
 
 // memFault is one Fault against a peer.
@@ -477,6 +482,30 @@ func (net *memNet) after(d time.Duration, f func()) {
 	net.timers = append(net.timers, memTimer{net.now.Add(d), f})
 }
 
+// closeGate closes the group's gate at the nodes given, each to open d from now (openGate): the
+// net's gate. A gate opens at the source's publish anywhere else.
+func (net *memNet) closeGate(d time.Duration, nodes ...int) {
+	for _, k := range nodes {
+		nd := net.nodes[k]
+		nd.gateClosed = true
+		net.after(d, nd.openGate)
+	}
+}
+
+// openGate is the gate's opening for the group (on_block_installed): the core's Ties.Release over
+// the group's root, then the ledger, the core's RetryOffer for every chunk offered, in index order.
+func (n *memNode) openGate() {
+	n.net.rule(ruleGate)
+	n.gateClosed = false
+	g := n.net.group
+	n.ties.Release(memReleaseEnv{n}, g.Key(), func(GroupID) bool { return true })
+	for i := range memCount(n) {
+		if len(n.offers[chunkKey{g, i}]) > 0 {
+			RetryOffer(memRetryEnv{n}, &n.asks, g, i, n.net.now, memWindow)
+		}
+	}
+}
+
 // fire moves the clock to the earliest timer, the first armed of those due at the same instant,
 // and runs it. It says whether one ran.
 func (net *memNet) fire() bool {
@@ -617,7 +646,7 @@ func (n *memNode) noteAsked(g GroupID, i uint32) {
 // ask is the quiet network's rule: each missing index of the first link that holds it, if MayAsk
 // allows. It says whether the node asked anything.
 func (n *memNode) ask(g GroupID) bool {
-	if s := n.m.Lookup(g); s != nil && s.State == Complete {
+	if s := n.m.Lookup(g); s != nil && s.State == Complete || n.gateClosed {
 		return false
 	}
 	wants := map[int]*Bits{}
@@ -627,6 +656,9 @@ func (n *memNode) ask(g GroupID) bool {
 			continue
 		}
 		for _, p := range n.links {
+			if n.ties.Tied(p, g, idx) {
+				continue
+			}
 			if h := n.peers.Of(p, g); h != nil && h.Bits.Has(idx) {
 				if n.asks.MayAsk(g, idx, p, n.net.now, memWindow) {
 					if wants[p] == nil {
@@ -680,8 +712,10 @@ func (e memEnv) StartDecode(GroupID, uint64) (int, bool)   { return 0, false }
 func (e memEnv) JudgeProbe(GroupID)                        {}
 func (e memEnv) SettleByClaims(GroupID) bool               { return false }
 
-// memChunkEnv is on_chunk's ChunkEnv for a memNode. Level 1 is the bytes the source published.
-// Nothing waits for a gate, expires or leaves the live window; the net's group is open from the
+// memChunkEnv is on_chunk's ChunkEnv for a memNode. Level 1 is the bytes the source published,
+// and with the net's gate a chunk is deferred while the node's gate is closed; the deferred copy
+// ties its sender through the core's Ties and is not kept, so no copy waits. Nothing expires or
+// leaves the live window; the net's group is open from the
 // start, and a chunk fills it alone, at its own index. The node keeps no probe, standing ask or
 // rebuilt chunk; its promises, with the net's retry, a chunk's arrival closes. The group machine is
 // the node's, and a forwarding node forwards by the core's Forward.
@@ -714,6 +748,9 @@ func (e memChunkEnv) MarkSeen(mid string) {
 	}
 }
 func (e memChunkEnv) Verify(c Chunk) Verdict {
+	if e.n.gateClosed {
+		return VerdictDefer
+	}
 	if want, ok := e.n.net.valid[c.Index]; !ok || c.Group != e.n.net.group || !bytes.Equal(c.Data, want) {
 		return VerdictReject
 	}
@@ -764,13 +801,57 @@ func (e memChunkEnv) ClosePromises(g GroupID, i uint32) {
 	e.n.lastResorts.Forget(g, i)
 }
 func (e memChunkEnv) Tie(p int, _ Chunk) {
-	e.n.net.t.Fatalf("node %d: %d tied, where nothing waits for a gate", e.n.id, p)
+	e.n.net.t.Fatalf("node %d: %d tied by another copy of one that waits, where no copy waits", e.n.id, p)
 }
-func (e memChunkEnv) Defer(p int, _ Chunk) {
-	e.n.net.t.Fatalf("node %d: a chunk from %d deferred, where no gate is closed", e.n.id, p)
+func (e memChunkEnv) Defer(p int, c Chunk) {
+	if !e.n.gateClosed {
+		e.n.net.t.Fatalf("node %d: a chunk from %d deferred, where no gate is closed", e.n.id, p)
+	}
+	e.n.net.rule(ruleDefer)
+	e.n.ties.Tie(memTieEnv(e), p, c, 0)
 }
 func (e memChunkEnv) Open(GroupID, Chunk) {
 	e.n.net.t.Fatalf("node %d: a group opened, where the net's is open from the start", e.n.id)
+}
+
+// memTieEnv is tie's TieEnv for a memNode: the group's root is its key, every chunk names slot 0,
+// which stays live, nothing expires, every group is admitted, the net's group has its count from the
+// start, and a tie closes the sender's promise in the core's Promises.
+type memTieEnv struct{ n *memNode }
+
+func (e memTieEnv) Root(c Chunk) [32]byte                     { return c.Group.Key() }
+func (e memTieEnv) Slot(Chunk) uint64                         { return 0 }
+func (e memTieEnv) Expired(GroupID) bool                      { return false }
+func (e memTieEnv) Live(uint64) bool                          { return true }
+func (e memTieEnv) Admitted(int, GroupID) bool                { return true }
+func (e memTieEnv) ClosePromiseOf(g GroupID, i uint32, p int) { e.n.promises.CloseFrom(g, i, p) }
+func (e memTieEnv) IndexCount(GroupID) (uint32, bool)         { return memCount(e.n), true }
+
+// memCount is the net's chunk count as an index count.
+func memCount(n *memNode) uint32 { return uint32(n.net.n) }
+
+// memReleaseEnv is a release's ReleaseEnv for a memNode: nothing expires, the root commits the
+// net's group alone, every link joined the payload, the park and the last resort's count are the
+// core's Promises and LastResorts, and the offer table is the node's. A dropped offer closes the
+// peer's promise; the recovery is the node's retry.
+type memReleaseEnv struct{ n *memNode }
+
+func (e memReleaseEnv) Expired(GroupID) bool                { return false }
+func (e memReleaseEnv) Commits(g GroupID) bool              { return g == e.n.net.group }
+func (e memReleaseEnv) LiftPark(p int, g GroupID)           { e.n.promises.Unpark(p, g) }
+func (e memReleaseEnv) IndexCount(GroupID) (uint32, bool)   { return memCount(e.n), true }
+func (e memReleaseEnv) Joined(int, GroupID) bool            { return true }
+func (e memReleaseEnv) Holds(g GroupID, i uint32) bool      { return e.n.mine.Held(g, i) }
+func (e memReleaseEnv) AddOffer(p int, g GroupID, i uint32) { memOfferEnv(e).AddOffer(p, g, i) }
+func (e memReleaseEnv) Authenticable(GroupID) bool          { return !e.n.gateClosed }
+func (e memReleaseEnv) RetryOffer(g GroupID, i uint32)      { e.n.retry(g, i) }
+func (e memReleaseEnv) ClearAskedParked(g GroupID, i uint32, p int) {
+	e.n.lastResorts.Discard(g, i, p)
+}
+func (e memReleaseEnv) DropOffer(p int, g GroupID, i uint32) {
+	k := chunkKey{g, i}
+	e.n.offers[k] = slices.DeleteFunc(e.n.offers[k], func(q int) bool { return q == p })
+	e.n.promises.CloseFrom(g, i, p)
 }
 
 // memHoldEnv is on_holding's HoldingEnv for a memNode: no group expires, every group is admitted,
@@ -827,7 +908,8 @@ func (e memWantEnv) ServeProbe(p int, _ GroupID, _ uint32) {
 }
 
 // memOfferEnv is on_offer's OfferEnv for a memNode: nothing expires or waits for a start delay,
-// every group is admitted, every index wanted, and the binding keeps no gate or tie. With the net's
+// every group is admitted and every index wanted; nothing may be pulled while the node's gate is
+// closed, and its ties are the core's Ties. With the net's
 // limits, its IHAVE limits and what they hold back are the core's IHaveLimits and HeldBack.
 // Its offer table is each chunk's offerers in order; with the net's retry, its open asks and parks
 // are the core's Promises, and its last resort is the node's (lastResort). Its draw keeps the
@@ -840,9 +922,11 @@ func (e memOfferEnv) Admitted(int, GroupID) bool     { return true }
 func (e memOfferEnv) Deferred(int, Have) bool        { return false }
 func (e memOfferEnv) Wants(GroupID, uint32) bool     { return true }
 func (e memOfferEnv) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
-func (e memOfferEnv) Gated(GroupID, uint32) bool     { return false }
-func (e memOfferEnv) Tied(int, GroupID, uint32) bool { return false }
-func (e memOfferEnv) Parked(p int, g GroupID) bool   { return e.n.promises.Parked(p, g, e.n.net.now) }
+func (e memOfferEnv) Gated(GroupID, uint32) bool     { return e.n.gateClosed }
+func (e memOfferEnv) Tied(p int, g GroupID, i uint32) bool {
+	return e.n.ties.Tied(p, g, i)
+}
+func (e memOfferEnv) Parked(p int, g GroupID) bool { return e.n.promises.Parked(p, g, e.n.net.now) }
 func (e memOfferEnv) Outstanding(p int, g GroupID, i uint32) bool {
 	return e.n.promises.Promised(p, g, i)
 }
@@ -860,8 +944,8 @@ func (e memOfferEnv) AddOffer(p int, g GroupID, i uint32) {
 func (e memOfferEnv) LastResort(g GroupID, i uint32)      { e.n.lastResort(g, i) }
 func (e memOfferEnv) HoldBack(_ int, g GroupID, i uint32) { e.n.holdBack(g, i) }
 
-// memRetryEnv is retry_offer's RetryEnv for a memNode: nothing expires, nobody is tied, the park is
-// the core's Promises', and a chunk's announcers are its offerers, in the order they offered it.
+// memRetryEnv is retry_offer's RetryEnv for a memNode: nothing expires, the ties are the core's
+// Ties, the park is the core's Promises', and a chunk's announcers are its offerers, in the order they offered it.
 // The pull stops as the node's machine stops it. It is the last resort's LastResortEnv too, its
 // queue taking every ask; the last resort itself is the node's (lastResort).
 type memRetryEnv struct{ n *memNode }
@@ -870,7 +954,9 @@ func (e memRetryEnv) Held(g GroupID, i uint32) bool        { return e.n.mine.Hel
 func (e memRetryEnv) Expired(GroupID) bool                 { return false }
 func (e memRetryEnv) Announcers(g GroupID, i uint32) []int { return e.n.offers[chunkKey{g, i}] }
 func (e memRetryEnv) Parked(p int, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.net.now) }
-func (e memRetryEnv) Tied(int, GroupID, uint32) bool       { return false }
+func (e memRetryEnv) Tied(p int, g GroupID, i uint32) bool {
+	return e.n.ties.Tied(p, g, i)
+}
 func (e memRetryEnv) Outstanding(p int, g GroupID, i uint32) bool {
 	return e.n.promises.Promised(p, g, i)
 }
@@ -1095,7 +1181,7 @@ func peerHeld(h PeerHoldings[int], p int, g GroupID) []uint32 {
 func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
-	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleSourcePlan, ruleOriginAcked, ruleAccept, ruleHolding, ruleAck, ruleForward,
+	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleSourcePlan, ruleOriginAcked, ruleDefer, ruleGate, ruleAccept, ruleHolding, ruleAck, ruleForward,
 		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePromise, ruleLastResort, ruleAskParked, ruleHoldBack, ruleHeartbeat, ruleGossip, rulePace, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
@@ -2002,6 +2088,58 @@ func TestMemNetSourcePlan(t *testing.T) {
 		t.Fatalf("pushes by the plan %d, by the stripe %d, asks on the quiet network %d, served %d, holdings taken "+
 			"%d; want 8, 0, 3, 4, 15", u[ruleSourcePlan], u[ruleSourceStripe], u[ruleAsk], u[ruleServe],
 			u[rulePeerHas])
+	}
+	net.logRules()
+}
+
+// TestMemNetTies runs the ties of copies that wait for their gate through the core's Ties
+// (seacast.md §4.2), with the net's gate. Node 0 publishes 4 chunks to node 1, its one link, whose
+// gate opens 500 ms later; nobody forwards. Node 1 takes node 0's holding, then defers each chunk:
+// node 0 is tied for it and the copy is not kept, so after the first delivery node 1 holds nothing,
+// is tied to node 0 for chunks 0 to 3, and has asked nothing. Its gate closed, it asks nothing on
+// the quiet network either. At 500 ms the gate opens: the release makes each chunk node 0's offer
+// again, and the ledger's retry asks node 0 for each, one WANT apiece. Node 0 answers them, and both
+// nodes end complete, with no tie left and no timer, the clock at 500 ms. The frames:
+//   - CHUNK 8: the 4 pushes deferred and the 4 answers;
+//   - WANT 4;
+//   - HAVE 5: node 0's holding, and node 1's after each chunk it accepts.
+//
+// The rules used: 4 pushes by the stripe, 8 chunks through OnChunk, 4 deferred, 1 gate opened,
+// 4 holdings sent with a claim and none as an acknowledgement, 5 holdings taken, 4 chunks served
+// and no ask on the quiet network.
+func TestMemNetTies(t *testing.T) {
+	net := newMemNet(t, 2, []bool{false, false}, [][2]int{{0, 1}})
+	chunks := net.payload(4)
+	net.closeGate(500*time.Millisecond, 1)
+	net.nodes[0].publish(chunks)
+	net.deliver()
+	n1, g := net.nodes[1], net.group
+	for i := range uint32(4) {
+		if !n1.ties.Tied(0, g, i) {
+			t.Fatalf("after the first delivery: node 1 not tied to node 0 for chunk %d", i)
+		}
+	}
+	if got := heldBy(n1.mine, g); len(got) != 0 || net.frames[KindWant] != 0 {
+		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[KindWant])
+	}
+	net.settle()
+	net.complete()
+	if len(n1.ties.tied) != 0 || len(net.timers) != 0 || !net.now.Equal(memNow.Add(500*time.Millisecond)) {
+		t.Fatalf("ties left %v, timers left %d, the clock %v after memNow; want none, none, 500ms", n1.ties.tied,
+			len(net.timers), net.now.Sub(memNow))
+	}
+	if got := net.nodes[0].served.Of(g, 1); got != 4 {
+		t.Fatalf("node 0 served node 1 %d chunks, want 4", got)
+	}
+	if want := map[Kind]int{KindPayloadChunk: 8, KindWant: 4, KindHave: 5}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleSourceStripe] != 4 || u[ruleAccept] != 8 || u[ruleDefer] != 4 || u[ruleGate] != 1 || u[ruleHolding] != 4 ||
+		u[ruleAck] != 0 || u[rulePeerHas] != 5 || u[ruleServe] != 4 || u[ruleAsk] != 0 {
+		t.Fatalf("stripe %d, accept %d, deferred %d, gates %d, holdings with a claim %d, acks %d, holdings taken %d, "+
+			"served %d, asks on the quiet network %d; want 4, 8, 4, 1, 4, 0, 5, 4, 0", u[ruleSourceStripe],
+			u[ruleAccept], u[ruleDefer], u[ruleGate], u[ruleHolding], u[ruleAck], u[rulePeerHas], u[ruleServe], u[ruleAsk])
 	}
 	net.logRules()
 }

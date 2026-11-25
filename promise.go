@@ -66,6 +66,14 @@ func (s *Promises[P]) Parked(p P, g GroupID, now time.Time) bool {
 	return in && now.Before(u)
 }
 
+// Unpark lifts p's park for g (park[p].pop(g)): its tie to the group's root was released (§4.2).
+func (s *Promises[P]) Unpark(p P, g GroupID) {
+	delete(s.park[p], g)
+	if len(s.park[p]) == 0 {
+		delete(s.park, p)
+	}
+}
+
 // Close is close_promises(g, i): chunk i of g arrived, from anyone, and every promise of the chunk
 // closes. The rest of close_promises (the offers, Asks.Forget, LastResorts.Forget) is the
 // binding's.

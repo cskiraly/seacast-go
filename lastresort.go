@@ -148,6 +148,16 @@ func (l *LastResorts[P]) Asked(g GroupID, i uint32, p P) bool { return l.asked[c
 // per chunk.
 func (l *LastResorts[P]) Forget(g GroupID, i uint32) { delete(l.asked, chunkKey{g, i}) }
 
+// Discard clears p from the count of chunk i of g (asked_parked[(g, i)].discard(p)): its tie to the
+// group's root was released (§4.2).
+func (l *LastResorts[P]) Discard(g GroupID, i uint32, p P) {
+	k := chunkKey{g, i}
+	delete(l.asked[k], p)
+	if len(l.asked[k]) == 0 {
+		delete(l.asked, k)
+	}
+}
+
 func (l *LastResorts[P]) arm(k chunkKey) {
 	if l.armed == nil {
 		l.armed = map[chunkKey]bool{}
