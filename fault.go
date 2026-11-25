@@ -32,11 +32,18 @@ const (
 // count, once it is known. n is 0 while it isn't.
 func ValidHave(h Have, n int) bool {
 	b := h.Bits.Trim()
-	switch {
-	case !h.Group.Valid() || len(b) > MaxHaveBytes:
+	if !h.Group.Valid() || len(b) > MaxHaveBytes {
 		return false
-	case n <= 0 || len(b) <= n/8:
-		return true // the count not known yet, or every index set is below n's byte
+	}
+	return BitsWithin(b, n)
+}
+
+// BitsWithin says whether b names no index at or beyond n. An n of 0 or less, a count not known
+// yet, bounds nothing.
+func BitsWithin(b Bits, n int) bool {
+	b = b.Trim()
+	if n <= 0 || len(b) <= n/8 {
+		return true // every index set is below n's byte
 	}
 	return len(b) == n/8+1 && b[n/8]>>(n%8) == 0
 }
