@@ -1,0 +1,171 @@
+package seacast
+
+import (
+	"cmp"
+	"slices"
+	"time"
+)
+
+// An offer arrives, and the node asks (seacast.md §4.3's on_offer, over seacast-lite.md §4.4's
+// on_ihave and §6.1's pull). The core keeps when each chunk was last asked and of whom
+// (asked_at, tried), and decides which offered indices to ask of the offerer now. What it doesn't
+// hold yet stays the binding's: the offer table (offered, the ordered lists), the start delay's
+// deferred offers, stop-pull and the gate, the ties, the park and its last resort, the open asks
+// and promises, the IHAVE limits and the held-back asks, the retry, and the timers.
+
+// chunkKey names one chunk: an index of a group.
+type chunkKey struct {
+	g GroupID
+	i uint32
+}
+
+// Asks is seacast-lite.md §6.1's asked_at and tried: when each chunk was last asked, and when each
+// peer was asked for it. The zero value is ready to use.
+type Asks[P comparable] struct {
+	at    map[chunkKey]time.Time
+	tried map[chunkKey]map[P]time.Time
+}
+
+// MayAsk is may_ask: whether chunk i of g may be asked of p now. It may not while an ask of it is
+// in flight, less than window (IWANT_WINDOW) ago; otherwise the ask is recorded, as the chunk's
+// and as p's, and the binding arms the retry for when the window has closed.
+func (a *Asks[P]) MayAsk(g GroupID, i uint32, p P, now time.Time, window time.Duration) bool {
+	k := chunkKey{g, i}
+	if at, ok := a.at[k]; ok && now.Sub(at) < window {
+		return false
+	}
+	if a.at == nil {
+		a.at = map[chunkKey]time.Time{}
+		a.tried = map[chunkKey]map[P]time.Time{}
+	}
+	a.at[k] = now
+	t := a.tried[k]
+	if t == nil {
+		t = map[P]time.Time{}
+		a.tried[k] = t
+	}
+	t[p] = now
+	return true
+}
+
+// Tried is when p was last asked for chunk i of g, if it was.
+func (a *Asks[P]) Tried(g GroupID, i uint32, p P) (time.Time, bool) {
+	t, ok := a.tried[chunkKey{g, i}][p]
+	return t, ok
+}
+
+// Forget drops what was kept to ask for chunk i of g, which has arrived (close_promises).
+func (a *Asks[P]) Forget(g GroupID, i uint32) {
+	k := chunkKey{g, i}
+	delete(a.at, k)
+	delete(a.tried, k)
+}
+
+// OwnOrder is seacast-lite.md §6.1's own_order, the order of a chunk's announcers beyond its
+// ordered list: by rank, larger first, then the larger peer. rank is the node's own, keyed by a
+// secret it never sends. It sorts ps in place and returns it.
+func OwnOrder[P cmp.Ordered](ps []P, rank func(P) uint64) []P {
+	slices.SortFunc(ps, func(a, b P) int {
+		if c := cmp.Compare(rank(b), rank(a)); c != 0 {
+			return c
+		}
+		return cmp.Compare(b, a)
+	})
+	return ps
+}
+
+// OfferEnv is what on_offer reads of the node and asks of it.
+type OfferEnv[P comparable] interface {
+	// Expired says whether g is past its active lifetime.
+	Expired(g GroupID) bool
+	// IndexCount is g's count of indices once its descriptor is known, else 0.
+	IndexCount(g GroupID) int
+	// Admitted says whether g is within p's unknown groups (seacast-lite.md §8.2's
+	// MAX_PENDING_GROUPS).
+	Admitted(p P, g GroupID) bool
+	// Deferred records m as offers to ask once the type's START_DELAY has run since g became
+	// known, and says whether it did (deferred_offers).
+	Deferred(p P, m Have) bool
+	// Wants says whether index i of g is in the node's interest.
+	Wants(g GroupID, i uint32) bool
+	// Holds says whether the node holds chunk i of g.
+	Holds(g GroupID, i uint32) bool
+	// AddOffer is add_offer: p's offer of chunk i of g goes into the offer table.
+	AddOffer(p P, g GroupID, i uint32)
+	// Gated says whether chunk i of g may not be pulled now: stop-pull holds it back, or g's gate
+	// has not opened (authenticable).
+	Gated(g GroupID, i uint32) bool
+	// Tied says whether p's copy of chunk i of g waits for its gate (tied_to_root).
+	Tied(p P, g GroupID, i uint32) bool
+	// Parked says whether p is parked for g.
+	Parked(p P, g GroupID) bool
+	// LastResort is last_resort: every announcer of chunk i of g may be parked.
+	LastResort(g GroupID, i uint32)
+	// Outstanding says whether an ask of chunk i of g to p is open.
+	Outstanding(p P, g GroupID, i uint32) bool
+	// Intn is a draw in [0, n), for the candidates' order.
+	Intn(n int) int
+	// OverLimits says whether p is over an IHAVE limit (seacast-lite.md §8.2).
+	OverLimits(p P) bool
+	// HoldBack keeps the ask of chunk i of g to p for the next heartbeat (held_back).
+	HoldBack(p P, g GroupID, i uint32)
+	// Asked counts an ask in reply to p's offers (ihave_asked).
+	Asked(p P)
+	// Fault hands a fault against p to the node's score.
+	Fault(p P, f Fault)
+}
+
+// OnOffer is on_offer: m, an offer from p. It returns the indices to ask of p now, in the order
+// drawn. An offer of an expired group is ignored; one that fails ValidHave is ignored and is a
+// fault; one beyond p's unknown groups is ignored; one within the type's start delay is deferred.
+// Otherwise each index offered that the node wants and doesn't hold goes into the offer table and
+// is a candidate, unless it may not be pulled, p's copy waits for its gate, p is parked for the
+// group (then the last resort), or an ask of it to p is open. The candidates are taken in a random
+// order: over an IHAVE limit each is held back, and otherwise it is asked if MayAsk allows.
+func OnOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time.Time, window time.Duration) []uint32 {
+	g := m.Group
+	if env.Expired(g) {
+		return nil
+	}
+	if !ValidHave(m, env.IndexCount(g)) {
+		env.Fault(p, FaultInvalidOffer)
+		return nil
+	}
+	if !env.Admitted(p, g) || env.Deferred(p, m) {
+		return nil
+	}
+	var cands []uint32
+	for _, i := range m.Bits.Indices() {
+		if !env.Wants(g, i) || env.Holds(g, i) {
+			continue
+		}
+		env.AddOffer(p, g, i)
+		if env.Gated(g, i) || env.Tied(p, g, i) {
+			continue
+		}
+		if env.Parked(p, g) {
+			env.LastResort(g, i)
+			continue
+		}
+		if env.Outstanding(p, g, i) {
+			continue
+		}
+		cands = append(cands, i)
+	}
+	for k := len(cands) - 1; k > 0; k-- {
+		j := env.Intn(k + 1)
+		cands[k], cands[j] = cands[j], cands[k]
+	}
+	var out []uint32
+	for _, i := range cands {
+		if env.OverLimits(p) {
+			env.HoldBack(p, g, i)
+			continue
+		}
+		if asks.MayAsk(g, i, p, now, window) {
+			out = append(out, i)
+			env.Asked(p)
+		}
+	}
+	return out
+}

@@ -14,8 +14,9 @@ import (
 // carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
 // peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
 // choice of whom to push and offer to, the intake of a holding, whom the node's holding goes to,
-// and the answer to an ask. What the core has no rule for yet (what the source sends, the store of
-// a chunk accepted, and whom a node asks) this binding supplies in the simplest form itself. Every
+// the answer to an ask, and the asks on an offer. What the core has no rule for yet (what the source
+// sends, the store of a chunk accepted, and the asks on a quiet network) this binding supplies in
+// the simplest form itself. Every
 // rule it applies, its own or the core's, is named below as a memRule and counted. Its own are the
 // list of what a core node has still to take over before a binding can be this thin.
 
@@ -32,9 +33,9 @@ const (
 	ruleForward       memRule = "a FORWARD node forwards an accepted chunk by the core's Forward, every link its pusher, every link wanting every index; this counts its pushes"
 	ruleForwardRel    memRule = "with the core's relations, the same over its out-pushees"
 	ruleOffer         memRule = "the core's Forward's offers go out as one-index offers, less what OfferBits drops"
-	ruleOffered       memRule = "an offer received is counted and otherwise ignored: the sender's holding, sent after each chunk it accepts, already names it"
+	ruleOffered       memRule = "an offer received is counted; with the net's askOnOffer it goes through the core's OnOffer (nothing expired or deferred, every group admitted, every index wanted, no offer table, gate, tie, park, open ask or IHAVE limit) and the indices it asks go to the sender as one WANT, and otherwise it is checked by ValidHave and ignored: the sender's holding, sent after each chunk it accepts, already names it"
 	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, HAVE_TTL 1, no window and no source acknowledgement"
-	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index once, of the first link whose holding has it"
+	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index of the first link whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
@@ -46,7 +47,8 @@ type memNode struct {
 	mine    Holdings
 	peers   PeerHoldings[int]
 	pushed  Pushes[int]
-	asked   map[GroupID]*Bits
+	asked   map[GroupID]*Bits // every index the node asked, by either rule, for the tests
+	asks    Asks[int]
 	store   map[GroupID]map[uint32]Chunk
 	served  Served[int]
 	m       *Machine[struct{}]
@@ -78,9 +80,12 @@ type memNet struct {
 	n, k    int
 	rNode   int // R_NODE, the forward's push budget
 	limit   int // SERVE_LIMIT; 0 bounds nothing
-	valid   map[uint32][]byte
-	frames  map[Kind]int
-	used    map[memRule]int
+	// askOnOffer: an offer is asked for at once, through the core's OnOffer, instead of being
+	// ignored.
+	askOnOffer bool
+	valid      map[uint32][]byte
+	frames     map[Kind]int
+	used       map[memRule]int
 	// relations: the links are joined and grafted through the core's relations, and a forwarding
 	// node pushes to its out-pushees instead of to every link.
 	relations bool
@@ -236,6 +241,7 @@ func (n *memNode) onMessage(from int, m Message) {
 		}
 		n.net.rule(ruleAccept)
 		n.hold(m)
+		n.asks.Forget(m.Group, m.Index) // close_promises: what was kept to ask for it goes
 		n.m.CheckCompletion(n.env(), m.Group)
 		n.net.rule(ruleHolding)
 		n.sendHolding(m.Group, HaveTargets(n.scope(m.Group), from, true, true))
@@ -268,11 +274,21 @@ func (n *memNode) onMessage(from int, m Message) {
 		n.rel.OnPrune(n.relEnv(), from, m)
 	case Have:
 		if m.Offer {
-			if !ValidHave(m, n.net.n) {
-				n.fault(from, FaultInvalidOffer)
+			n.net.rule(ruleOffered)
+			if n.net.askOnOffer {
+				var w Bits
+				for _, i := range OnOffer(memOfferEnv{n}, &n.asks, from, m, memNow, memWindow) {
+					w.Set(i)
+					n.noteAsked(m.Group, i)
+				}
+				if len(w) > 0 {
+					n.net.send(n.id, from, Want{Group: m.Group, Bits: w})
+				}
 				return
 			}
-			n.net.rule(ruleOffered)
+			if !ValidHave(m, n.net.n) {
+				n.fault(from, FaultInvalidOffer)
+			}
 			return
 		}
 		n.net.rule(rulePeerHas)
@@ -288,30 +304,41 @@ func (n *memNode) onMessage(from int, m Message) {
 	}
 }
 
-// ask is the quiet network's rule: each missing index, once, of the first link that holds it. It
-// says whether the node asked anything.
+// memNow is the binding's clock, which stands still, and memWindow its IWANT_WINDOW.
+var (
+	memNow    = time.Unix(0, 0)
+	memWindow = 200 * time.Millisecond
+)
+
+// noteAsked records that the node asked index i of g.
+func (n *memNode) noteAsked(g GroupID, i uint32) {
+	if n.asked[g] == nil {
+		n.asked[g] = &Bits{}
+	}
+	n.asked[g].Set(i)
+}
+
+// ask is the quiet network's rule: each missing index of the first link that holds it, if MayAsk
+// allows. It says whether the node asked anything.
 func (n *memNode) ask(g GroupID) bool {
 	if s := n.m.Lookup(g); s != nil && s.State == Complete {
 		return false
 	}
-	asked := n.asked[g]
-	if asked == nil {
-		asked = &Bits{}
-		n.asked[g] = asked
-	}
 	wants := map[int]*Bits{}
 	for i := range n.net.n {
 		idx := uint32(i)
-		if n.mine.Held(g, idx) || asked.Has(idx) {
+		if n.mine.Held(g, idx) {
 			continue
 		}
 		for _, p := range n.links {
 			if h := n.peers.Of(p, g); h != nil && h.Bits.Has(idx) {
-				if wants[p] == nil {
-					wants[p] = &Bits{}
+				if n.asks.MayAsk(g, idx, p, memNow, memWindow) {
+					if wants[p] == nil {
+						wants[p] = &Bits{}
+					}
+					wants[p].Set(idx)
+					n.noteAsked(g, idx)
 				}
-				wants[p].Set(idx)
-				asked.Set(idx)
 				break
 			}
 		}
@@ -329,7 +356,7 @@ func (n *memNode) ask(g GroupID) bool {
 // at k = n and has no decode and no later duty.
 type memEnv struct{ n *memNode }
 
-func (e memEnv) Now() time.Time { return time.Unix(0, 0) }
+func (e memEnv) Now() time.Time { return memNow }
 func (e memEnv) After(time.Duration, Timer) {
 	e.n.net.t.Fatal("a later duty armed, for a type without one")
 }
@@ -392,6 +419,33 @@ func (e memWantEnv) ProbeOfClaim(p int, _ GroupID, _ uint32) bool {
 }
 func (e memWantEnv) ServeProbe(p int, _ GroupID, _ uint32) {
 	e.n.net.t.Fatalf("node %d: a probe's answer to %d, which no rule here makes", e.n.id, p)
+}
+
+// memOfferEnv is on_offer's OfferEnv for a memNode: nothing expires or waits for a start delay,
+// every group is admitted, every index wanted, and the binding keeps no offer table, gate, tie,
+// park, open ask or IHAVE limit. Its draw keeps the candidates' order.
+type memOfferEnv struct{ n *memNode }
+
+func (e memOfferEnv) Expired(GroupID) bool                  { return false }
+func (e memOfferEnv) IndexCount(GroupID) int                { return e.n.net.n }
+func (e memOfferEnv) Admitted(int, GroupID) bool            { return true }
+func (e memOfferEnv) Deferred(int, Have) bool               { return false }
+func (e memOfferEnv) Wants(GroupID, uint32) bool            { return true }
+func (e memOfferEnv) Holds(g GroupID, i uint32) bool        { return e.n.mine.Held(g, i) }
+func (e memOfferEnv) AddOffer(int, GroupID, uint32)         {}
+func (e memOfferEnv) Gated(GroupID, uint32) bool            { return false }
+func (e memOfferEnv) Tied(int, GroupID, uint32) bool        { return false }
+func (e memOfferEnv) Parked(int, GroupID) bool              { return false }
+func (e memOfferEnv) Outstanding(int, GroupID, uint32) bool { return false }
+func (e memOfferEnv) Intn(n int) int                        { return n - 1 }
+func (e memOfferEnv) OverLimits(int) bool                   { return false }
+func (e memOfferEnv) Asked(int)                             {}
+func (e memOfferEnv) Fault(p int, f Fault)                  { e.n.fault(p, f) }
+func (e memOfferEnv) LastResort(GroupID, uint32) {
+	e.n.net.t.Fatalf("node %d: a last resort, which no rule here needs", e.n.id)
+}
+func (e memOfferEnv) HoldBack(p int, _ GroupID, _ uint32) {
+	e.n.net.t.Fatalf("node %d: an ask of %d held back, which no rule here does", e.n.id, p)
 }
 
 // memRelEnv is the relations' RelationEnv for a memNode: the payload only, its one family, at
@@ -798,6 +852,57 @@ func TestMemNetServeLimit(t *testing.T) {
 	}
 	if net.used[ruleServe] != 2 {
 		t.Fatalf("served %d, want 2", net.used[ruleServe])
+	}
+	net.logRules()
+}
+
+// TestMemNetOffer runs on_offer with the net's askOnOffer (§4.3, seacast-lite.md §6.1). Three
+// nodes, none forwarding, on links 0-1 and 1-2. The group has 4 indices and nobody publishes it.
+// Node 0 holds chunks 0 and 1, node 1 chunk 0 and node 2 chunk 1, put there directly. Node 0 writes
+// node 1 an offer of 0 and 1, and node 2 one of 1, by hand. Node 1 takes node 0's first: it holds
+// 0, so it asks node 0 for 1 alone, and node 0 serves it. Node 2's offer of 1 comes before the
+// chunk, while that ask is in flight, so MayAsk lets no second ask go to node 2. Node 1 accepts the
+// chunk and sends its holding to nodes 0 and 2. The frames: HAVE 4 (2 offers, 2 holdings), WANT 1,
+// CHUNK 1. Node 1 asked for 1 only, holds 0 and 1, and nobody faults anybody.
+func TestMemNetOffer(t *testing.T) {
+	net := newMemNet(t, 3, []bool{false, false, false}, [][2]int{{0, 1}, {1, 2}})
+	net.askOnOffer = true
+	chunks := net.payload(4)
+	g := net.group
+	n0, n1, n2 := net.nodes[0], net.nodes[1], net.nodes[2]
+	n0.hold(chunks[0])
+	n0.hold(chunks[1])
+	n1.hold(chunks[0])
+	n2.hold(chunks[1])
+	var both, one Bits
+	both.Set(0)
+	both.Set(1)
+	one.Set(1)
+	net.send(0, 1, Have{Group: g, Bits: both, Offer: true})
+	net.send(2, 1, Have{Group: g, Bits: one, Offer: true})
+	net.deliver()
+
+	for _, nd := range net.nodes {
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
+		}
+	}
+	var asked []uint32
+	if b := n1.asked[g]; b != nil {
+		asked = b.Indices()
+	}
+	if !slices.Equal(asked, []uint32{1}) {
+		t.Fatalf("node 1 asked %v, want 1", asked)
+	}
+	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{0, 1}) {
+		t.Fatalf("node 1 holds %v, want 0 and 1", got)
+	}
+	if want := map[Kind]int{KindHave: 4, KindWant: 1, KindPayloadChunk: 1}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	if net.used[ruleOffered] != 2 || net.used[ruleServe] != 1 || net.used[ruleAsk] != 0 {
+		t.Fatalf("offers taken %d, served %d, asked on a quiet network %d; want 2, 1, 0",
+			net.used[ruleOffered], net.used[ruleServe], net.used[ruleAsk])
 	}
 	net.logRules()
 }
