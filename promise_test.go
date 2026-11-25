@@ -1,0 +1,56 @@
+package seacast
+
+import (
+	"testing"
+	"time"
+)
+
+// TestPromises: a promise opens once per chunk and peer while open; it falls due only as the
+// promise it was, and then parks its peer for its group alone, until exactly PARK_TTL after the due
+// time; a chunk's arrival closes every promise of it, and CloseFrom one peer's.
+func TestPromises(t *testing.T) {
+	g := NewGroupID(TypePayload, [32]byte{8}, 0)
+	h := NewGroupID(TypePayload, [32]byte{9}, 0)
+	t0, ttl := time.Unix(100, 0), 30*time.Second
+	t1 := t0.Add(400 * time.Millisecond)
+	var s Promises[string]
+	check := func(what string, got, want bool) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("%s: %v, want %v", what, got, want)
+		}
+	}
+
+	check("a's promise of 0 opens", s.Open(g, 0, "a", t0), true)
+	check("a's promise of 0 opens again while open", s.Open(g, 0, "a", t0.Add(time.Millisecond)), false)
+	check("a promised 0", s.Promised("a", g, 0), true)
+	check("b promised 0", s.Promised("b", g, 0), false)
+	check("a promised 1", s.Promised("a", g, 1), false)
+	check("due as a promise opened at another instant", s.Due(g, 0, "a", t0.Add(time.Millisecond), t1, ttl), false)
+	check("a promised 0, after that", s.Promised("a", g, 0), true)
+	check("a parked, after that", s.Parked("a", g, t1), false)
+
+	check("due as the promise it was", s.Due(g, 0, "a", t0, t1, ttl), true)
+	check("a promised 0, once due", s.Promised("a", g, 0), false)
+	check("a parked for g", s.Parked("a", g, t1), true)
+	check("a parked for g, the instant before the end", s.Parked("a", g, t1.Add(ttl-time.Nanosecond)), true)
+	check("a parked for g, at the end", s.Parked("a", g, t1.Add(ttl)), false)
+	check("a parked for h", s.Parked("a", h, t1), false)
+	check("b parked for g", s.Parked("b", g, t1), false)
+	check("due again", s.Due(g, 0, "a", t0, t1, ttl), false)
+	check("a's promise of 0 opens after it fell due", s.Open(g, 0, "a", t1), true)
+
+	s.Open(g, 1, "a", t0)
+	s.Open(g, 1, "b", t0)
+	s.Close(g, 1)
+	check("a promised 1, once it arrived", s.Promised("a", g, 1), false)
+	check("b promised 1, once it arrived", s.Promised("b", g, 1), false)
+	check("b's closed promise falls due", s.Due(g, 1, "b", t0, t1, ttl), false)
+	check("b parked, after that", s.Parked("b", g, t1), false)
+
+	s.Open(g, 2, "a", t0)
+	s.Open(g, 2, "b", t0)
+	s.CloseFrom(g, 2, "a")
+	check("a promised 2, once closed alone", s.Promised("a", g, 2), false)
+	check("b promised 2, once a's closed", s.Promised("b", g, 2), true)
+}

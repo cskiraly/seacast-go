@@ -1,0 +1,83 @@
+package seacast
+
+import "time"
+
+// The promises and the park (seacast-lite.md §6.1's promises, promise_due, parked and
+// close_promises, as seacast.md §4.3 carries them for every object type). An ask written to a peer
+// opens a promise, once per chunk and peer while one is open. If nothing closes it within PROMISE,
+// the peer is parked for the chunk's group for PARK_TTL: one broken promise is enough. A promise is
+// keyed by the chunk, so one key names it whatever form the ask took. The core keeps the promises
+// and the park. The write, the timers, what an ask still queued counts for (outstanding), the
+// connection's close and dropping parks past their expiry stay the binding's.
+
+// Promises is promises and park. The zero value is ready to use.
+type Promises[P comparable] struct {
+	open map[chunkKey]map[P]time.Time
+	park map[P]map[GroupID]time.Time
+}
+
+// Open is the promise of an ask of chunk i of g written to p at now. It opens only while none is
+// open to p for the chunk, and says whether it did; the binding then arms Due for PROMISE later,
+// with now as its at.
+func (s *Promises[P]) Open(g GroupID, i uint32, p P, now time.Time) bool {
+	k := chunkKey{g, i}
+	if _, in := s.open[k][p]; in {
+		return false
+	}
+	if s.open == nil {
+		s.open = map[chunkKey]map[P]time.Time{}
+	}
+	if s.open[k] == nil {
+		s.open[k] = map[P]time.Time{}
+	}
+	s.open[k][p] = now
+	return true
+}
+
+// Due is promise_due: p's promise of chunk i of g, opened at at, falls due at now. If it is still
+// that promise, it goes and p is parked for g until now + parkTTL, and Due says so. A promise
+// closed, or closed and opened again, since does nothing.
+func (s *Promises[P]) Due(g GroupID, i uint32, p P, at, now time.Time, parkTTL time.Duration) bool {
+	k := chunkKey{g, i}
+	if w, in := s.open[k][p]; !in || !w.Equal(at) {
+		return false
+	}
+	s.drop(k, p)
+	if s.park == nil {
+		s.park = map[P]map[GroupID]time.Time{}
+	}
+	if s.park[p] == nil {
+		s.park[p] = map[GroupID]time.Time{}
+	}
+	s.park[p][g] = now.Add(parkTTL)
+	return true
+}
+
+// Promised says whether p's promise of chunk i of g is open: outstanding's part that is the
+// promises'.
+func (s *Promises[P]) Promised(p P, g GroupID, i uint32) bool {
+	_, in := s.open[chunkKey{g, i}][p]
+	return in
+}
+
+// Parked is parked: whether p is parked for g at now.
+func (s *Promises[P]) Parked(p P, g GroupID, now time.Time) bool {
+	u, in := s.park[p][g]
+	return in && now.Before(u)
+}
+
+// Close is close_promises(g, i): chunk i of g arrived, from anyone, or g was decoded, and every
+// promise of the chunk closes. The rest of close_promises (the offers, Asks.Forget, the last
+// resort's count) is the binding's.
+func (s *Promises[P]) Close(g GroupID, i uint32) { delete(s.open, chunkKey{g, i}) }
+
+// CloseFrom is close_promises(g, i, of=p): p alone answered, with a copy that waits (§4.2), or its
+// offers of the chunk were dropped. Its promise closes, and nothing else.
+func (s *Promises[P]) CloseFrom(g GroupID, i uint32, p P) { s.drop(chunkKey{g, i}, p) }
+
+func (s *Promises[P]) drop(k chunkKey, p P) {
+	delete(s.open[k], p)
+	if len(s.open[k]) == 0 {
+		delete(s.open, k)
+	}
+}
