@@ -13,12 +13,11 @@ import (
 // An in-memory binding, for tests: nodes in one process, each link two in-memory streams that
 // carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
 // peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
-// choice of whom to push and offer to, the intake of a holding, and whom the node's holding goes
-// to. What the core has no rule for yet (what the source sends, the store of a chunk accepted, whom
-// a node asks and what it serves) this binding supplies in the simplest form itself, and every rule
-// it applies, its own or
-// the core's, is named below as a memRule and counted. Its own are the list of what a core node has
-// still to take over before a binding can be this thin.
+// choice of whom to push and offer to, the intake of a holding, whom the node's holding goes to,
+// and the answer to an ask. What the core has no rule for yet (what the source sends, the store of
+// a chunk accepted, and whom a node asks) this binding supplies in the simplest form itself. Every
+// rule it applies, its own or the core's, is named below as a memRule and counted. Its own are the
+// list of what a core node has still to take over before a binding can be this thin.
 
 // memRule names a rule this binding applies: one of its own, or the core's where the binding still
 // calls it by hand.
@@ -36,7 +35,7 @@ const (
 	ruleOffered       memRule = "an offer received is counted and otherwise ignored: the sender's holding, sent after each chunk it accepts, already names it"
 	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, HAVE_TTL 1, no window and no source acknowledgement"
 	ruleAsk           memRule = "on a quiet network, a node not complete asks each missing index once, of the first link whose holding has it"
-	ruleServe         memRule = "a WANT is answered with each index asked that the node holds, recorded as pushed"
+	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
 
@@ -49,6 +48,7 @@ type memNode struct {
 	pushed  Pushes[int]
 	asked   map[GroupID]*Bits
 	store   map[GroupID]map[uint32]Chunk
+	served  Served[int]
 	m       *Machine[struct{}]
 	rel     *Relations[int]
 	net     *memNet
@@ -77,6 +77,7 @@ type memNet struct {
 	group   GroupID
 	n, k    int
 	rNode   int // R_NODE, the forward's push budget
+	limit   int // SERVE_LIMIT; 0 bounds nothing
 	valid   map[uint32][]byte
 	frames  map[Kind]int
 	used    map[memRule]int
@@ -90,7 +91,7 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 	for i := range n {
 		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
 			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{},
-			m: NewMachine[struct{}](), rel: NewRelations[int](), net: net})
+			served: Served[int]{}, m: NewMachine[struct{}](), rel: NewRelations[int](), net: net})
 	}
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
@@ -175,6 +176,16 @@ func (n *memNode) scope(g GroupID) []int {
 		return n.rel.InPushers(g.Type(), 0, 0)
 	}
 	return n.links
+}
+
+// joined says whether the link to p has joined type t. Without the core's relations no link sends
+// a JOIN, and every link counts as joined to the payload, the one type every node runs, as a
+// gossipsub link to a topic both ends subscribe to.
+func (n *memNode) joined(p int, t TypeID) bool {
+	if n.net.relations {
+		return n.rel.Joined(p, t)
+	}
+	return t == TypePayload
 }
 
 func (n *memNode) hold(c Chunk) {
@@ -267,15 +278,10 @@ func (n *memNode) onMessage(from int, m Message) {
 		n.net.rule(rulePeerHas)
 		n.peers.OnHolding(memHoldEnv{n}, from, m)
 	case Want:
-		for _, i := range m.Bits.Indices() {
-			if h := n.peers.Of(from, m.Group); h != nil && h.Bits.Has(i) {
-				n.fault(from, FaultAskedClaimed)
-				continue
-			}
-			if c, ok := n.store[m.Group][i]; ok {
-				n.net.rule(ruleServe)
-				n.push(from, c)
-			}
+		answer, _ := OnWant(memWantEnv{n}, n.peers, n.served, from, m)
+		for _, i := range answer {
+			n.net.rule(ruleServe)
+			n.push(from, n.store[m.Group][i])
 		}
 	default:
 		n.net.t.Fatalf("node %d: %T, which no rule here sends", n.id, m)
@@ -359,13 +365,33 @@ type memHoldEnv struct{ n *memNode }
 func (e memHoldEnv) Expired(GroupID) bool         { return false }
 func (e memHoldEnv) IndexCount(GroupID) int       { return e.n.net.n }
 func (e memHoldEnv) Admitted(int, GroupID) bool   { return true }
-func (e memHoldEnv) Joined(p int, t TypeID) bool  { return e.n.rel.Joined(p, t) }
+func (e memHoldEnv) Joined(p int, t TypeID) bool  { return e.n.joined(p, t) }
 func (e memHoldEnv) HaveTTL() int                 { return 1 }
 func (e memHoldEnv) Fault(p int, f Fault)         { e.n.fault(p, f) }
 func (e memHoldEnv) Release(int, GroupID, uint32) {}
 func (e memHoldEnv) OriginAcked(GroupID, uint32)  {}
 func (e memHoldEnv) NoteClaim(p int, _ GroupID) {
 	e.n.net.t.Fatalf("node %d: a claim from %d, which no rule here makes", e.n.id, p)
+}
+
+// memWantEnv is on_want's WantEnv for a memNode: every link's interest is ALL, so no index is
+// outside, every group is admitted, and the net's SERVE_LIMIT holds. No rule here sends a probe.
+type memWantEnv struct{ n *memNode }
+
+func (e memWantEnv) Joined(p int, t TypeID) bool       { return e.n.joined(p, t) }
+func (e memWantEnv) Expired(GroupID) bool              { return false }
+func (e memWantEnv) IndexBound(GroupID) int            { return e.n.net.n }
+func (e memWantEnv) Outside(int, GroupID, uint32) bool { return false }
+func (e memWantEnv) AdmittedGroup(int, GroupID) bool   { return true }
+func (e memWantEnv) ServeLimit(GroupID) int            { return e.n.net.limit }
+func (e memWantEnv) Fault(p int, f Fault)              { e.n.fault(p, f) }
+func (e memWantEnv) Held(g GroupID, i uint32) bool     { _, ok := e.n.store[g][i]; return ok }
+func (e memWantEnv) ProbeOfClaim(p int, _ GroupID, _ uint32) bool {
+	e.n.net.t.Fatalf("node %d: a probe from %d, which no rule here makes", e.n.id, p)
+	return false
+}
+func (e memWantEnv) ServeProbe(p int, _ GroupID, _ uint32) {
+	e.n.net.t.Fatalf("node %d: a probe's answer to %d, which no rule here makes", e.n.id, p)
 }
 
 // memRelEnv is the relations' RelationEnv for a memNode: the payload only, its one family, at
@@ -497,6 +523,23 @@ func (net *memNet) complete() {
 	}
 }
 
+// heldBy is the indices of g that h holds, none when it holds nothing of g: a test that reads it
+// fails rather than panics, and the tests after it still run.
+func heldBy(h Holdings, g GroupID) []uint32 {
+	if e := h[g]; e != nil {
+		return e.Bits.Indices()
+	}
+	return nil
+}
+
+// peerHeld is the same for p's holding as h records it.
+func peerHeld(h PeerHoldings[int], p int, g GroupID) []uint32 {
+	if e := h.Of(p, g); e != nil {
+		return e.Bits.Indices()
+	}
+	return nil
+}
+
 func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
@@ -613,13 +656,13 @@ func TestMemNetFaults(t *testing.T) {
 	if want := []memFault{{1, FaultAskedClaimed}}; !slices.Equal(n0.faults, want) {
 		t.Fatalf("node 0's faults %v, want %v", n0.faults, want)
 	}
-	if got := n1.mine[g].Bits.Indices(); !slices.Equal(got, []uint32{5}) {
+	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{5}) {
 		t.Fatalf("node 1 holds %v, want 5 only", got)
 	}
-	if got := n1.peers.Of(0, g).Bits.Indices(); !slices.Equal(got, []uint32{7}) {
+	if got := peerHeld(n1.peers, 0, g); !slices.Equal(got, []uint32{7}) {
 		t.Fatalf("node 1's record of node 0: %v, want 7", got)
 	}
-	if got := n0.peers.Of(1, g).Bits.Indices(); !slices.Equal(got, []uint32{2, 5}) {
+	if got := peerHeld(n0.peers, 1, g); !slices.Equal(got, []uint32{2, 5}) {
 		t.Fatalf("node 0's record of node 1: %v, want 2 and 5", got)
 	}
 	for _, nd := range net.nodes {
@@ -711,6 +754,50 @@ func TestMemNetAck(t *testing.T) {
 	if net.used[ruleHolding] != 1 || net.used[ruleAck] != 1 || net.used[rulePeerHas] != 3 {
 		t.Fatalf("holdings sent on a claim %d, acknowledgements %d, holdings taken %d; want 1, 1, 3",
 			net.used[ruleHolding], net.used[ruleAck], net.used[rulePeerHas])
+	}
+	net.logRules()
+}
+
+// TestMemNetServeLimit runs on_want's SERVE_LIMIT (§4.5, R6) at 2. Two nodes, neither forwarding,
+// share one link. The group has 4 indices and nobody publishes it. Node 0 holds every chunk, put
+// there directly. Node 1 writes two WANTs by hand: indices 0, 1 and 2, then index 3. Node 0
+// answers 0 and 1 and refuses 2, and then 3, with no fault: node 1 is at the limit. Node 1 accepts
+// both chunks and sends its holding to node 0 after each. The frames: WANT 2, CHUNK 2, HAVE 2.
+func TestMemNetServeLimit(t *testing.T) {
+	net := newMemNet(t, 2, []bool{false, false}, [][2]int{{0, 1}})
+	net.limit = 2
+	chunks := net.payload(4)
+	g := net.group
+	n0, n1 := net.nodes[0], net.nodes[1]
+	for _, c := range chunks {
+		n0.hold(c)
+	}
+	var first Bits
+	for _, i := range []uint32{0, 1, 2} {
+		first.Set(i)
+	}
+	var second Bits
+	second.Set(3)
+	net.send(1, 0, Want{Group: g, Bits: first})
+	net.send(1, 0, Want{Group: g, Bits: second})
+	net.deliver()
+
+	for _, nd := range net.nodes {
+		if len(nd.faults) != 0 {
+			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
+		}
+	}
+	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{0, 1}) {
+		t.Fatalf("node 1 holds %v, want 0 and 1", got)
+	}
+	if got := n0.served.Of(g, 1); got != 2 {
+		t.Fatalf("node 0 served node 1 %d, want 2", got)
+	}
+	if want := map[Kind]int{KindWant: 2, KindPayloadChunk: 2, KindHave: 2}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	if net.used[ruleServe] != 2 {
+		t.Fatalf("served %d, want 2", net.used[ruleServe])
 	}
 	net.logRules()
 }
