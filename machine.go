@@ -1,0 +1,255 @@
+package seacast
+
+import (
+	"iter"
+	"time"
+)
+
+// The group machine (seacast.md §4.6): a group is COLLECTING until the node's interest in it is
+// satisfied (K distinct chunks for an interest of every index in a coded group, else every wanted
+// index held), then COMPLETE, or DECODING where the type decodes at once. At completion the group's
+// asks stop (stop_pull), its queued asks go and its promises close. A later duty (the type's
+// DecodeLater) is armed from known_at and fires unless the group became whole meanwhile
+// (reconsider). A decode carries a token, so a result for an earlier one is stale; a failed decode
+// leaves the group INVALID.
+//
+// The machine owns each group's state and its transitions. What it reads (the node's holdings and
+// interest, the type's parameters, the clock) and what it does (drop asks, close promises, send the
+// holding, start the decode) go through Env, which the binding gives on each call. The machine is
+// single-threaded: every call, and every timer's return, comes on one goroutine.
+
+// GroupState is a group's place in the machine.
+type GroupState uint8
+
+const (
+	Collecting GroupState = iota
+	Complete
+	Decoding
+	Invalid
+)
+
+// Group is one group's state. E is the binding's own per-group state, made and dropped with the
+// group (the fork keeps a claim's probe there until the claims move into the core).
+type Group[E any] struct {
+	State    GroupState
+	StopPull bool
+	// ReconsiderAt is the armed later duty's instant; zero when none is armed.
+	ReconsiderAt time.Time
+	// Ext is the binding's state for the group.
+	Ext E
+	// DecodeOp names the group's decode in flight; a result for another is stale. DecodeHeld is the
+	// held count its snapshot took; DecodedOK that a decode from K held installed.
+	DecodeOp   uint64
+	DecodeHeld int
+	DecodedOK  bool
+}
+
+// Event is what the machine reports to its binding, for its counters and its event log.
+type Event uint8
+
+const (
+	EvCompleted     Event = iota // the group completed (check_completion)
+	EvArmed                      // a later duty armed
+	EvDutyCancelled              // a later duty found the group whole in the node's holdings
+	EvLateDecode                 // a later duty decodes
+	EvDecodeStarted              // a decode asked for (the type may have none)
+	EvDecodeStale                // a decode's result dropped: another decode, another state, or expired
+	EvDecodeFailed               // a decode failed: the group is INVALID
+	EvDecodeDone                 // a decode's cells installed
+)
+
+// Timer names a later duty: the binding calls Machine.Timer with it after the delay Env.After got.
+type Timer struct {
+	Group GroupID
+	At    time.Time
+}
+
+// Env is what the machine asks of its binding for one call.
+type Env interface {
+	Now() time.Time
+	// After calls Machine.Timer(t) on the machine's goroutine once d has passed.
+	After(d time.Duration, t Timer)
+	Event(g GroupID, e Event)
+
+	// Known says whether the binding knows g's object type; a later duty of an unknown one does
+	// nothing more.
+	Known(g GroupID) bool
+	// Satisfied is interest_satisfied(g) for the node's own interest; false for no interest.
+	Satisfied(g GroupID) bool
+	// Whole says whether the node holds every index of g.
+	Whole(g GroupID) bool
+	// Threshold is K, the count a decode needs.
+	Threshold(g GroupID) int
+	// DecodeAtK says whether the node decodes g as soon as it completes.
+	DecodeAtK(g GroupID) bool
+	// DecodeLater is the later duty's delay after known_at, if the type sets one.
+	DecodeLater(g GroupID) (time.Duration, bool)
+	// KnownAt is known_at(g), if recorded.
+	KnownAt(g GroupID) (time.Time, bool)
+	// Expired says whether g passed its lifetime.
+	Expired(g GroupID) bool
+
+	DropQueuedAsks(g GroupID)
+	ClosePromises(g GroupID)
+	SendHolding(g GroupID)
+	// DropGroup drops a failed group's queued traffic, offers and store (drop_group).
+	DropGroup(g GroupID)
+	// StartDecode takes the decode's snapshot now and runs its work on a worker; the result comes
+	// back as Machine.Decoded with op. started is false for a type without a decode (the claim
+	// alone); held is the count the snapshot took.
+	StartDecode(g GroupID, op uint64) (held int, started bool)
+
+	// The claims (§1.5) stay the binding's until they move into the core. JudgeProbe gives the
+	// verdict on a claimant's probe, once, before a later duty does anything else; SettleByClaims
+	// says whether the views and the claims settled the group, so the late decode doesn't run.
+	JudgeProbe(g GroupID)
+	SettleByClaims(g GroupID) bool
+}
+
+// Machine is the group machine over the groups it knows.
+type Machine[E any] struct {
+	groups map[GroupID]*Group[E]
+}
+
+// NewMachine is a machine with no groups.
+func NewMachine[E any]() *Machine[E] {
+	return &Machine[E]{groups: make(map[GroupID]*Group[E])}
+}
+
+// Group is g's state, made COLLECTING on first use.
+func (m *Machine[E]) Group(g GroupID) *Group[E] {
+	s := m.groups[g]
+	if s == nil {
+		s = &Group[E]{}
+		m.groups[g] = s
+	}
+	return s
+}
+
+// Lookup is g's state, nil when the machine has none.
+func (m *Machine[E]) Lookup(g GroupID) *Group[E] { return m.groups[g] }
+
+// Put sets g's state.
+func (m *Machine[E]) Put(g GroupID, s *Group[E]) { m.groups[g] = s }
+
+// Forget drops g's state.
+func (m *Machine[E]) Forget(g GroupID) { delete(m.groups, g) }
+
+// Len is the number of groups with a state.
+func (m *Machine[E]) Len() int { return len(m.groups) }
+
+// All is every group with its state, in no set order.
+func (m *Machine[E]) All() iter.Seq2[GroupID, *Group[E]] {
+	return func(yield func(GroupID, *Group[E]) bool) {
+		for g, s := range m.groups {
+			if !yield(g, s) {
+				return
+			}
+		}
+	}
+}
+
+// CheckCompletion is check_completion(g), after a chunk of g was accepted or filled: a COLLECTING
+// group whose interest is satisfied completes, stops its asks, closes its promises, and either
+// decodes at once or arms its later duty. The holding the binding sends next carries the claims.
+func (m *Machine[E]) CheckCompletion(env Env, g GroupID) {
+	s := m.Group(g)
+	if s.State != Collecting || !env.Satisfied(g) {
+		return
+	}
+	s.StopPull = true
+	env.Event(g, EvCompleted)
+	env.DropQueuedAsks(g)
+	if env.DecodeAtK(g) {
+		s.State = Decoding
+	} else {
+		s.State = Complete
+		if d, ok := env.DecodeLater(g); ok {
+			at, known := env.KnownAt(g)
+			if !known {
+				at = env.Now()
+			}
+			m.Arm(env, g, at.Add(d))
+		}
+	}
+	env.ClosePromises(g)
+	if s.State == Decoding {
+		m.StartDecode(env, g)
+	}
+}
+
+// Arm is arm(g, at): a later duty that fires at at unless re-armed or the group was taken up
+// meanwhile.
+func (m *Machine[E]) Arm(env Env, g GroupID, at time.Time) {
+	m.Group(g).ReconsiderAt = at
+	env.Event(g, EvArmed)
+	env.After(max(0, at.Sub(env.Now())), Timer{Group: g, At: at})
+}
+
+// Timer is a later duty's return: reconsider(t.Group, t.At).
+func (m *Machine[E]) Timer(env Env, t Timer) { m.Reconsider(env, t.Group, t.At) }
+
+// Reconsider is reconsider(g, at): a stale or re-armed timer, or a group no longer COMPLETE, does
+// nothing; a group whole in the node's holdings needs nothing rebuilt; then the views and the
+// claims; otherwise the late decode, as at K.
+func (m *Machine[E]) Reconsider(env Env, g GroupID, at time.Time) {
+	s := m.groups[g]
+	if s == nil || !s.ReconsiderAt.Equal(at) || s.State != Complete {
+		return
+	}
+	s.ReconsiderAt = time.Time{}
+	if !env.Known(g) {
+		return
+	}
+	env.JudgeProbe(g)
+	if env.Whole(g) {
+		env.Event(g, EvDutyCancelled)
+		return
+	}
+	if env.SettleByClaims(g) {
+		return
+	}
+	s.State = Decoding
+	env.Event(g, EvLateDecode)
+	env.SendHolding(g)
+	m.StartDecode(env, g)
+}
+
+// StartDecode starts decode_group(g) with a new token, if the type has a decode.
+func (m *Machine[E]) StartDecode(env Env, g GroupID) {
+	env.Event(g, EvDecodeStarted)
+	s := m.Group(g)
+	if held, ok := env.StartDecode(g, s.DecodeOp+1); ok {
+		s.DecodeOp++
+		s.DecodeHeld = held
+	}
+}
+
+// Decoded takes a decode's result. A result for another decode, for a group no longer DECODING or
+// for an expired group is stale. A failed decode drops the group's traffic and promises and
+// leaves it INVALID. install is true when the binding installs the result's cells and then
+// calls Installed.
+func (m *Machine[E]) Decoded(env Env, g GroupID, op uint64, ok bool) (install bool) {
+	s := m.groups[g]
+	if s == nil || s.DecodeOp != op || s.State != Decoding || env.Expired(g) {
+		env.Event(g, EvDecodeStale)
+		return false
+	}
+	if !ok {
+		env.Event(g, EvDecodeFailed)
+		env.DropGroup(g)
+		env.ClosePromises(g)
+		m.groups[g] = &Group[E]{State: Invalid}
+		return false
+	}
+	s.DecodedOK = s.DecodeHeld >= env.Threshold(g)
+	return true
+}
+
+// Installed ends a decode whose cells the binding installed: the group is COMPLETE and its
+// holding goes out.
+func (m *Machine[E]) Installed(env Env, g GroupID) {
+	m.Group(g).State = Complete
+	env.Event(g, EvDecodeDone)
+	env.SendHolding(g)
+}
