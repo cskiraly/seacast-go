@@ -1,0 +1,167 @@
+package seacast
+
+import "time"
+
+// The last resort (seacast-lite.md §6.1's last_resort and ask_parked, as seacast.md §4.3 carries
+// them for every object type). When every untied announcer of a chunk is parked, the node asks
+// them once more each, one at a time, after a wait of PROMISE × 2ⁿ, where n is the number of
+// parked announcers it has already asked this way for the chunk. An announcer unparked meanwhile
+// is asked first. The count and the one timer are kept per chunk, by group and index. The core
+// keeps them and decides whom to ask. The announcers' list and order, the park, the ties, the
+// promises, the sends, the timers and the count's life (as tried's, and reset by a closed
+// connection) stay the binding's; a tie's release, which also clears the count, goes with the ties.
+
+// LastResortEnv is what last_resort and ask_parked read of the node and ask of it.
+type LastResortEnv[P comparable] interface {
+	// Held says whether the node holds chunk i of g.
+	Held(g GroupID, i uint32) bool
+	// StopPull says whether g's pull has stopped (stop_pull, seacast-lite.md §6.2).
+	StopPull(g GroupID) bool
+	// Expired says whether g is past its active lifetime.
+	Expired(g GroupID) bool
+	// Announcers is announcers(a), as for RetryOffer.
+	Announcers(g GroupID, i uint32) []P
+	// Parked says whether p is parked for g.
+	Parked(p P, g GroupID) bool
+	// Tied says whether p's copy of chunk i of g waits for its root (tied_to_root).
+	Tied(p P, g GroupID, i uint32) bool
+	// Outstanding says whether an ask of chunk i of g to p is promised or still queued.
+	Outstanding(p P, g GroupID, i uint32) bool
+	// AskParkedAfter arms ask_parked for chunk i of g, d from now.
+	AskParkedAfter(g GroupID, i uint32, d time.Duration)
+	// Enqueue is enqueue(p, IWANT([a]), urgent=False), and says whether the queue took the ask. As
+	// for every ask MayAsk allows, the binding arms the retry for it.
+	Enqueue(p P, g GroupID, i uint32) bool
+}
+
+// LastResorts is seacast-lite.md §6.1's asked_parked and last_resort_armed: per chunk, the parked
+// announcers the last resort asked, and whether its timer is armed. The zero value is ready to use.
+type LastResorts[P comparable] struct {
+	asked map[chunkKey]map[P]bool
+	armed map[chunkKey]bool
+}
+
+// LastResortDue is last_resort's test: every untied announcer is parked, and one of them has not
+// been asked this way yet.
+func LastResortDue[P comparable](untied []P, parked, asked func(P) bool) bool {
+	for _, q := range untied {
+		if !parked(q) {
+			return false
+		}
+	}
+	for _, q := range untied {
+		if !asked(q) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParkedCandidates is ask_parked's candidates: the untied announcers unparked meanwhile, or else
+// the parked ones not asked this way yet.
+func ParkedCandidates[P comparable](untied []P, parked, asked func(P) bool) []P {
+	var cands []P
+	for _, q := range untied {
+		if !parked(q) {
+			cands = append(cands, q)
+		}
+	}
+	if len(cands) == 0 {
+		for _, q := range untied {
+			if !asked(q) {
+				cands = append(cands, q)
+			}
+		}
+	}
+	return cands
+}
+
+// Arm is last_resort(a) for chunk i of g: unless its timer is armed already, or LastResortDue
+// says no, it arms ask_parked PROMISE × 2ⁿ from now (promise is PROMISE, n the count of parked
+// announcers asked this way for the chunk), and says whether it did.
+func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise time.Duration) bool {
+	k := chunkKey{g, i}
+	if l.armed[k] {
+		return false
+	}
+	done := l.asked[k]
+	if !LastResortDue(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { return done[q] }) {
+		return false
+	}
+	l.arm(k)
+	env.AskParkedAfter(g, i, promise<<len(done))
+	return true
+}
+
+// AskParked is ask_parked(a) for chunk i of g, its timer having fired. It does nothing for a chunk
+// held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less than
+// window (IWANT_WINDOW) ago. Otherwise it takes ParkedCandidates, passes over those with an ask
+// outstanding (waiting again, window + slack, when none is left, its timer armed meanwhile), asks
+// the one Pick names if MayAsk allows, and counts it if it is parked and the queue took the ask.
+// It returns the announcer it asked, whether the queue took the ask or not.
+func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window, slack time.Duration) (pick P, ok bool) {
+	var none P
+	k := chunkKey{g, i}
+	delete(l.armed, k)
+	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
+		return none, false
+	}
+	if at, in := asks.at[k]; in && now.Sub(at) < window {
+		return none, false
+	}
+	cands := ParkedCandidates(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { return l.asked[k][q] })
+	if len(cands) == 0 {
+		return none, false
+	}
+	var free []P
+	for _, q := range cands {
+		if !env.Outstanding(q, g, i) {
+			free = append(free, q)
+		}
+	}
+	if len(free) == 0 {
+		l.arm(k)
+		env.AskParkedAfter(g, i, window+slack)
+		return none, false
+	}
+	pick, _ = Pick(free, func(q P) (time.Time, bool) { return asks.Tried(g, i, q) })
+	if !asks.MayAsk(g, i, pick, now, window) {
+		return none, false
+	}
+	if env.Enqueue(pick, g, i) && env.Parked(pick, g) {
+		if l.asked == nil {
+			l.asked = map[chunkKey]map[P]bool{}
+		}
+		if l.asked[k] == nil {
+			l.asked[k] = map[P]bool{}
+		}
+		l.asked[k][pick] = true
+	}
+	return pick, true
+}
+
+// Asked says whether the last resort asked p for chunk i of g while p was parked, and that is still
+// counted.
+func (l *LastResorts[P]) Asked(g GroupID, i uint32, p P) bool { return l.asked[chunkKey{g, i}][p] }
+
+// Forget drops the count of chunk i of g, which arrived (close_promises): the last resort's count is
+// per chunk.
+func (l *LastResorts[P]) Forget(g GroupID, i uint32) { delete(l.asked, chunkKey{g, i}) }
+
+func (l *LastResorts[P]) arm(k chunkKey) {
+	if l.armed == nil {
+		l.armed = map[chunkKey]bool{}
+	}
+	l.armed[k] = true
+}
+
+// untied is announcers(a) less those tied (last_resort's and ask_parked's untied).
+func untied[P comparable](env LastResortEnv[P], g GroupID, i uint32) []P {
+	var u []P
+	for _, q := range env.Announcers(g, i) {
+		if !env.Tied(q, g, i) {
+			u = append(u, q)
+		}
+	}
+	return u
+}

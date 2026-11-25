@@ -66,10 +66,20 @@ func (s *Promises[P]) Parked(p P, g GroupID, now time.Time) bool {
 	return in && now.Before(u)
 }
 
-// Close is close_promises(g, i): chunk i of g arrived, from anyone, or g was decoded, and every
-// promise of the chunk closes. The rest of close_promises (the offers, Asks.Forget, the last
-// resort's count) is the binding's.
+// Close is close_promises(g, i): chunk i of g arrived, from anyone, and every promise of the chunk
+// closes. The rest of close_promises (the offers, Asks.Forget, LastResorts.Forget) is the
+// binding's.
 func (s *Promises[P]) Close(g GroupID, i uint32) { delete(s.open, chunkKey{g, i}) }
+
+// CloseGroup is close_promises_of_group(g): g was claimed whole or decoded, so nobody owes the
+// node a chunk of it, and every promise of the group closes. Nobody is parked for it.
+func (s *Promises[P]) CloseGroup(g GroupID) {
+	for k := range s.open {
+		if k.g == g {
+			delete(s.open, k)
+		}
+	}
+}
 
 // CloseFrom is close_promises(g, i, of=p): p alone answered, with a copy that waits (§4.2), or its
 // offers of the chunk were dropped. Its promise closes, and nothing else.
