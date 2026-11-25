@@ -19,8 +19,8 @@ import (
 // whom the node's holding goes to, the answer to an ask, the asks on an offer, their retry, the
 // promises and the park, the last resort, the IHAVE limits and what they hold back, the heartbeat's
 // gossip and its pacing, the source's paced holding and, as an option, whom the source pushes, and
-// the ties of a copy that waits for its gate. What the core has no rule for yet (level 1 and its
-// gate, the seen cache and the store, the deferred store, and the asks on a quiet network), and the
+// the ties and the deferred store of a copy that waits for its gate. What the core has no rule for
+// yet (level 1 and its gate, the seen cache and the store, and the asks on a quiet network), and the
 // source's stripe that the older tests keep, this binding supplies in the simplest form itself. Every rule it applies,
 // its own or the core's, is named below as a memRule and counted. Its own are the list of what a
 // core node has still to take over before a binding can be this thin.
@@ -35,9 +35,11 @@ const (
 	ruleOriginAcked   memRule = "with the net's paced source, a chunk acknowledged at the source joins its holding, which goes to every link, and is offered to the links not pushed it (the core's Origin.Ack)"
 	ruleSourceStripe  memRule = "the source pushes chunk i to its link i mod degree, once"
 	ruleSourcePlan    memRule = "with the net's sourceR, the source pushes each chunk to sourceR links through the core's SourcePlan: every link wanting it a candidate (with the core's relations, its out-pushees), fewest known first, ties to the larger index, the first copy of every chunk before any second; this counts its pushes"
-	ruleDefer         memRule = "with the net's gate, a chunk whose gate is closed is deferred: its sender is tied to its root through the core's Ties, and the copy is not kept (the binding has no deferred store, so every reservation is refused)"
-	ruleGate          memRule = "with the net's gate, a node's gate opens at its time: the core's Ties.Release makes each tied index its sender's offer again, and the core's RetryOffer runs for every chunk offered (the ledger)"
-	ruleAccept        memRule = "a chunk goes through the core's OnChunk (level 1 the bytes the source published, nothing waiting for a gate, expiring or out of the live window, the net's group open from the start, no probe or standing ask), and one it fills is stored under its index and its id"
+	ruleDefer         memRule = "with the net's gate, a chunk whose gate is closed is deferred through the core's Pending.Defer: its sender is tied to its root through the core's Ties, and the copy is kept within the net's pendingPerPeer reservations per peer (0 by default: every reservation refused)"
+	ruleTieWait       memRule = "with the net's gate, another copy of one that waits ties its sender through the core's Ties, and goes no further"
+	ruleResume        memRule = "with the net's gate, a copy kept while the gate was closed resumes level 1 at its opening, through the core's Pending.Resume and OnValidated, before the ties release"
+	ruleGate          memRule = "with the net's gate, a node's gate opens at its time: the copies kept resume, then the core's Ties.Release makes each tied index its sender's offer again, and the core's RetryOffer runs for every chunk offered (the ledger)"
+	ruleAccept        memRule = "a chunk goes through the core's OnChunk (level 1 the bytes the source published, what waits for its gate the core's Pending, nothing expiring or out of the live window, the net's group open from the start, no probe or standing ask), and one it fills is stored under its index and its id"
 	ruleHolding       memRule = "after each chunk the core's OnChunk fills, the whole holding, complete when the group is, goes where it sends it with a claim: every link (with the core's relations, its in-pushers) and the sender"
 	ruleAck           memRule = "a copy of a chunk held, or under an id stored, is acknowledged where the core's OnChunk sends it: the sender alone"
 	ruleForward       memRule = "a FORWARD node forwards an accepted chunk by the core's Forward, every link its pusher, every link wanting every index; this counts its pushes"
@@ -90,8 +92,10 @@ type memNode struct {
 	// the next tick is armed.
 	pace    PaceQueue[int]
 	ticking bool
-	// ties is the core's Ties; gateClosed, with the net's gate, says the group's gate is closed.
+	// ties is the core's Ties, and pending its deferred store; gateClosed, with the net's gate, says
+	// the group's gate is closed.
 	ties       Ties[int]
+	pending    Pending[int]
 	gateClosed bool
 	m          *Machine[struct{}]
 	rel        *Relations[int]
@@ -155,6 +159,9 @@ type memNet struct {
 	// pacedGossip: with gossip, the heartbeat queues its offers, and a tick every memPaceTick offers
 	// one ([c15]), through the core's PaceHeartbeat and OnPaceTick.
 	pacedGossip bool
+	// pendingPerPeer: with the net's gate, the copies the core's deferred store keeps per peer
+	// (Limits.PendingPerPeer); 0 keeps none.
+	pendingPerPeer int
 	// now is the binding's clock: memNow until a timer fires.
 	now    time.Time
 	timers []memTimer // armed and not yet run, in the order armed
@@ -492,13 +499,21 @@ func (net *memNet) closeGate(d time.Duration, nodes ...int) {
 	}
 }
 
-// openGate is the gate's opening for the group (on_block_installed): the core's Ties.Release over
-// the group's root, then the ledger, the core's RetryOffer for every chunk offered, in index order.
+// openGate is the gate's opening for the group (on_block_installed): the copies the core's
+// Pending kept under the group's root resume level 1, in the order they came; then the core's
+// Ties.Release over the root, then the ledger, the core's RetryOffer for every chunk offered, in
+// index order.
 func (n *memNode) openGate() {
 	n.net.rule(ruleGate)
 	n.gateClosed = false
 	g := n.net.group
-	n.ties.Release(memReleaseEnv{n}, g.Key(), func(GroupID) bool { return true })
+	all := func(GroupID) bool { return true }
+	for _, w := range n.pending.Resume(g.Key(), all) {
+		n.net.rule(ruleResume)
+		e := memChunkEnv{n}
+		OnValidated(e, &n.asks, w.Peer, w.Chunk, w.ID, e.Verify(w.Chunk))
+	}
+	n.ties.Release(memReleaseEnv{n}, g.Key(), all)
 	for i := range memCount(n) {
 		if len(n.offers[chunkKey{g, i}]) > 0 {
 			RetryOffer(memRetryEnv{n}, &n.asks, g, i, n.net.now, memWindow)
@@ -722,7 +737,7 @@ func (e memEnv) SettleByClaims(GroupID) bool               { return false }
 type memChunkEnv struct{ n *memNode }
 
 func (e memChunkEnv) Seen(mid string) bool                       { _, ok := e.n.seen[mid]; return ok }
-func (e memChunkEnv) Pending(string) bool                        { return false }
+func (e memChunkEnv) Pending(mid string) bool                    { return e.n.pending.Has(mid) }
 func (e memChunkEnv) Accepted(mid string) bool                   { return e.n.seen[mid] }
 func (e memChunkEnv) Project(c Chunk) []Projection               { return []Projection{{c.Group, c.Index}} }
 func (e memChunkEnv) ProbeAnswer(GroupID, uint32, int)           {}
@@ -800,15 +815,19 @@ func (e memChunkEnv) ClosePromises(g GroupID, i uint32) {
 	delete(e.n.offers, chunkKey{g, i})
 	e.n.lastResorts.Forget(g, i)
 }
-func (e memChunkEnv) Tie(p int, _ Chunk) {
-	e.n.net.t.Fatalf("node %d: %d tied by another copy of one that waits, where no copy waits", e.n.id, p)
+func (e memChunkEnv) Tie(p int, c Chunk) {
+	e.n.net.rule(ruleTieWait)
+	e.n.ties.Tie(memTieEnv(e), p, c, 0)
 }
 func (e memChunkEnv) Defer(p int, c Chunk) {
 	if !e.n.gateClosed {
 		e.n.net.t.Fatalf("node %d: a chunk from %d deferred, where no gate is closed", e.n.id, p)
 	}
 	e.n.net.rule(ruleDefer)
-	e.n.ties.Tie(memTieEnv(e), p, c, 0)
+	lim := Limits{PendingPerPeer: e.n.net.pendingPerPeer}
+	if _, again := e.n.pending.Defer(memDeferEnv{memTieEnv(e)}, &e.n.ties, p, c, e.n.net.chunkID(c), lim); again {
+		e.n.net.t.Fatalf("node %d: a chunk from %d found its gate open at defer, where level 1 answers at once", e.n.id, p)
+	}
 }
 func (e memChunkEnv) Open(GroupID, Chunk) {
 	e.n.net.t.Fatalf("node %d: a group opened, where the net's is open from the start", e.n.id)
@@ -826,6 +845,11 @@ func (e memTieEnv) Live(uint64) bool                          { return true }
 func (e memTieEnv) Admitted(int, GroupID) bool                { return true }
 func (e memTieEnv) ClosePromiseOf(g GroupID, i uint32, p int) { e.n.promises.CloseFrom(g, i, p) }
 func (e memTieEnv) IndexCount(GroupID) (uint32, bool)         { return memCount(e.n), true }
+
+// memDeferEnv is defer's DeferEnv for a memNode: a tie's reads, and level 1 the chunk env's.
+type memDeferEnv struct{ memTieEnv }
+
+func (e memDeferEnv) Verify(c Chunk) Verdict { return memChunkEnv(e.memTieEnv).Verify(c) }
 
 // memCount is the net's chunk count as an index count.
 func memCount(n *memNode) uint32 { return uint32(n.net.n) }
@@ -1181,7 +1205,7 @@ func peerHeld(h PeerHoldings[int], p int, g GroupID) []uint32 {
 func (net *memNet) logRules() {
 	net.t.Logf("frames by kind: %v", net.frames)
 	net.t.Logf("rules this binding applied, its own and the core's, with their uses:")
-	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleSourcePlan, ruleOriginAcked, ruleDefer, ruleGate, ruleAccept, ruleHolding, ruleAck, ruleForward,
+	for _, r := range []memRule{ruleSourceHolding, ruleSourceLead, ruleSourceStripe, ruleSourcePlan, ruleOriginAcked, ruleDefer, ruleTieWait, ruleResume, ruleGate, ruleAccept, ruleHolding, ruleAck, ruleForward,
 		ruleForwardRel, ruleOffer, ruleOffered, ruleRetry, rulePromise, ruleLastResort, ruleAskParked, ruleHoldBack, ruleHeartbeat, ruleGossip, rulePace, rulePeerHas, ruleAsk, ruleServe, ruleFault} {
 		net.t.Logf("  %3d  %s", net.used[r], r)
 	}
@@ -2140,6 +2164,83 @@ func TestMemNetTies(t *testing.T) {
 		t.Fatalf("stripe %d, accept %d, deferred %d, gates %d, holdings with a claim %d, acks %d, holdings taken %d, "+
 			"served %d, asks on the quiet network %d; want 4, 8, 4, 1, 4, 0, 5, 4, 0", u[ruleSourceStripe],
 			u[ruleAccept], u[ruleDefer], u[ruleGate], u[ruleHolding], u[ruleAck], u[rulePeerHas], u[ruleServe], u[ruleAsk])
+	}
+	net.logRules()
+}
+
+// TestMemNetDeferred runs the deferred store through the core's Pending (seacast.md §4.2), with the
+// net's gate and 3 reservations per peer. Node 0 publishes 4 chunks to node 1, its one link, whose
+// gate opens 500 ms later; nobody forwards. Node 1 defers each chunk: node 0 is tied for each, and
+// chunks 0 to 2 are kept, chunk 3 refused. Then node 0 sends chunks 0 and 3 again: chunk 0's copy
+// waits, so the second ties node 0 and goes no further; chunk 3's was refused, so the second is
+// deferred afresh, and refused again. At 500 ms the gate opens: chunks 0 to 2 resume level 1 and
+// are accepted, so the release makes only chunk 3 node 0's offer again, and the ledger's retry
+// asks node 0 for it in one WANT. Node 0 answers, and both nodes end complete, with nothing kept,
+// no tie left and no timer, the clock at 500 ms. The frames:
+//   - CHUNK 7: the 4 pushes, the 2 copies sent again and the answer;
+//   - WANT 1;
+//   - HAVE 5: node 0's holding, and node 1's after each chunk it accepts.
+//
+// The rules used: 4 pushes by the stripe, 7 chunks through OnChunk, 5 deferred, 1 tie by a copy of
+// one that waits, 3 copies resumed, 1 gate opened, 4 holdings sent with a claim and none as an
+// acknowledgement, 5 holdings taken, 1 chunk served and no ask on the quiet network.
+func TestMemNetDeferred(t *testing.T) {
+	net := newMemNet(t, 2, []bool{false, false}, [][2]int{{0, 1}})
+	net.pendingPerPeer = 3
+	chunks := net.payload(4)
+	net.closeGate(500*time.Millisecond, 1)
+	net.nodes[0].publish(chunks)
+	net.deliver()
+	n1, g := net.nodes[1], net.group
+	kept := func(when string, want ...bool) {
+		t.Helper()
+		for i, w := range want {
+			if got := n1.pending.Has(net.chunkID(chunks[i])); got != w {
+				t.Fatalf("%s: chunk %d kept %v, want %v", when, i, got, w)
+			}
+		}
+		if n := n1.pending.Len(); n != 3 || n1.pending.Of(0) != 3 {
+			t.Fatalf("%s: %d kept, %d of node 0; want 3, 3", when, n, n1.pending.Of(0))
+		}
+	}
+	kept("after the first delivery", true, true, true, false)
+	for i := range uint32(4) {
+		if !n1.ties.Tied(0, g, i) {
+			t.Fatalf("after the first delivery: node 1 not tied to node 0 for chunk %d", i)
+		}
+	}
+	if got := heldBy(n1.mine, g); len(got) != 0 || net.frames[KindWant] != 0 {
+		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[KindWant])
+	}
+	net.send(0, 1, chunks[0])
+	net.send(0, 1, chunks[3])
+	net.deliver()
+	kept("after the copies sent again", true, true, true, false)
+	if u := net.used; u[ruleTieWait] != 1 || u[ruleDefer] != 5 {
+		t.Fatalf("after the copies sent again: ties by a copy of one that waits %d, deferred %d; want 1, 5",
+			u[ruleTieWait], u[ruleDefer])
+	}
+	net.settle()
+	net.complete()
+	if n1.pending.Len() != 0 || len(n1.ties.tied) != 0 || len(net.timers) != 0 ||
+		!net.now.Equal(memNow.Add(500*time.Millisecond)) {
+		t.Fatalf("kept %d, ties left %v, timers left %d, the clock %v after memNow; want none, none, none, 500ms",
+			n1.pending.Len(), n1.ties.tied, len(net.timers), net.now.Sub(memNow))
+	}
+	if got := net.nodes[0].served.Of(g, 1); got != 1 {
+		t.Fatalf("node 0 served node 1 %d chunks, want 1", got)
+	}
+	if want := map[Kind]int{KindPayloadChunk: 7, KindWant: 1, KindHave: 5}; !maps.Equal(net.frames, want) {
+		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
+	}
+	u := net.used
+	if u[ruleSourceStripe] != 4 || u[ruleAccept] != 7 || u[ruleDefer] != 5 || u[ruleTieWait] != 1 ||
+		u[ruleResume] != 3 || u[ruleGate] != 1 || u[ruleHolding] != 4 || u[ruleAck] != 0 || u[rulePeerHas] != 5 ||
+		u[ruleServe] != 1 || u[ruleAsk] != 0 {
+		t.Fatalf("stripe %d, accept %d, deferred %d, ties by a copy of one that waits %d, resumed %d, gates %d, "+
+			"holdings with a claim %d, acks %d, holdings taken %d, served %d, asks on the quiet network %d; want 4, "+
+			"7, 5, 1, 3, 1, 4, 0, 5, 1, 0", u[ruleSourceStripe], u[ruleAccept], u[ruleDefer], u[ruleTieWait],
+			u[ruleResume], u[ruleGate], u[ruleHolding], u[ruleAck], u[rulePeerHas], u[ruleServe], u[ruleAsk])
 	}
 	net.logRules()
 }
