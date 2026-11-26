@@ -7,8 +7,8 @@ import (
 
 // TestPeerHoldings is the peers' holdings and the node's pushes: an entry made once and read back,
 // a missing one read as nil without being made, the claimants of one group only, a peer forgotten
-// whole, and a heartbeat that ages every entry and drops those at zero (telling which), and a peer
-// with none left.
+// whole, and a heartbeat that ages every entry and drops those at zero (telling which, and what each
+// held), and a peer with none left.
 func TestPeerHoldings(t *testing.T) {
 	var k1, k2 [32]byte
 	k2[0] = 1
@@ -31,11 +31,15 @@ func TestPeerHoldings(t *testing.T) {
 		t.Fatalf("claimants of g %v, want [b]", got)
 	}
 	ph.Entry("b", g).TTL = 1
+	ph.Entry("b", g).Bits.Set(7)
 	ph.Entry("c", h).TTL = 5
 	var gone []string
-	ph.Age(func(p string, x GroupID) {
+	ph.Age(func(p string, x GroupID, held Bits) {
 		if x != g {
 			t.Fatalf("%s's entry of another group went", p)
+		}
+		if want := map[string][]uint32{"b": {7}, "c": nil}[p]; !slices.Equal(held.Indices(), want) {
+			t.Fatalf("%s's entry went holding %v, want %v", p, held.Indices(), want)
 		}
 		gone = append(gone, p)
 	})

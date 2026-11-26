@@ -37,9 +37,14 @@ func (h PeerHoldings[P]) Claimants(g GroupID) []P {
 // Forget drops what p told the node, when its connection closes.
 func (h PeerHoldings[P]) Forget(p P) { delete(h, p) }
 
-// Age counts a heartbeat: each entry loses one, and an entry at zero goes, after gone is told of it.
-func (h PeerHoldings[P]) Age(gone func(p P, g GroupID)) {
-	age(h, func(e *PeerHolding) *int { return &e.TTL }, gone)
+// Age counts a heartbeat: each entry loses one, and an entry at zero goes; then gone is told of it,
+// with the indices it held, which leave the peer's holders (seacast-lite.md's holders are live).
+func (h PeerHoldings[P]) Age(gone func(p P, g GroupID, held Bits)) {
+	age(h, func(e *PeerHolding) *int { return &e.TTL }, func(p P, g GroupID, e *PeerHolding) {
+		if gone != nil {
+			gone(p, g, e.Bits)
+		}
+	})
 }
 
 // Push is what the node pushed one peer of one group (§3's pushed): the indices, the heartbeats
@@ -82,14 +87,14 @@ func entry[P comparable, E any](h map[P]map[GroupID]*E, p P, g GroupID) (*E, boo
 	return e, true
 }
 
-func age[P comparable, E any](h map[P]map[GroupID]*E, ttl func(*E) *int, gone func(P, GroupID)) {
+func age[P comparable, E any](h map[P]map[GroupID]*E, ttl func(*E) *int, gone func(P, GroupID, *E)) {
 	for p, gs := range h {
 		for g, e := range gs {
 			t := ttl(e)
 			if *t--; *t <= 0 {
 				delete(gs, g)
 				if gone != nil {
-					gone(p, g)
+					gone(p, g, e)
 				}
 			}
 		}
