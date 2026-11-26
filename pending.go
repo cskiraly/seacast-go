@@ -139,6 +139,30 @@ func (s *Pending[P]) ForgetRoot(root [32]byte) []Waiting[P] {
 	return ws
 }
 
+// Drop takes the copy kept under mid, of root, out of the store, with its id and its reservation, and
+// returns it: the chunk was filled under that id some other way (the node's own publication), so the
+// copy has nothing left to wait for. ok is false when no copy under mid waits under root.
+func (s *Pending[P]) Drop(root [32]byte, mid string) (w Waiting[P], ok bool) {
+	if !s.Has(mid) {
+		return w, false
+	}
+	ws := s.byRoot[root]
+	for k := range ws {
+		if ws[k].ID != mid {
+			continue
+		}
+		w = ws[k]
+		s.release(w)
+		if ws = append(ws[:k:k], ws[k+1:]...); len(ws) == 0 {
+			delete(s.byRoot, root)
+		} else {
+			s.byRoot[root] = ws
+		}
+		return w, true
+	}
+	return w, false
+}
+
 // release takes w's id out of pending_ids and gives its sender's reservation back.
 func (s *Pending[P]) release(w Waiting[P]) {
 	delete(s.ids, w.ID)

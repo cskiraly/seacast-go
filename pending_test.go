@@ -192,3 +192,37 @@ func TestPendingForgetRoot(t *testing.T) {
 		t.Fatalf("r2 resumed %q, want %q", got, want)
 	}
 }
+
+// TestPendingDrop: a copy dropped by its id leaves the store with its id and its sender's
+// reservation, the copies kept beside it stay in the order they came, and a second drop, an id
+// under another root, or an id never kept drops nothing.
+func TestPendingDrop(t *testing.T) {
+	env := &fakeDeferEnv{fakeTieEnv: newFakeTieEnv(), verdict: VerdictDefer}
+	env.root[tieC] = tieR2
+	var s Pending[string]
+	var ties Ties[string]
+	deferAll(t, &s, &ties, env, Limits{PendingPerPeer: 8}, "p A 0 m1", "q B 0 m2", "p A 1 m4", "p C 0 m3")
+	w, ok := s.Drop(tieR1, "m1")
+	if !ok || w.ID != "m1" || w.Peer != "p" {
+		t.Fatalf("dropped %+v, %v; want p's m1", w, ok)
+	}
+	checkIDs(t, &s, []string{"m2", "m3", "m4"}, []string{"m1"})
+	if s.Len() != 3 || s.Of("p") != 2 || s.Of("q") != 1 {
+		t.Fatalf("kept %d, p %d, q %d; want 3, 2, 1", s.Len(), s.Of("p"), s.Of("q"))
+	}
+	for _, c := range []struct {
+		root [32]byte
+		mid  string
+	}{{tieR1, "m1"}, {tieR1, "m3"}, {tieR2, "m9"}} {
+		if _, ok := s.Drop(c.root, c.mid); ok {
+			t.Fatalf("dropped %s again or under another root", c.mid)
+		}
+	}
+	all := func(GroupID) bool { return true }
+	if got, want := waiting(env.fakeTieEnv, s.Resume(tieR1, all)), []string{"q B0 m2 5", "p A1 m4 5"}; !slices.Equal(got, want) {
+		t.Fatalf("r1 resumed %q, want %q", got, want)
+	}
+	if _, ok := s.Drop(tieR2, "m3"); !ok || s.Len() != 0 || s.Of("p") != 0 || len(s.byRoot) != 0 {
+		t.Fatalf("dropped m3 %v, kept %d, p %d, roots %d; want true, 0, 0, 0", ok, s.Len(), s.Of("p"), len(s.byRoot))
+	}
+}
