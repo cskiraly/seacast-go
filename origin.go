@@ -63,8 +63,16 @@ func (o *Origin[P]) Ack(i uint32, pool []P) (offer []P, newly bool) {
 func (o *Origin[P]) Acked() Bits { return slices.Clone(o.acked) }
 
 // OriginClaims is holding_of's two claims (§1.5) for a holding bits of a group of n indices the
-// node publishes: both once it names every chunk, neither before, nor while n is unknown (0).
+// node publishes: both once it names every chunk, neither before, nor while n is unknown (0). It
+// tests each index below n, so a bit at or beyond n counts for nothing.
 func OriginClaims(bits Bits, n int) (claimAll, complete bool) {
-	whole := n > 0 && bits.Count() >= n
-	return whole, whole
+	if n <= 0 {
+		return false, false
+	}
+	for i := range n {
+		if !bits.Has(uint32(i)) { // lint:ignore uintcast -- an index below the group's count.
+			return false, false
+		}
+	}
+	return true, true
 }

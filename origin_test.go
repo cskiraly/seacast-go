@@ -73,3 +73,31 @@ func TestOrigin(t *testing.T) {
 		}
 	}
 }
+
+// TestOriginClaims: both claims once the bits name every index below n, neither before, nor while
+// n is unknown (0); a bit at or beyond n counts for nothing.
+func TestOriginClaims(t *testing.T) {
+	of := func(idx ...uint32) Bits {
+		var b Bits
+		for _, i := range idx {
+			b.Set(i)
+		}
+		return b
+	}
+	for _, c := range []struct {
+		bits Bits
+		n    int
+		want bool
+	}{
+		{of(0, 1, 2, 3), 4, true},
+		{of(0, 1, 2, 3, 9), 4, true},
+		{of(0, 1, 2, 9), 4, false},
+		{of(0, 1, 2), 4, false},
+		{nil, 4, false},
+		{of(0, 1, 2, 3), 0, false},
+	} {
+		if all, complete := OriginClaims(c.bits, c.n); all != c.want || complete != c.want {
+			t.Errorf("OriginClaims(%v, %d) = %v, %v; want %v, %v", c.bits.Indices(), c.n, all, complete, c.want, c.want)
+		}
+	}
+}
