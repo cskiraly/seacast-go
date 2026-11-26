@@ -70,11 +70,17 @@ func TestProjected(t *testing.T) {
 		{"a sent chunk claimed counts once", bitsOf(0, 1), bitsOf(1), 3, 2, false},
 		{"fan-in one", bitsOf(0), bitsOf(1, 2), 3, 1, true},
 		{"fan-in one counts each sent chunk once", bitsOf(0), bitsOf(1, 2), 4, 1, false},
-		{"a fan-in past 32 bits", nil, bitsOf(0), 1, 1 << 32, true},
 		{"the largest fan-in, two sent", nil, bitsOf(0, 1), 1, math.MaxInt, true},
 		{"the largest need", bitsOf(0), bitsOf(1, 2), math.MaxInt, math.MaxInt, true},
 		{"the largest need, one short", nil, bitsOf(0), math.MaxInt, math.MaxInt - 1, false},
 		{"no fan-in", bitsOf(0), bitsOf(1), 2, 0, false},
+		{"a negative fan-in takes a sent chunk away", bitsOf(0, 1), bitsOf(2), 2, -1, false},
+		{"a negative fan-in, enough claimed", bitsOf(0, 1, 2), bitsOf(3), 2, -1, true},
+		{"a negative fan-in, two sent", bitsOf(0, 1, 2, 3, 4), bitsOf(5, 6), 3, -1, true},
+		{"a negative fan-in, two sent, one too many", bitsOf(0, 1, 2, 3), bitsOf(5, 6), 3, -1, false},
+		{"a negative fan-in, nothing sent", bitsOf(0, 1), nil, 2, -5, true},
+		{"a negative fan-in, short", bitsOf(0), nil, 2, -1, false},
+		{"the smallest fan-in", bitsOf(0, 1), bitsOf(2), 1, math.MinInt, false},
 		{"nothing known", nil, nil, 1, 2, false},
 	} {
 		if got := Projected(tc.has, tc.sent, tc.need, tc.fanIn); got != tc.want {

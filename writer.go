@@ -41,20 +41,25 @@ func Rarest(n int, entry func(i int) (holders int, kind EntryKind)) int {
 
 // Projected is §7.2's projected [c12]: whether a peer reaches need of a group without another push, counting
 // what it has claimed (has) and fanIn copies of each chunk sent to it (sent) that it has not claimed yet. A need
-// of 0 or less projects nothing. The sum is compared without being formed, so no fanIn overflows it.
+// of 0 or less projects nothing. The sum is compared without being formed, so the answer is the exact sum's for
+// every int fanIn: no fanIn overflows it, and a negative one takes copies away.
 func Projected(has, sent Bits, need, fanIn int) bool {
 	if need <= 0 {
 		return false
 	}
-	short := need - has.Count()
-	if short <= 0 {
+	short := need - has.Count() // what the claimed chunks leave to reach need
+	if short <= 0 && fanIn >= 0 {
 		return true
 	}
 	unclaimed := sent.AndNot(&has).Count()
-	if unclaimed == 0 || fanIn <= 0 {
-		return false
+	switch {
+	case unclaimed == 0 || fanIn == 0:
+		return short <= 0
+	case fanIn > 0:
+		return fanIn > (short-1)/unclaimed // fanIn*unclaimed >= short, short > 0
+	default:
+		return short <= 0 && fanIn >= -((-short)/unclaimed) // -fanIn*unclaimed <= -short
 	}
-	return fanIn > (short-1)/unclaimed // fanIn*unclaimed >= short
 }
 
 // OwedOffer is one group's part of §7.2's with_owed: the indices owed to a peer less those pushed to it, those it
