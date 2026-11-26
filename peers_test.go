@@ -41,11 +41,17 @@ func TestPeerHoldings(t *testing.T) {
 		if want := map[string][]uint32{"b": {7}, "c": nil}[p]; !slices.Equal(held.Indices(), want) {
 			t.Fatalf("%s's entry went holding %v, want %v", p, held.Indices(), want)
 		}
+		if ph.Of(p, x) != nil {
+			t.Fatalf("%s's entry was told of before it went", p)
+		}
 		gone = append(gone, p)
 	})
 	slices.Sort(gone)
 	if !slices.Equal(gone, []string{"b", "c"}) || ph.Of("a", g).TTL != 1 || ph.Of("c", h).TTL != 4 {
 		t.Fatalf("aged: gone %v, a's TTL %d, c's of h %d", gone, ph.Of("a", g).TTL, ph.Of("c", h).TTL)
+	}
+	if ph.Of("c", g) != nil {
+		t.Fatal("c's entry of g stayed beside its entry of h")
 	}
 	if _, ok := ph["b"]; ok {
 		t.Fatal("a peer with no entry left stayed")
