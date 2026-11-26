@@ -73,6 +73,31 @@ func (h *HeldBack) Hold(g GroupID, i uint32) {
 // Holds says whether chunk i of g is held back.
 func (h *HeldBack) Holds(g GroupID, i uint32) bool { return h.in[chunkKey{g, i}] }
 
+// Indices is the chunks of g held back, in the order held.
+func (h *HeldBack) Indices(g GroupID) []uint32 {
+	var out []uint32
+	for _, k := range h.order {
+		if k.g == g {
+			out = append(out, k.i)
+		}
+	}
+	return out
+}
+
+// ForgetGroup drops g's chunks held back: the binding forgot g before the heartbeat, which would
+// have found it gone (the retry checks expiry, seacast-lite.md §8.1's held_back).
+func (h *HeldBack) ForgetGroup(g GroupID) {
+	kept := h.order[:0]
+	for _, k := range h.order {
+		if k.g == g {
+			delete(h.in, k)
+			continue
+		}
+		kept = append(kept, k)
+	}
+	h.order = kept
+}
+
 // HeartbeatLimits is on_heartbeat's first lines: the limits start again, the retry (retry_offer)
 // runs for each chunk held back, in the order held, and the chunks held back clear. The retry's
 // asks are not asks in reply to IHAVEs: the limits don't count them.

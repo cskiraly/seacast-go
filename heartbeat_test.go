@@ -86,3 +86,27 @@ func TestHeldBack(t *testing.T) {
 		t.Fatalf("not held again after the heartbeat")
 	}
 }
+
+// TestHeldBackForgetGroup: a group forgotten before the heartbeat leaves held_back, the other groups'
+// chunks staying in their order; Indices reads a group's in the order held.
+func TestHeldBackForgetGroup(t *testing.T) {
+	g := NewGroupID(TypePayload, [32]byte{7}, 0)
+	h2 := NewGroupID(TypePayload, [32]byte{8}, 0)
+	var h HeldBack
+	h.Hold(g, 2)
+	h.Hold(h2, 5)
+	h.Hold(g, 1)
+	h.Hold(h2, 3)
+	if got := h.Indices(g); !slices.Equal(got, []uint32{2, 1}) {
+		t.Fatalf("g's indices %v, want [2 1]", got)
+	}
+	h.ForgetGroup(g)
+	if h.Holds(g, 2) || h.Holds(g, 1) || len(h.Indices(g)) != 0 {
+		t.Fatalf("g still held back: %v", h.Indices(g))
+	}
+	var log []string
+	HeartbeatLimits(&IHaveLimits[string]{}, &h, func(x GroupID, i uint32) { log = append(log, fmt.Sprintf("%v %d", x == h2, i)) })
+	if want := []string{"true 5", "true 3"}; !slices.Equal(log, want) {
+		t.Fatalf("retried %q, want %q", log, want)
+	}
+}
