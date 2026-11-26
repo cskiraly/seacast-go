@@ -104,13 +104,16 @@ func (s *Pending[P]) Resume(root [32]byte, gate func(GroupID) bool) []Waiting[P]
 }
 
 // DropStale is drop_stale_waits' copies, at each heartbeat: a copy whose group expired, or whose
-// slot left the live window, goes, with its id and its reservation.
-func (s *Pending[P]) DropStale(env LiveEnv) {
+// slot left the live window, goes, with its id and its reservation. It returns the copies dropped,
+// whose bodies the binding keeps.
+func (s *Pending[P]) DropStale(env LiveEnv) []Waiting[P] {
+	var gone []Waiting[P]
 	for root, ws := range s.byRoot {
 		var stay []Waiting[P]
 		for _, w := range ws {
 			if env.Expired(w.Chunk.Group) || !env.Live(w.Slot) {
 				s.release(w)
+				gone = append(gone, w)
 			} else {
 				stay = append(stay, w)
 			}
@@ -121,6 +124,19 @@ func (s *Pending[P]) DropStale(env LiveEnv) {
 			s.byRoot[root] = stay
 		}
 	}
+	return gone
+}
+
+// ForgetRoot drops every copy kept under root, with its id and its reservation, and returns them:
+// root's group expired or left the window, so drop_stale_waits would drop them at the next
+// heartbeat. A binding whose expiry looks the root up again drops them at once instead.
+func (s *Pending[P]) ForgetRoot(root [32]byte) []Waiting[P] {
+	ws := s.byRoot[root]
+	for _, w := range ws {
+		s.release(w)
+	}
+	delete(s.byRoot, root)
+	return ws
 }
 
 // release takes w's id out of pending_ids and gives its sender's reservation back.

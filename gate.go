@@ -43,8 +43,10 @@ func OpenGate[P cmp.Ordered](env GateEnv[P], pending *Pending[P], ties *Ties[P],
 }
 
 // DropStaleWaits is drop_stale_waits, at each heartbeat: the copies kept, then the ties, whose group
-// expired or whose slot left the live window (Pending.DropStale, then Ties.DropStale).
-func DropStaleWaits[P cmp.Ordered](env StaleEnv[P], pending *Pending[P], ties *Ties[P]) {
-	pending.DropStale(env)
+// expired or whose slot left the live window (Pending.DropStale, then Ties.DropStale). It returns the
+// copies dropped.
+func DropStaleWaits[P cmp.Ordered](env StaleEnv[P], pending *Pending[P], ties *Ties[P]) []Waiting[P] {
+	gone := pending.DropStale(env)
 	ties.DropStale(env)
+	return gone
 }

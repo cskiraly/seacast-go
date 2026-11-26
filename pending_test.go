@@ -151,7 +151,11 @@ func TestPendingDropStale(t *testing.T) {
 	var ties Ties[string]
 	deferAll(t, &s, &ties, env, Limits{PendingPerPeer: 8}, "p A 0 m1", "q B 0 m2", "p C 0 m3", "q D 0 m4", "p A 1 m5")
 	env.liveFrom, env.expired[tieD] = 4, true
-	s.DropStale(env)
+	gone := waiting(env.fakeTieEnv, s.DropStale(env))
+	slices.Sort(gone)
+	if want := []string{"q B0 m2 3", "q D0 m4 5"}; !slices.Equal(gone, want) {
+		t.Fatalf("dropped %q, want %q", gone, want)
+	}
 	checkIDs(t, &s, []string{"m1", "m3", "m5"}, []string{"m2", "m4"})
 	if s.Len() != 3 || s.Of("p") != 3 || s.Of("q") != 0 {
 		t.Fatalf("kept %d, p %d, q %d; want 3, 3, 0", s.Len(), s.Of("p"), s.Of("q"))
@@ -161,6 +165,30 @@ func TestPendingDropStale(t *testing.T) {
 		t.Fatalf("r1 resumed %q, want %q", got, want)
 	}
 	if got, want := waiting(env.fakeTieEnv, s.Resume(tieR2, all)), []string{"p C0 m3 4"}; !slices.Equal(got, want) {
+		t.Fatalf("r2 resumed %q, want %q", got, want)
+	}
+}
+
+// TestPendingForgetRoot: copies of A and B under r1 and of C under r2. Forgetting r1 drops A's and
+// B's copies, in the order they came, with their ids and reservations; C's stays and resumes.
+func TestPendingForgetRoot(t *testing.T) {
+	env := &fakeDeferEnv{fakeTieEnv: newFakeTieEnv(), verdict: VerdictDefer}
+	env.root[tieC] = tieR2
+	var s Pending[string]
+	var ties Ties[string]
+	deferAll(t, &s, &ties, env, Limits{PendingPerPeer: 8}, "p A 0 m1", "q B 0 m2", "p C 0 m3")
+	if got, want := waiting(env.fakeTieEnv, s.ForgetRoot(tieR1)), []string{"p A0 m1 5", "q B0 m2 5"}; !slices.Equal(got, want) {
+		t.Fatalf("forgot %q, want %q", got, want)
+	}
+	checkIDs(t, &s, []string{"m3"}, []string{"m1", "m2"})
+	if s.Len() != 1 || s.Of("p") != 1 || s.Of("q") != 0 || len(s.byRoot) != 1 {
+		t.Fatalf("kept %d, p %d, q %d, roots %d; want 1, 1, 0, 1", s.Len(), s.Of("p"), s.Of("q"), len(s.byRoot))
+	}
+	if got := s.ForgetRoot(tieR1); len(got) != 0 {
+		t.Fatalf("a second forget dropped %q", waiting(env.fakeTieEnv, got))
+	}
+	all := func(GroupID) bool { return true }
+	if got, want := waiting(env.fakeTieEnv, s.Resume(tieR2, all)), []string{"p C0 m3 5"}; !slices.Equal(got, want) {
 		t.Fatalf("r2 resumed %q, want %q", got, want)
 	}
 }

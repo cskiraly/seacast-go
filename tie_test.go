@@ -292,3 +292,37 @@ func TestAskedParkedDiscard(t *testing.T) {
 		t.Fatalf("counts left: %v", l.asked)
 	}
 }
+
+// TestTiesForgetRoot: p and q tied under r1 (A and B), p under r2 (C). Forgetting r1 drops both
+// peers' ties and slots under it, and p's tie under r2 stays, with its slot, so the stale drop still
+// finds it. Pairs counts the (root, peer) pairs.
+func TestTiesForgetRoot(t *testing.T) {
+	env := newFakeTieEnv()
+	env.root[tieC] = tieR2
+	var ties Ties[string]
+	for _, c := range []struct {
+		p string
+		g GroupID
+	}{{"p", tieA}, {"q", tieB}, {"p", tieC}} {
+		if !ties.Tie(env, c.p, Chunk{Group: c.g, Index: 1}, 0) {
+			t.Fatalf("%s not tied to %s", c.p, env.name[c.g])
+		}
+	}
+	if n := ties.Pairs(); n != 3 {
+		t.Fatalf("pairs %d, want 3", n)
+	}
+	ties.ForgetRoot(tieR1)
+	if ties.Tied("p", tieA, 1) || ties.Tied("q", tieB, 1) || !ties.Tied("p", tieC, 1) {
+		t.Fatalf("after forgetting r1: p A1 %v, q B1 %v, p C1 %v; want false false true",
+			ties.Tied("p", tieA, 1), ties.Tied("q", tieB, 1), ties.Tied("p", tieC, 1))
+	}
+	if n, slots := ties.Pairs(), len(ties.slot); n != 1 || slots != 1 {
+		t.Fatalf("pairs %d, slots %d; want 1, 1", n, slots)
+	}
+	env.liveFrom = 6 // slot 5 leaves the window
+	env.log = nil
+	ties.DropStale(env)
+	if want := []string{"drop p C1", "retry C1"}; !slices.Equal(env.log, want) {
+		t.Fatalf("stale drop %q, want %q", env.log, want)
+	}
+}

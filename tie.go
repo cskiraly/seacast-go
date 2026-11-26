@@ -281,6 +281,29 @@ func (t *Ties[P]) DropBeyond(g GroupID, n uint32) {
 	}
 }
 
+// ForgetRoot drops every tie and slot under root: root's group expired or left the window, so
+// drop_stale_waits would drop them at the next heartbeat through drop_tie, whose offers the group's
+// expiry took already. A binding whose expiry looks the root up again drops them at once instead.
+func (t *Ties[P]) ForgetRoot(root [32]byte) {
+	for p := range t.tied[root] {
+		delete(t.slot, tieKey[P]{root, p})
+	}
+	delete(t.tied, root)
+}
+
+// Pairs is the number of (root, peer) pairs with a tie.
+func (t *Ties[P]) Pairs() int {
+	n := 0
+	for _, byPeer := range t.tied {
+		for _, groups := range byPeer {
+			if len(groups) > 0 {
+				n++
+			}
+		}
+	}
+	return n
+}
+
 // Forget drops p's ties and slots: its connection closed (seacast-lite.md §8.1).
 func (t *Ties[P]) Forget(p P) {
 	for root, byPeer := range t.tied {
