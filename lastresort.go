@@ -35,11 +35,12 @@ type LastResortEnv[P comparable] interface {
 }
 
 // LastResorts is seacast-lite.md §6.1's asked_parked and last_resort_armed: per chunk, the parked
-// announcers the last resort asked, and when, and whether its timer is armed. The zero value is
-// ready to use.
+// announcers the last resort asked, and when, and whether its timer is armed, by a token that tells
+// one arm from the next. The zero value is ready to use.
 type LastResorts[P comparable] struct {
 	asked map[chunkKey]map[P]time.Time
-	armed map[chunkKey]bool
+	armed map[chunkKey]uint64
+	arms  uint64 // the last token given
 }
 
 // LastResortDue is last_resort's test: every untied announcer is parked, and one of them has not
@@ -82,7 +83,7 @@ func ParkedCandidates[P comparable](untied []P, parked, asked func(P) bool) []P 
 // announcers asked this way for the chunk), and says whether it did.
 func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise time.Duration) bool {
 	k := chunkKey{g, i}
-	if l.armed[k] {
+	if _, on := l.armed[k]; on {
 		return false
 	}
 	done := l.asked[k]
@@ -163,15 +164,27 @@ func (l *LastResorts[P]) ForgetPeer(p P) {
 	}
 }
 
-// ForgetGroup drops the counts of g's chunks: g expired (seacast-lite.md §8.1). A timer armed for one
-// of them stays armed until it fires, and then finds the group expired.
+// ForgetGroup drops the counts of g's chunks and their armed marks: g expired (seacast-lite.md §8.1),
+// or a binding forgot it. A timer armed for one of them still fires; in the spec it finds the group
+// expired. A binding that can take a forgotten group up again checks the timer's token (Armed), so
+// the old timer neither stands for a new arm nor runs as one.
 func (l *LastResorts[P]) ForgetGroup(g GroupID) {
 	for k := range l.asked {
 		if k.g == g {
 			delete(l.asked, k)
 		}
 	}
+	for k := range l.armed {
+		if k.g == g {
+			delete(l.armed, k)
+		}
+	}
 }
+
+// Armed is the token of the arm of chunk i of g whose timer is pending, zero when none is. A binding
+// reads it when it arms the timer (AskParkedAfter) and again when the timer fires: a different token
+// means the arm was forgotten since (ForgetGroup).
+func (l *LastResorts[P]) Armed(g GroupID, i uint32) uint64 { return l.armed[chunkKey{g, i}] }
 
 // Sweep ages the counts at now: an announcer asked this way leaves its chunk's count ttl after the ask
 // (seacast-lite.md §8.1: asked_parked lives 30 s, as tried).
@@ -200,9 +213,10 @@ func (l *LastResorts[P]) Discard(g GroupID, i uint32, p P) {
 
 func (l *LastResorts[P]) arm(k chunkKey) {
 	if l.armed == nil {
-		l.armed = map[chunkKey]bool{}
+		l.armed = map[chunkKey]uint64{}
 	}
-	l.armed[k] = true
+	l.arms++
+	l.armed[k] = l.arms
 }
 
 // untied is announcers(a) less those tied (last_resort's and ask_parked's untied).

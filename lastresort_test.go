@@ -182,8 +182,8 @@ func TestAskParked(t *testing.T) {
 				}
 			}
 			waits := len(c.want) == 1 && c.want[0][:5] == "after"
-			if l.armed[chunkKey{g, 2}] != waits {
-				t.Fatalf("armed %v after it ran, want %v", l.armed[chunkKey{g, 2}], waits)
+			if (l.Armed(g, 2) != 0) != waits {
+				t.Fatalf("armed %v after it ran, want %v", l.Armed(g, 2) != 0, waits)
 			}
 		})
 	}
@@ -201,9 +201,10 @@ func TestLastResortsForget(t *testing.T) {
 	}
 }
 
-// TestLastResortsForgetGroupAndSweep: a group's expiry drops the counts of its chunks and of no other
-// group's, its armed timers staying; the sweep drops an announcer's place in a count ttl after its ask,
-// and not before, and a count left empty.
+// TestLastResortsForgetGroupAndSweep: a group's expiry drops the counts and the armed marks of its
+// chunks and of no other group's, and a chunk armed again gets a new token, so its old timer can tell;
+// the sweep drops an announcer's place in a count ttl after its ask, and not before, and a count left
+// empty.
 func TestLastResortsForgetGroupAndSweep(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	h := NewGroupID(TypePayload, [32]byte{8}, 0)
@@ -211,10 +212,15 @@ func TestLastResortsForgetGroupAndSweep(t *testing.T) {
 	var l LastResorts[string]
 	l.asked = map[chunkKey]map[string]time.Time{{g, 1}: {"a": t0}, {g, 2}: {"b": t0}, {h, 1}: {"a": t0, "b": t0.Add(time.Second)}}
 	l.arm(chunkKey{g, 1})
+	l.arm(chunkKey{h, 1})
+	old, hTok := l.Armed(g, 1), l.Armed(h, 1)
 	l.ForgetGroup(g)
-	if l.Asked(g, 1, "a") || l.Asked(g, 2, "b") || !l.Asked(h, 1, "a") || !l.armed[chunkKey{g, 1}] {
-		t.Fatalf("g expired: g's 1 %v, g's 2 %v, h's 1 %v, g's 1 armed %v; want false, false, true, true",
-			l.Asked(g, 1, "a"), l.Asked(g, 2, "b"), l.Asked(h, 1, "a"), l.armed[chunkKey{g, 1}])
+	if l.Asked(g, 1, "a") || l.Asked(g, 2, "b") || !l.Asked(h, 1, "a") || l.Armed(g, 1) != 0 || l.Armed(h, 1) != hTok {
+		t.Fatalf("g expired: g's 1 %v, g's 2 %v, h's 1 %v, g's 1 armed %d, h's 1 armed %d; want false, false, true, 0, %d",
+			l.Asked(g, 1, "a"), l.Asked(g, 2, "b"), l.Asked(h, 1, "a"), l.Armed(g, 1), l.Armed(h, 1), hTok)
+	}
+	if l.arm(chunkKey{g, 1}); l.Armed(g, 1) == 0 || l.Armed(g, 1) == old {
+		t.Fatalf("g's 1 armed again: token %d, the forgotten one %d; want a new one", l.Armed(g, 1), old)
 	}
 	l.Sweep(t0.Add(ttl-time.Nanosecond), ttl)
 	if !l.Asked(h, 1, "a") || !l.Asked(h, 1, "b") {
