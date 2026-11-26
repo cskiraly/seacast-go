@@ -1,6 +1,7 @@
 package seacast
 
 import (
+	"math"
 	"slices"
 	"testing"
 )
@@ -68,6 +69,12 @@ func TestProjected(t *testing.T) {
 		{"a sent chunk one short", bitsOf(0), bitsOf(2), 4, 2, false},
 		{"a sent chunk claimed counts once", bitsOf(0, 1), bitsOf(1), 3, 2, false},
 		{"fan-in one", bitsOf(0), bitsOf(1, 2), 3, 1, true},
+		{"fan-in one counts each sent chunk once", bitsOf(0), bitsOf(1, 2), 4, 1, false},
+		{"a fan-in past 32 bits", nil, bitsOf(0), 1, 1 << 32, true},
+		{"the largest fan-in, two sent", nil, bitsOf(0, 1), 1, math.MaxInt, true},
+		{"the largest need", bitsOf(0), bitsOf(1, 2), math.MaxInt, math.MaxInt, true},
+		{"the largest need, one short", nil, bitsOf(0), math.MaxInt, math.MaxInt - 1, false},
+		{"no fan-in", bitsOf(0), bitsOf(1), 2, 0, false},
 		{"nothing known", nil, nil, 1, 2, false},
 	} {
 		if got := Projected(tc.has, tc.sent, tc.need, tc.fanIn); got != tc.want {
@@ -79,17 +86,23 @@ func TestProjected(t *testing.T) {
 // TestOwedOffer is one group's part of §7.2's with_owed: what is owed less what was pushed, what the peer
 // claims and what the entry carries, and its arguments are left as they were.
 func TestOwedOffer(t *testing.T) {
-	owed, pushed, has := bitsOf(0, 1, 2, 3, 4, 9), bitsOf(1), bitsOf(2, 7)
-	owed0, pushed0, has0 := slices.Clone(owed), slices.Clone(pushed), slices.Clone(has)
-	got := OwedOffer(owed, pushed, has, []uint32{3, 8})
+	owed, pushed, has, carried := bitsOf(0, 1, 2, 3, 4, 9), bitsOf(1), bitsOf(2, 7), []uint32{3, 8}
+	owed0, pushed0, has0, carried0 := slices.Clone(owed), slices.Clone(pushed), slices.Clone(has), slices.Clone(carried)
+	got := OwedOffer(owed, pushed, has, carried)
 	if want := []uint32{0, 4, 9}; !slices.Equal(got.Indices(), want) {
 		t.Errorf("OwedOffer = %v, want %v", got.Indices(), want)
 	}
-	if !slices.Equal(owed, owed0) || !slices.Equal(pushed, pushed0) || !slices.Equal(has, has0) {
-		t.Errorf("OwedOffer changed its arguments: owed %v pushed %v has %v", owed.Indices(), pushed.Indices(), has.Indices())
+	if !slices.Equal(owed, owed0) || !slices.Equal(pushed, pushed0) || !slices.Equal(has, has0) || !slices.Equal(carried, carried0) {
+		t.Errorf("OwedOffer changed its arguments: owed %v pushed %v has %v carried %v", owed.Indices(), pushed.Indices(), has.Indices(), carried)
 	}
-	if got := OwedOffer(owed, nil, nil, nil); !slices.Equal(got.Indices(), owed.Indices()) {
+	got = OwedOffer(owed, nil, nil, nil)
+	if !slices.Equal(got.Indices(), owed.Indices()) {
 		t.Errorf("OwedOffer with nothing to take out = %v, want %v", got.Indices(), owed.Indices())
+	}
+	got.Set(5)
+	got.Clear(0)
+	if !slices.Equal(owed, owed0) {
+		t.Errorf("OwedOffer with nothing to take out shares owed's storage: owed %v after its result changed", owed.Indices())
 	}
 	if got := OwedOffer(nil, pushed, has, []uint32{1}); got.Count() != 0 {
 		t.Errorf("OwedOffer with nothing owed = %v, want none", got.Indices())
