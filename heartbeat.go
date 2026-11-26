@@ -41,6 +41,9 @@ func (l *IHaveLimits[P]) Over(p P, maxMessages, maxLength int) bool {
 	return OverIHaveLimits(l.frames[p], l.asked[p], maxMessages, maxLength)
 }
 
+// Counts reads p's counts: its IHAVE-bearing frames and the asks in reply to them, this heartbeat.
+func (l *IHaveLimits[P]) Counts(p P) (frames, asked int) { return l.frames[p], l.asked[p] }
+
 // Forget drops p's counts: its connection closed (seacast-lite.md §8.1).
 func (l *IHaveLimits[P]) Forget(p P) {
 	delete(l.frames, p)
