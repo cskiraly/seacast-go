@@ -59,6 +59,22 @@ func (o *Origin[P]) Ack(i uint32, pool []P) (offer []P, newly bool) {
 	return offer, true
 }
 
+// DropBeyond is drop_beyond for the group's state once its count n is known: an acknowledgement
+// or a plan of an index at or beyond n goes, so the holding names no index the group lacks.
+func (o *Origin[P]) DropBeyond(n uint32) {
+	for _, i := range o.acked.Indices() {
+		if i >= n {
+			o.acked.Clear(i)
+		}
+	}
+	for i := range o.planned {
+		if i >= n {
+			delete(o.planned, i)
+		}
+	}
+	o.acked = o.acked.Trim()
+}
+
 // Acked is the holding's bitmap, a copy: the chunks acknowledged so far.
 func (o *Origin[P]) Acked() Bits { return slices.Clone(o.acked) }
 

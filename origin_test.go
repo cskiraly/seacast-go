@@ -101,3 +101,26 @@ func TestOriginClaims(t *testing.T) {
 		}
 	}
 }
+
+// TestOriginDropBeyond: drop_beyond at n takes the acknowledgements and the plans at or beyond n.
+func TestOriginDropBeyond(t *testing.T) {
+	var o Origin[int]
+	o.Plan(1, []int{7})
+	o.Plan(9, []int{7})
+	for _, i := range []uint32{0, 1, 9} {
+		o.Ack(i, nil)
+	}
+	o.DropBeyond(4)
+	if got := o.Acked().Indices(); len(got) != 2 || got[0] != 0 || got[1] != 1 {
+		t.Fatalf("acknowledged after DropBeyond(4): %v, want [0 1]", got)
+	}
+	if offer, newly := o.Ack(9, []int{7}); !newly || len(offer) != 1 {
+		t.Fatalf("index 9 again after DropBeyond(4): offer %v, newly %v; want [7] (its plan gone), true", offer, newly)
+	}
+	if offer, _ := o.Ack(2, []int{7}); len(offer) != 1 {
+		t.Fatalf("index 2 (never planned): offer %v, want [7]", offer)
+	}
+	if _, newly := o.Ack(1, []int{7}); newly {
+		t.Fatal("index 1 kept: acknowledged again as new")
+	}
+}
