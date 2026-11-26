@@ -29,8 +29,12 @@ type Offers[P cmp.Ordered] struct {
 
 // Add is add_offer: p offers chunk i of g. Its offer is kept in its bitmap for g, and p joins the
 // chunk's ordered list, if not in it, while the list is shorter than MaxAnnouncers and p is in
-// fewer than MaxListed lists.
+// fewer than MaxListed lists. An index no group can have (MaxPlainChunks or more, which valid_id
+// refuses) is not kept, so that no list names an index its bitmap cannot.
 func (o *Offers[P]) Add(p P, g GroupID, i uint32) {
+	if i >= MaxPlainChunks {
+		return
+	}
 	if o.offered == nil {
 		o.offered, o.lists, o.listed = map[P]map[GroupID]*Bits{}, map[chunkKey][]P{}, map[P]int{}
 	}

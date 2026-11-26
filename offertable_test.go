@@ -52,6 +52,14 @@ func TestOffersAdd(t *testing.T) {
 	if got := o.List(tieB, 0); !slices.Equal(got, []string{"q"}) || o.Offered("q", tieA, 3) {
 		t.Fatalf("after q's A3 dropped: B0's list %q, q's offer of A3 %v; want [q], false", got, o.Offered("q", tieA, 3))
 	}
+	// An index no group can have is not kept, in the bitmap or a list; the last one a group can have is.
+	o.Add("r", tieB, MaxPlainChunks)
+	o.Add("r", tieB, MaxPlainChunks-1)
+	if o.Offered("r", tieB, MaxPlainChunks) || len(o.List(tieB, MaxPlainChunks)) != 0 ||
+		!slices.Equal(o.List(tieB, MaxPlainChunks-1), []string{"r"}) || o.listed["r"] != 1 {
+		t.Fatalf("r's offers of B%d and B%d: lists %q and %q, r listed %d; want none, [r], 1", MaxPlainChunks,
+			MaxPlainChunks-1, o.List(tieB, MaxPlainChunks), o.List(tieB, MaxPlainChunks-1), o.listed["r"])
+	}
 }
 
 // fullListed puts p in MaxListed ordered lists, of B's chunks.
