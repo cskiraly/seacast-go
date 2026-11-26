@@ -43,14 +43,20 @@ func (s *Promises[P]) Due(g GroupID, i uint32, p P, at, now time.Time, parkTTL t
 		return false
 	}
 	s.drop(k, p)
+	s.Park(p, g, now.Add(parkTTL))
+	return true
+}
+
+// Park parks p for g until until, as a broken promise does. Due parks through it; a binding parks
+// through it for a promise it keeps itself (seacast.md §4.6's probe).
+func (s *Promises[P]) Park(p P, g GroupID, until time.Time) {
 	if s.park == nil {
 		s.park = map[P]map[GroupID]time.Time{}
 	}
 	if s.park[p] == nil {
 		s.park[p] = map[GroupID]time.Time{}
 	}
-	s.park[p][g] = now.Add(parkTTL)
-	return true
+	s.park[p][g] = until
 }
 
 // Promised says whether p's promise of chunk i of g is open: outstanding's part that is the
@@ -80,21 +86,56 @@ func (s *Promises[P]) Unpark(p P, g GroupID) {
 func (s *Promises[P]) Close(g GroupID, i uint32) { delete(s.open, chunkKey{g, i}) }
 
 // CloseGroup is close_promises_of_group(g): g was claimed whole or decoded, so nobody owes the
-// node a chunk of it, and every promise of the group closes. Nobody is parked for it.
-func (s *Promises[P]) CloseGroup(g GroupID) {
+// node a chunk of it, and every promise of the group closes. Nobody is parked for it. It returns how
+// many chunks had a promise open.
+func (s *Promises[P]) CloseGroup(g GroupID) int {
+	n := 0
 	for k := range s.open {
 		if k.g == g {
 			delete(s.open, k)
+			n++
+		}
+	}
+	return n
+}
+
+// ForgetGroup closes g's promises and lifts its parks: g expired (seacast-lite.md §8.1).
+func (s *Promises[P]) ForgetGroup(g GroupID) {
+	s.CloseGroup(g)
+	for p, byGroup := range s.park {
+		delete(byGroup, g)
+		if len(byGroup) == 0 {
+			delete(s.park, p)
+		}
+	}
+}
+
+// Sweep drops the parks that ended by now (PARK_TTL): Parked already reads them as ended.
+func (s *Promises[P]) Sweep(now time.Time) {
+	for p, byGroup := range s.park {
+		for g, u := range byGroup {
+			if !now.Before(u) {
+				delete(byGroup, g)
+			}
+		}
+		if len(byGroup) == 0 {
+			delete(s.park, p)
 		}
 	}
 }
 
 // ForgetPeer closes every promise of p: its connection closed, and the asks or their answers went
-// with it (seacast-lite.md §6.1, §8.1). p's parks stay: they are kept across reconnections.
-func (s *Promises[P]) ForgetPeer(p P) {
+// with it (seacast-lite.md §6.1, §8.1). p's parks stay: they are kept across reconnections. It
+// returns how many promises it closed.
+func (s *Promises[P]) ForgetPeer(p P) int {
+	n := 0
 	for k := range s.open {
+		if _, in := s.open[k][p]; in {
+			n++
+		}
 		s.drop(k, p)
 	}
+	return n
 }
 
 // CloseFrom is close_promises(g, i, of=p): p alone answered, with a copy that waits (§4.2), or its

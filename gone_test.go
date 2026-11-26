@@ -24,7 +24,7 @@ func TestPeerGone(t *testing.T) {
 	}
 	s.Asks.MayAsk(tieA, 1, "p", at, time.Second)
 	s.Asks.MayAsk(tieA, 2, "q", at, time.Second)
-	s.LastResorts.asked = map[chunkKey]map[string]bool{{tieA, 1}: {"p": true, "q": true}, {tieA, 2}: {"p": true}}
+	s.LastResorts.asked = map[chunkKey]map[string]time.Time{{tieA, 1}: {"p": at, "q": at}, {tieA, 2}: {"p": at}}
 	s.IHave.Ask("p")
 	s.Promises.Open(tieB, 0, "p", at)
 	s.Promises.Due(tieB, 0, "p", at, at.Add(time.Second), 10*time.Second)

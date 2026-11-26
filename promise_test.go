@@ -57,10 +57,47 @@ func TestPromises(t *testing.T) {
 
 	s.Open(g, 3, "a", t0)
 	s.Open(h, 3, "a", t0)
-	s.CloseGroup(g)
+	check("CloseGroup(g) counts g's chunks with a promise open (0, 2, 3)", s.CloseGroup(g) == 3, true)
 	check("b promised 2, once g closed", s.Promised("b", g, 2), false)
 	check("a promised 3 of g, once g closed", s.Promised("a", g, 3), false)
 	check("a promised 3 of h, once g closed", s.Promised("a", h, 3), true)
 	check("a's closed promise of g falls due, past a's park", s.Due(g, 3, "a", t0, t1.Add(ttl), ttl), false)
 	check("a parked for g, after that", s.Parked("a", g, t1.Add(ttl)), false)
+}
+
+// TestPromisesParkForgetGroupSweep: Park parks as a broken promise does; a group's expiry closes its
+// promises and lifts its parks, and nothing of another group; the sweep drops a park at its end and
+// not before; ForgetPeer counts the promises it closes.
+func TestPromisesParkForgetGroupSweep(t *testing.T) {
+	g := NewGroupID(TypePayload, [32]byte{8}, 0)
+	h := NewGroupID(TypePayload, [32]byte{9}, 0)
+	t0, ttl := time.Unix(100, 0), 30*time.Second
+	var s Promises[string]
+	s.Park("a", g, t0.Add(ttl))
+	s.Park("a", h, t0.Add(2*ttl))
+	if !s.Parked("a", g, t0) || !s.Parked("a", h, t0) || s.Parked("b", g, t0) {
+		t.Fatalf("parked: a for g %v, a for h %v, b for g %v; want true, true, false", s.Parked("a", g, t0),
+			s.Parked("a", h, t0), s.Parked("b", g, t0))
+	}
+	s.Open(g, 0, "b", t0)
+	s.Open(h, 0, "b", t0)
+	s.ForgetGroup(g)
+	if s.Parked("a", g, t0) || !s.Parked("a", h, t0) || s.Promised("b", g, 0) || !s.Promised("b", h, 0) {
+		t.Fatalf("g expired: a parked for g %v, for h %v; b promised g0 %v, h0 %v; want false, true, false, true",
+			s.Parked("a", g, t0), s.Parked("a", h, t0), s.Promised("b", g, 0), s.Promised("b", h, 0))
+	}
+	s.Park("c", g, t0.Add(ttl))
+	s.Sweep(t0.Add(ttl - time.Nanosecond))
+	if _, in := s.park["c"][g]; !in {
+		t.Fatalf("c's park swept before its end")
+	}
+	s.Sweep(t0.Add(ttl))
+	if _, in := s.park["c"]; in || !s.Parked("a", h, t0.Add(ttl)) {
+		t.Fatalf("swept at c's end: c's kept %v, a parked for h %v; want false, true", in, s.Parked("a", h, t0.Add(ttl)))
+	}
+	s.Open(g, 1, "b", t0)
+	s.Open(g, 2, "c", t0)
+	if n := s.ForgetPeer("b"); n != 2 || s.Promised("b", h, 0) || !s.Promised("c", g, 2) {
+		t.Fatalf("b gone: %d closed, b's h0 %v, c's g2 %v; want 2, false, true", n, s.Promised("b", h, 0), s.Promised("c", g, 2))
+	}
 }

@@ -129,3 +129,30 @@ func TestOffersDrop(t *testing.T) {
 		t.Fatalf("p gone: empty %v, listed %v; want true, none", o.Empty(), o.listed)
 	}
 }
+
+// TestOffersIndicesAndForgetGroup: a peer's indices of a group, in index order; a group's expiry
+// drops every offer of it and its lists, and their places in the announcers' counts, and nothing of
+// another group.
+func TestOffersIndicesAndForgetGroup(t *testing.T) {
+	var o Offers[string]
+	o.Add("p", tieA, 3)
+	o.Add("p", tieA, 1)
+	o.Add("q", tieA, 1)
+	o.Add("p", tieB, 0)
+	if got := o.Indices("p", tieA); !slices.Equal(got, []uint32{1, 3}) {
+		t.Fatalf("p's indices of A %v; want [1 3]", got)
+	}
+	if got := o.Indices("q", tieB); got != nil {
+		t.Fatalf("q's indices of B %v; want none", got)
+	}
+	o.ForgetGroup(tieA)
+	if o.Offered("p", tieA, 1) || o.Offered("q", tieA, 1) || o.List(tieA, 1) != nil || !o.Offered("p", tieB, 0) ||
+		!slices.Equal(o.List(tieB, 0), []string{"p"}) || o.listed["p"] != 1 || o.listed["q"] != 0 {
+		t.Fatalf("A expired: p's A1 %v, q's A1 %v, A1's list %v, p's B0 %v, B0's list %v, listed %v; want false, "+
+			"false, none, true, [p], p in 1", o.Offered("p", tieA, 1), o.Offered("q", tieA, 1), o.List(tieA, 1),
+			o.Offered("p", tieB, 0), o.List(tieB, 0), o.listed)
+	}
+	if _, in := o.offered["q"]; in {
+		t.Fatalf("q's emptied table kept")
+	}
+}

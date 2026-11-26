@@ -7,9 +7,9 @@ import "time"
 // them once more each, one at a time, after a wait of PROMISE × 2ⁿ, where n is the number of
 // parked announcers it has already asked this way for the chunk. An announcer unparked meanwhile
 // is asked first. The count and the one timer are kept per chunk, by group and index. The core
-// keeps them and decides whom to ask. The announcers' list and order, the park, the ties, the
-// promises, the sends, the timers and the count's life (as tried's, and reset by a closed
-// connection) stay the binding's; a tie's release, which also clears the count, goes with the ties.
+// keeps them and decides whom to ask, and ages the count (Sweep, 30 s as tried's) when the binding
+// says. The announcers' list and order, the park, the ties, the promises, the sends and the timers
+// stay the binding's; a tie's release, which also clears the count, goes with the ties.
 
 // LastResortEnv is what last_resort and ask_parked read of the node and ask of it.
 type LastResortEnv[P comparable] interface {
@@ -35,9 +35,10 @@ type LastResortEnv[P comparable] interface {
 }
 
 // LastResorts is seacast-lite.md §6.1's asked_parked and last_resort_armed: per chunk, the parked
-// announcers the last resort asked, and whether its timer is armed. The zero value is ready to use.
+// announcers the last resort asked, and when, and whether its timer is armed. The zero value is
+// ready to use.
 type LastResorts[P comparable] struct {
-	asked map[chunkKey]map[P]bool
+	asked map[chunkKey]map[P]time.Time
 	armed map[chunkKey]bool
 }
 
@@ -85,7 +86,7 @@ func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise 
 		return false
 	}
 	done := l.asked[k]
-	if !LastResortDue(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { return done[q] }) {
+	if !LastResortDue(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { _, in := done[q]; return in }) {
 		return false
 	}
 	l.arm(k)
@@ -109,7 +110,7 @@ func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupI
 	if at, in := asks.at[k]; in && now.Sub(at) < window {
 		return none, false
 	}
-	cands := ParkedCandidates(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { return l.asked[k][q] })
+	cands := ParkedCandidates(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { _, in := l.asked[k][q]; return in })
 	if len(cands) == 0 {
 		return none, false
 	}
@@ -130,19 +131,22 @@ func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupI
 	}
 	if env.Enqueue(pick, g, i) && env.Parked(pick, g) {
 		if l.asked == nil {
-			l.asked = map[chunkKey]map[P]bool{}
+			l.asked = map[chunkKey]map[P]time.Time{}
 		}
 		if l.asked[k] == nil {
-			l.asked[k] = map[P]bool{}
+			l.asked[k] = map[P]time.Time{}
 		}
-		l.asked[k][pick] = true
+		l.asked[k][pick] = now
 	}
 	return pick, true
 }
 
 // Asked says whether the last resort asked p for chunk i of g while p was parked, and that is still
 // counted.
-func (l *LastResorts[P]) Asked(g GroupID, i uint32, p P) bool { return l.asked[chunkKey{g, i}][p] }
+func (l *LastResorts[P]) Asked(g GroupID, i uint32, p P) bool {
+	_, in := l.asked[chunkKey{g, i}][p]
+	return in
+}
 
 // Forget drops the count of chunk i of g, which arrived (close_promises): the last resort's count is
 // per chunk.
@@ -153,6 +157,31 @@ func (l *LastResorts[P]) Forget(g GroupID, i uint32) { delete(l.asked, chunkKey{
 func (l *LastResorts[P]) ForgetPeer(p P) {
 	for k, asked := range l.asked {
 		delete(asked, p)
+		if len(asked) == 0 {
+			delete(l.asked, k)
+		}
+	}
+}
+
+// ForgetGroup drops the counts of g's chunks: g expired (seacast-lite.md §8.1). A timer armed for one
+// of them stays armed until it fires, and then finds the group expired.
+func (l *LastResorts[P]) ForgetGroup(g GroupID) {
+	for k := range l.asked {
+		if k.g == g {
+			delete(l.asked, k)
+		}
+	}
+}
+
+// Sweep ages the counts at now: an announcer asked this way leaves its chunk's count ttl after the ask
+// (seacast-lite.md §8.1: asked_parked lives 30 s, as tried).
+func (l *LastResorts[P]) Sweep(now time.Time, ttl time.Duration) {
+	for k, asked := range l.asked {
+		for q, at := range asked {
+			if now.Sub(at) >= ttl {
+				delete(asked, q)
+			}
+		}
 		if len(asked) == 0 {
 			delete(l.asked, k)
 		}

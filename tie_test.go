@@ -281,7 +281,7 @@ func TestUnparkLifts(t *testing.T) {
 // TestAskedParkedDiscard: Discard clears one peer from a chunk's last-resort count and leaves the
 // others; the count goes with its last peer.
 func TestAskedParkedDiscard(t *testing.T) {
-	l := LastResorts[string]{asked: map[chunkKey]map[string]bool{{tieA, 0}: {"p": true, "q": true}}}
+	l := LastResorts[string]{asked: map[chunkKey]map[string]time.Time{{tieA, 0}: {"p": {}, "q": {}}}}
 	l.Discard(tieA, 0, "p")
 	l.Discard(tieA, 1, "p")
 	if l.Asked(tieA, 0, "p") || !l.Asked(tieA, 0, "q") {

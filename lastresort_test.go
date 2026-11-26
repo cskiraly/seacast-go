@@ -84,9 +84,9 @@ func TestLastResortArm(t *testing.T) {
 			var l LastResorts[string]
 			for _, q := range c.asked {
 				if l.asked == nil {
-					l.asked = map[chunkKey]map[string]bool{{g, 2}: {}}
+					l.asked = map[chunkKey]map[string]time.Time{{g, 2}: {}}
 				}
-				l.asked[chunkKey{g, 2}][q] = true
+				l.asked[chunkKey{g, 2}][q] = time.Unix(100, 0)
 			}
 			env := c.env
 			armed := l.Arm(&env, g, 2, p)
@@ -157,9 +157,9 @@ func TestAskParked(t *testing.T) {
 			var l LastResorts[string]
 			for _, q := range c.counted {
 				if l.asked == nil {
-					l.asked = map[chunkKey]map[string]bool{{g, 2}: {}}
+					l.asked = map[chunkKey]map[string]time.Time{{g, 2}: {}}
 				}
-				l.asked[chunkKey{g, 2}][q] = true
+				l.asked[chunkKey{g, 2}][q] = t0
 			}
 			l.arm(chunkKey{g, 2})
 			env := c.env
@@ -193,9 +193,39 @@ func TestAskParked(t *testing.T) {
 func TestLastResortsForget(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	var l LastResorts[string]
-	l.asked = map[chunkKey]map[string]bool{{g, 1}: {"a": true}, {g, 2}: {"a": true}}
+	t0 := time.Unix(100, 0)
+	l.asked = map[chunkKey]map[string]time.Time{{g, 1}: {"a": t0}, {g, 2}: {"a": t0}}
 	l.Forget(g, 1)
 	if l.Asked(g, 1, "a") || !l.Asked(g, 2, "a") {
 		t.Fatalf("counted for 1 %v, for 2 %v; want 2 alone", l.Asked(g, 1, "a"), l.Asked(g, 2, "a"))
+	}
+}
+
+// TestLastResortsForgetGroupAndSweep: a group's expiry drops the counts of its chunks and of no other
+// group's, its armed timers staying; the sweep drops an announcer's place in a count ttl after its ask,
+// and not before, and a count left empty.
+func TestLastResortsForgetGroupAndSweep(t *testing.T) {
+	g := NewGroupID(TypePayload, [32]byte{7}, 0)
+	h := NewGroupID(TypePayload, [32]byte{8}, 0)
+	t0, ttl := time.Unix(100, 0), 30*time.Second
+	var l LastResorts[string]
+	l.asked = map[chunkKey]map[string]time.Time{{g, 1}: {"a": t0}, {g, 2}: {"b": t0}, {h, 1}: {"a": t0, "b": t0.Add(time.Second)}}
+	l.arm(chunkKey{g, 1})
+	l.ForgetGroup(g)
+	if l.Asked(g, 1, "a") || l.Asked(g, 2, "b") || !l.Asked(h, 1, "a") || !l.armed[chunkKey{g, 1}] {
+		t.Fatalf("g expired: g's 1 %v, g's 2 %v, h's 1 %v, g's 1 armed %v; want false, false, true, true",
+			l.Asked(g, 1, "a"), l.Asked(g, 2, "b"), l.Asked(h, 1, "a"), l.armed[chunkKey{g, 1}])
+	}
+	l.Sweep(t0.Add(ttl-time.Nanosecond), ttl)
+	if !l.Asked(h, 1, "a") || !l.Asked(h, 1, "b") {
+		t.Fatalf("swept before ttl: a %v, b %v; want both kept", l.Asked(h, 1, "a"), l.Asked(h, 1, "b"))
+	}
+	l.Sweep(t0.Add(ttl), ttl)
+	if l.Asked(h, 1, "a") || !l.Asked(h, 1, "b") {
+		t.Fatalf("swept at a's ttl: a %v, b %v; want b alone", l.Asked(h, 1, "a"), l.Asked(h, 1, "b"))
+	}
+	l.Sweep(t0.Add(ttl+time.Second), ttl)
+	if len(l.asked) != 0 {
+		t.Fatalf("swept at b's ttl: %v left; want none", l.asked)
 	}
 }

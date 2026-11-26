@@ -157,6 +157,33 @@ func (o *Offers[P]) Forget(p P) {
 	delete(o.listed, p)
 }
 
+// Indices is offered[p][g]: the indices of g that p offered, in index order.
+func (o *Offers[P]) Indices(p P, g GroupID) []uint32 {
+	if b := o.offered[p][g]; b != nil {
+		return b.Indices()
+	}
+	return nil
+}
+
+// ForgetGroup drops every offer of g, with its chunks' ordered lists: g expired (seacast-lite.md
+// §8.1).
+func (o *Offers[P]) ForgetGroup(g GroupID) {
+	for k, l := range o.lists {
+		if k.g == g {
+			for _, q := range l {
+				o.unlist(q)
+			}
+			delete(o.lists, k)
+		}
+	}
+	for q, byGroup := range o.offered {
+		delete(byGroup, g)
+		if len(byGroup) == 0 {
+			delete(o.offered, q)
+		}
+	}
+}
+
 // Empty says whether the table holds no offer and no ordered list.
 func (o *Offers[P]) Empty() bool { return len(o.offered) == 0 && len(o.lists) == 0 }
 

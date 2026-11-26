@@ -49,6 +49,40 @@ func TestAsks(t *testing.T) {
 	}
 }
 
+// TestAsksForgetGroupAndSweep: a group's expiry drops its chunks' asks and no other group's; the sweep
+// drops a try ttl after it was made, and a chunk's time asked once the window has run and no try of it
+// is left, never while one is.
+func TestAsksForgetGroupAndSweep(t *testing.T) {
+	g := NewGroupID(TypePayload, [32]byte{4}, 0)
+	h := NewGroupID(TypePayload, [32]byte{5}, 0)
+	t0, w, ttl := time.Unix(100, 0), 200*time.Millisecond, 30*time.Second
+	var a Asks[string]
+	a.MayAsk(g, 1, "x", t0, w)
+	a.MayAsk(h, 1, "x", t0, w)
+	a.MayAsk(h, 2, "y", t0.Add(time.Second), w)
+	a.ForgetGroup(g)
+	if _, ok := a.Tried(g, 1, "x"); ok || len(a.Beyond(g, 0)) != 0 || !slices.Equal(a.Beyond(h, 0), []uint32{1, 2}) {
+		t.Fatalf("g expired: g's try kept %v, g asked %v, h asked %v; want false, none, [1 2]", ok, a.Beyond(g, 0), a.Beyond(h, 0))
+	}
+	a.Sweep(t0.Add(ttl-time.Nanosecond), w, ttl)
+	if _, ok := a.Tried(h, 1, "x"); !ok || !slices.Equal(a.Beyond(h, 0), []uint32{1, 2}) {
+		t.Fatalf("swept before ttl: h1's try %v, h asked %v; want true, [1 2]", ok, a.Beyond(h, 0))
+	}
+	a.Sweep(t0.Add(ttl), w, ttl)
+	if _, ok := a.Tried(h, 1, "x"); ok || !slices.Equal(a.Beyond(h, 0), []uint32{2}) {
+		t.Fatalf("swept at h1's ttl: h1's try %v, h asked %v; want false, [2]", ok, a.Beyond(h, 0))
+	}
+	a.ForgetPeer("y")
+	a.Sweep(t0.Add(time.Second+w-time.Nanosecond), w, ttl)
+	if !slices.Equal(a.Beyond(h, 0), []uint32{2}) {
+		t.Fatalf("no try left, within the window: h asked %v; want [2]", a.Beyond(h, 0))
+	}
+	a.Sweep(t0.Add(time.Second+w), w, ttl)
+	if len(a.Beyond(h, 0)) != 0 {
+		t.Fatalf("no try left, the window run: h asked %v; want none", a.Beyond(h, 0))
+	}
+}
+
 // TestOwnOrder: by rank, larger first, then the larger peer.
 func TestOwnOrder(t *testing.T) {
 	rank := map[string]uint64{"a": 1, "b": 3, "c": 3, "d": 0, "e": 1}

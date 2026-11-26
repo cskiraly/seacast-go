@@ -85,6 +85,41 @@ func (a *Asks[P]) Forget(g GroupID, i uint32) {
 	delete(a.tried, k)
 }
 
+// ForgetGroup drops what was kept to ask for g's chunks: g expired (seacast-lite.md §8.1).
+func (a *Asks[P]) ForgetGroup(g GroupID) {
+	for k := range a.at {
+		if k.g == g {
+			delete(a.at, k)
+		}
+	}
+	for k := range a.tried {
+		if k.g == g {
+			delete(a.tried, k)
+		}
+	}
+}
+
+// Sweep ages the asks at now (seacast-lite.md §8.1): a try goes ttl after it was made (tried lives
+// 30 s), and a chunk's time asked once window has run since and no try of the chunk is left, so
+// that a chunk tried keeps its time asked, as Beyond reads it.
+func (a *Asks[P]) Sweep(now time.Time, window, ttl time.Duration) {
+	for k, t := range a.tried {
+		for q, at := range t {
+			if now.Sub(at) >= ttl {
+				delete(t, q)
+			}
+		}
+		if len(t) == 0 {
+			delete(a.tried, k)
+		}
+	}
+	for k, at := range a.at {
+		if _, tried := a.tried[k]; !tried && now.Sub(at) >= window {
+			delete(a.at, k)
+		}
+	}
+}
+
 // OwnOrder is seacast-lite.md §6.1's own_order, the order of a chunk's announcers beyond its
 // ordered list: by rank, larger first, then the larger peer. rank is the node's own, keyed by a
 // secret it never sends. It sorts ps in place and returns it.
