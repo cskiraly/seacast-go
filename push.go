@@ -144,8 +144,17 @@ func lowerHalf[P cmp.Ordered](order []P, known map[P]int, demoted map[P]bool, bu
 // that only offers); the candidates are the other pushers but from that want i and are not
 // complete. It returns the candidates to push, in order, and those to offer instead.
 func Forward[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool, c PushChoice[P]) (push, offer []P) {
+	cands, budget := ForwardCandidates(peers, g, i, from, pushers, rNode, wants)
+	order := ChoosePush(peers, pushed, g, cands, budget, false, c)
+	n := min(budget, len(order))
+	return order[:n], order[n:]
+}
+
+// ForwardCandidates is Forward's first half: each pusher known to hold i takes one from rNode, and
+// the candidates are the other pushers but from that want i and are not complete, in pushers'
+// order. It returns them with the budget left, for a binding that orders them its own way.
+func ForwardCandidates[P cmp.Ordered](peers PeerHoldings[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool) (cands []P, budget int) {
 	holding := 0
-	var cands []P
 	for _, q := range pushers {
 		h := peers.Of(q, g)
 		switch {
@@ -156,10 +165,7 @@ func Forward[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, 
 			cands = append(cands, q)
 		}
 	}
-	budget := max(0, rNode-holding)
-	order := ChoosePush(peers, pushed, g, cands, budget, false, c)
-	n := min(budget, len(order))
-	return order[:n], order[n:]
+	return cands, max(0, rNode-holding)
 }
 
 // OfferBits is what announce offers p of bits in g: not what we chose to push it, not what it
