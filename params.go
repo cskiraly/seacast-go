@@ -11,6 +11,10 @@ type TypeParams struct {
 	// RNode is the per-chunk push budget of a forwarding node for this type (v0.3's R_NODE; the
 	// fast class's larger value is the node's own instance's).
 	RNode int
+	// RSource is the per-chunk push budget of the node's own chunks, at the source (seacast-lite.md
+	// §5.1 gives the source R whatever its uplink). Zero: RNode, the source pushing as a
+	// forwarding node of its class does.
+	RSource int
 	// ServeLimit is the chunks served per peer and group (§6.3's SERVE_LIMIT, [R6]; §4.5): an ask
 	// at the limit is refused without penalty, and a standing request is not answered past it.
 	// Zero: no limit.
