@@ -1,0 +1,53 @@
+cff-version: 1.2.0
+message: "If you use or refer to seacast-go, please cite it as below."
+type: software
+title: "seacast-go: the core of SEACAST in Go"
+version: 0.1.0
+date-released: 2026-11-27
+abstract: >-
+  SEACAST (Segmented, Encoded, Availability-sampled broadCAST) is a protocol for
+  getting Ethereum's objects to many nodes fast, from an execution payload to a
+  single vote. seacast-go is its core in Go: the protocol's messages, its object
+  types' parameters and the node that runs its rules, following the
+  specification's seacast.md at v0.12.0. It names no transport; a binding
+  carries the messages on a wire and calls the core.
+authors:
+  - family-names: Kiraly
+    given-names: Csaba
+    orcid: "https://orcid.org/0000-0002-6839-5024"
+repository-code: "https://github.com/cskiraly/seacast-go"
+url: "https://github.com/cskiraly/seacast-go"
+license: LGPL-3.0-or-later
+keywords:
+  - Ethereum
+  - broadcast
+  - peer-to-peer
+  - erasure coding
+  - Go
+preferred-citation:
+  type: generic
+  title: "SEACAST: fast, lean, sampled broadcast for Ethereum, with an executable spec and a formal model"
+  authors:
+    - family-names: Kiraly
+      given-names: Csaba
+      orcid: "https://orcid.org/0000-0002-6839-5024"
+  url: "https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-executable-spec-and-a-formal-model/26167"
+  date-published: 2026-10-21
+  publisher:
+    name: ethresear.ch
+references:
+  - type: generic
+    title: "SEACAST: fast, lean, sampled broadcast for Ethereum, with an executable spec and a formal model (kept current)"
+    authors:
+      - family-names: Kiraly
+        given-names: Csaba
+    url: "https://notes.ethereum.org/@cskiraly/seacast"
+  - type: software
+    title: "SEACAST: Segmented, Encoded, Availability-sampled broadCAST (specification)"
+    authors:
+      - family-names: Kiraly
+        given-names: Csaba
+    repository-code: "https://github.com/cskiraly/seacast-spec"
+    url: "https://github.com/cskiraly/seacast-spec"
+    version: v0.12.0
+    license: CC0-1.0
