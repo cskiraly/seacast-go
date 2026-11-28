@@ -77,8 +77,10 @@ type Node[P cmp.Ordered] struct {
 	store  ChunkStore
 	ids    map[string]bool
 	chunks map[GroupID]map[uint32]Chunk
-	draws  Draws[P]
-	timers Timers
+	// rebuilt is the indices of each group the node holds from its own decode, not from the network.
+	rebuilt map[GroupID]*Bits
+	draws   Draws[P]
+	timers  Timers
 	// cache, wireTopics, servePolicy and pullPolicy are the host's authorities on answers and asks,
 	// nil where it has none (frame.go).
 	cache       MessageCache
@@ -172,7 +174,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n := &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]bool{},
-		chunks: map[GroupID]map[uint32]Chunk{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
+		chunks: map[GroupID]map[uint32]Chunk{}, rebuilt: map[GroupID]*Bits{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
 		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8), subs: map[P]map[Topic]Join{}}
 	if s, ok := host.(SeenCache); ok {
 		n.seen = s
@@ -733,11 +735,28 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 // (seacast.md §5.2's unpush): every push goes to a peer drawn from the relations or the source's
 // pool, the peers unpush owes, as they stand at the send.
 func (n *Node[P]) push(p P, c Chunk) {
-	e, _ := n.pushed.Entry(p, c.Group)
-	e.Bits.Set(c.Index)
+	pr, cells := n.projector(c)
+	if !cells {
+		e, _ := n.pushed.Entry(p, c.Group)
+		e.Bits.Set(c.Index)
+		rec := n.send(p, c, MarkPush|MarkOweOffer)
+		if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
+			e.Bits.Clear(c.Index) // not queued, and no copy queued: not pushed (§5.2's unpush)
+		}
+		return
+	}
+	xs := pr.Project(c) // note_push under every group c fills (R4)
+	for _, x := range xs {
+		e, _ := n.pushed.Entry(p, x.Group)
+		e.Bits.Set(x.Index)
+	}
 	rec := n.send(p, c, MarkPush|MarkOweOffer)
 	if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
-		e.Bits.Clear(c.Index) // not queued, and no copy queued: not pushed (§5.2's unpush)
+		for _, x := range xs {
+			if e := n.pushed.Of(p, x.Group); e != nil {
+				e.Bits.Clear(x.Index)
+			}
+		}
 	}
 }
 
@@ -772,14 +791,17 @@ func (n *Node[P]) hold(c Chunk) {
 }
 
 // keep stores c under its index and records its id as stored: seen, and a copy of it acknowledged.
-func (n *Node[P]) keep(c Chunk) {
+func (n *Node[P]) keep(c Chunk) { n.keepAt(c.Group, c.Index, c) }
+
+// keepAt is keep with c stored as chunk i of g: a group it projects into (R4).
+func (n *Node[P]) keepAt(g GroupID, i uint32, c Chunk) {
 	if n.store != nil {
-		n.store.Put(c.Group, c.Index, c)
+		n.store.Put(g, i, c)
 	} else {
-		if n.chunks[c.Group] == nil {
-			n.chunks[c.Group] = map[uint32]Chunk{}
+		if n.chunks[g] == nil {
+			n.chunks[g] = map[uint32]Chunk{}
 		}
-		n.chunks[c.Group][c.Index] = c
+		n.chunks[g][i] = c
 	}
 	mid := n.host.ChunkID(c)
 	n.ids[mid] = true
@@ -834,6 +856,24 @@ func (n *Node[P]) markSeen(mid string) {
 // objectType is g's type; ok is false for a type the node doesn't run.
 func (n *Node[P]) objectType(g GroupID) (ObjectType, bool) {
 	return n.reg.Type(g.Type())
+}
+
+// projector is c's type's project, if it has one.
+func (n *Node[P]) projector(c Chunk) (Projector, bool) {
+	t, ok := n.objectType(c.Group)
+	if !ok {
+		return nil, false
+	}
+	pr, ok := t.(Projector)
+	return pr, ok
+}
+
+// dutyFor is the node's duty on type t (duty_for).
+func (n *Node[P]) dutyFor(t TypeID) Duty {
+	if d, ok := n.cfg.Duties[t]; ok {
+		return d
+	}
+	return n.cfg.Duty
 }
 
 // indexCount is g's index count, 0 for a type the node doesn't run.

@@ -326,6 +326,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.m.Forget(g)
 	delete(n.mine, g)
 	delete(n.chunks, g)
+	delete(n.rebuilt, g)
 	if n.store != nil {
 		n.store.Drop(g)
 	}

@@ -10,7 +10,9 @@ import (
 // the rules a binding may leave off. Every field is read on the node's goroutine, at each event.
 type Config struct {
 	// Duty is the node's duty on every type it runs (duty_for): FORWARD forwards what it accepts.
-	Duty Duty
+	// Duties is its duty on a type where it differs from Duty.
+	Duty   Duty
+	Duties map[TypeID]Duty
 	// RNode is R_NODE, a forwarding node's push budget per chunk. SourceR is the source's (R),
 	// through SourcePlan. ServeLimit is SERVE_LIMIT; 0 bounds nothing.
 	RNode, SourceR, ServeLimit int
@@ -108,6 +110,13 @@ type ObjectType interface {
 	Verify(c Chunk) Verdict
 	// Authenticable says whether g's chunks can be checked now: its gate is open.
 	Authenticable(g GroupID) bool
+}
+
+// Projector is an optional part of an ObjectType: project (R4), every group and index a chunk of
+// the type fills, its own among them. A chunk of a type without it fills its own group at its own
+// index.
+type Projector interface {
+	Project(c Chunk) []Projection
 }
 
 // SeenCache is an optional authority: the ids seen before, accepted or rejected. Without one, the

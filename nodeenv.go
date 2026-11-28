@@ -77,29 +77,58 @@ type nodeDropEnv struct{ w *Writer }
 func (e nodeDropEnv) DiscardQueued(g GroupID) { e.w.discardQueued(g) }
 
 // nodeChunkEnv is on_chunk's ChunkEnv. Level 1 is the type's, and a chunk whose gate is closed is
-// deferred in the node's Pending, its sender tied through its Ties. A chunk fills its own group at
-// its own index. A forwarding node forwards by Forward.
+// deferred in the node's Pending, its sender tied through its Ties. A chunk fills each group its
+// type projects it into (Projector), or its own group at its own index. The node forwards it on
+// each axis where its duty is FORWARD (Forward).
 type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeChunkEnv[P]) Seen(mid string) bool                       { return e.n.isSeen(mid) }
-func (e nodeChunkEnv[P]) Pending(mid string) bool                    { return e.n.pending.Has(mid) }
-func (e nodeChunkEnv[P]) Accepted(mid string) bool                   { return e.n.ids[mid] }
-func (e nodeChunkEnv[P]) Project(c Chunk) []Projection               { return []Projection{{c.Group, c.Index}} }
-func (e nodeChunkEnv[P]) ProbeAnswer(GroupID, uint32, P)             {}
-func (e nodeChunkEnv[P]) Expired(g GroupID) bool                     { return e.n.expired[g] }
-func (e nodeChunkEnv[P]) Live(Chunk) bool                            { return true }
-func (e nodeChunkEnv[P]) Fault(p P, f Fault)                         { e.n.fault(p, f) }
-func (e nodeChunkEnv[P]) Opened(g GroupID) bool                      { return e.n.open[g] }
-func (e nodeChunkEnv[P]) Received(g GroupID, i uint32) bool          { _, ok := e.n.chunk(g, i); return ok }
-func (e nodeChunkEnv[P]) Rebuilt(GroupID, uint32) bool               { return false }
-func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32)              {}
-func (e nodeChunkEnv[P]) ServeWaitingProbe(GroupID, uint32)          {}
-func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool             { return e.n.claim(g, i) }
-func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)                  { e.n.m.CheckCompletion(e.n.env(), g) }
-func (e nodeChunkEnv[P]) Scope(g GroupID) []P                        { return e.n.scope(g) }
-func (e nodeChunkEnv[P]) Store(_ GroupID, _ uint32, c Chunk, _ bool) { e.n.keep(c) }
-func (e nodeChunkEnv[P]) MarkSeen(mid string)                        { e.n.markSeen(mid) }
-func (e nodeChunkEnv[P]) Duty(GroupID) Duty                          { return e.n.cfg.Duty }
+func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) }
+func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending.Has(mid) }
+func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid] }
+func (e nodeChunkEnv[P]) ProbeAnswer(GroupID, uint32, P)    {}
+func (e nodeChunkEnv[P]) Expired(g GroupID) bool            { return e.n.expired[g] }
+func (e nodeChunkEnv[P]) Live(Chunk) bool                   { return true }
+func (e nodeChunkEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
+func (e nodeChunkEnv[P]) Opened(g GroupID) bool             { return e.n.open[g] }
+func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32)     {}
+func (e nodeChunkEnv[P]) ServeWaitingProbe(GroupID, uint32) {}
+func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool    { return e.n.claim(g, i) }
+func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)         { e.n.m.CheckCompletion(e.n.env(), g) }
+func (e nodeChunkEnv[P]) Scope(g GroupID) []P               { return e.n.scope(g) }
+func (e nodeChunkEnv[P]) MarkSeen(mid string)               { e.n.markSeen(mid) }
+func (e nodeChunkEnv[P]) Duty(g GroupID) Duty               { return e.n.dutyFor(g.Type()) }
+
+// Project is c's type's project, or its own group and index for a type without one.
+func (e nodeChunkEnv[P]) Project(c Chunk) []Projection {
+	if pr, ok := e.n.projector(c); ok {
+		return pr.Project(c)
+	}
+	return []Projection{{c.Group, c.Index}}
+}
+
+// Received and Rebuilt: chunk i of g is stored, from the network or from the node's own decode.
+func (e nodeChunkEnv[P]) Received(g GroupID, i uint32) bool {
+	_, ok := e.n.chunk(g, i)
+	return ok && !e.Rebuilt(g, i)
+}
+func (e nodeChunkEnv[P]) Rebuilt(g GroupID, i uint32) bool {
+	b := e.n.rebuilt[g]
+	return b != nil && b.Has(i)
+}
+
+// Store keeps c as chunk i of g, rebuilt where it is not from the network.
+func (e nodeChunkEnv[P]) Store(g GroupID, i uint32, c Chunk, net bool) {
+	e.n.keepAt(g, i, c)
+	if !net {
+		b := e.n.rebuilt[g]
+		if b == nil {
+			b = &Bits{}
+			e.n.rebuilt[g] = b
+		}
+		b.Set(i)
+	}
+}
+
 func (e nodeChunkEnv[P]) Invalid(g GroupID) bool {
 	s := e.n.m.Lookup(g)
 	return s != nil && s.State == Invalid
@@ -123,30 +152,41 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 // Forward pushes c to the peers Forward chooses, among every link, the node's out-pushees with its
 // relations, or the host's pool on a host mesh, within each peer's interest, and offers it to the
 // rest, less what OfferBits drops. c joins the gossip's history.
-func (e nodeChunkEnv[P]) Forward(from P, c Chunk, _ []Projection) {
+func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
+	n := e.n
+	for _, x := range acting { // on each axis the arrival acts on, with its own type (R4)
+		if n.dutyFor(x.Group.Type()) != DutyForward {
+			continue // no duty on this axis: the node only serves asks
+		}
+		e.forwardOn(from, c, x.Group, x.Index)
+	}
+	n.remember(c)
+}
+
+// forwardOn is forward's work on one axis: c as chunk i of g.
+func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 	n := e.n
 	pushers, rule := n.links, nrForward
 	switch {
 	case n.mesh != nil:
-		pushers = n.pool(c.Group, c.Index, false, nil)
-	case n.cfg.Relations: // the payload's one family and, at M = 1, its one colour
-		pushers, rule = n.rel.OutPushees(c.Group.Type(), 0, 0), nrForwardRel
+		pushers = n.pool(g, i, false, nil)
+	case n.cfg.Relations: // each type's one family and, at M = 1, its one colour
+		pushers, rule = n.rel.OutPushees(g.Type(), 0, 0), nrForwardRel
 	}
-	push, offer := Forward(n.peers, n.pushed, c.Group, c.Index, from, pushers, n.cfg.RNode,
-		func(p P) bool { return n.wantsPush(p, c.Group, c.Index) }, n.draws.PushChoice(c.Group, c.Index))
+	push, offer := Forward(n.peers, n.pushed, g, i, from, pushers, n.cfg.RNode,
+		func(p P) bool { return n.wantsPush(p, g, i) }, n.draws.PushChoice(g, i))
 	for _, p := range push {
 		n.count(rule)
 		n.push(p, c)
 	}
 	var one Bits
-	one.Set(c.Index)
+	one.Set(i)
 	for _, p := range offer {
-		if b := OfferBits(n.peers, n.pushed, p, c.Group, one, nil); len(b) > 0 {
+		if b := OfferBits(n.peers, n.pushed, p, g, one, nil); len(b) > 0 {
 			n.count(nrOffer)
-			n.send(p, Have{Group: c.Group, Bits: b, Offer: true}, 0)
+			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 		}
 	}
-	n.remember(c)
 }
 
 // ClosePromises is close_promises: chunk i of g arrived, and what was kept to ask for it goes: its
@@ -396,7 +436,7 @@ func (e nodeGossipEnv[P]) Eligible() []P {
 	switch {
 	case n.cfg.Relations: // the payload's one family and, at M = 1, its one colour
 		related = slices.Concat(n.rel.OutPushees(TypePayload, 0, 0), n.rel.InPushers(TypePayload, 0, 0))
-	case n.cfg.Duty == DutyForward:
+	case n.dutyFor(TypePayload) == DutyForward:
 		related = n.links
 	}
 	var out []P
@@ -425,7 +465,7 @@ func (e nodeRelEnv[P]) Now() time.Time                       { return e.n.now }
 func (e nodeRelEnv[P]) RunsType(t TypeID) bool               { _, ok := e.n.reg.Type(t); return ok }
 func (e nodeRelEnv[P]) RelationParams(TypeID) RelationParams { return e.n.cfg.RelationParams }
 func (e nodeRelEnv[P]) OurJoin(t TypeID) Join {
-	return Join{ObjectType: t, ForkDigest: e.n.cfg.ForkDigest, Interest: InterestAll, Duty: e.n.cfg.Duty,
+	return Join{ObjectType: t, ForkDigest: e.n.cfg.ForkDigest, Interest: InterestAll, Duty: e.n.dutyFor(t),
 		Colours: e.n.cfg.RelationParams.M}
 }
 func (e nodeRelEnv[P]) Send(p P, m Message, _ bool) bool {
@@ -433,8 +473,8 @@ func (e nodeRelEnv[P]) Send(p P, m Message, _ bool) bool {
 }
 func (e nodeRelEnv[P]) HasRoom(P) bool { return true }
 func (e nodeRelEnv[P]) Wake(P)         {}
-func (e nodeRelEnv[P]) FamiliesWithDuty(TypeID) []FamilyID {
-	if e.n.cfg.Duty == DutyForward {
+func (e nodeRelEnv[P]) FamiliesWithDuty(t TypeID) []FamilyID {
+	if e.n.dutyFor(t) == DutyForward {
 		return []FamilyID{0}
 	}
 	return nil
