@@ -32,8 +32,10 @@ type nodeRig struct {
 	// groups' threshold below their count.
 	gateShut  bool
 	threshold int
-	// types are the object types the registry runs besides the payload, alike.
+	// types are the object types the registry runs besides the payload, alike. With cells they
+	// are cell types: a chunk fills its column and its row (rigCellType).
 	types []TypeID
+	cells bool
 }
 
 // rigTimer is a timer the node armed: its kind, when it is due and what it runs.
@@ -128,7 +130,22 @@ func (g rigReg) Type(t TypeID) (ObjectType, bool) {
 	if t != TypePayload && !slices.Contains(g.r.types, t) {
 		return nil, false
 	}
+	if g.r.cells && t != TypePayload {
+		return rigCellType{rigType(g)}, true
+	}
 	return rigType(g), true
+}
+
+// rigCellType is a cell type of the rig: the chunk at index i of column c is the cell (i, c),
+// which fills column c at i and row i at c (R4), whichever of the two is its own group.
+type rigCellType struct{ rigType }
+
+func (rigCellType) Project(c Chunk) []Projection {
+	k, own, i := c.Group.Key(), c.Group.Index(), c.Index
+	if c.Group.Type() == TypeColumn {
+		return []Projection{{c.Group, i}, {NewGroupID(TypeRow, k, uint16(i)), uint32(own)}}
+	}
+	return []Projection{{NewGroupID(TypeColumn, k, uint16(i)), uint32(own)}, {c.Group, i}}
 }
 func (t rigType) IndexCount(GroupID) int { return t.r.count }
 func (t rigType) Threshold(GroupID) int {
