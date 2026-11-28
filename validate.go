@@ -138,7 +138,7 @@ func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 			return
 		}
 	}
-	OnValidated(nodeChunkEnv[P]{n}, n.asks, j.peer, j.chunk, j.id, v)
+	OnValidated(nodeChunkEnv[P]{n}, &n.asks, j.peer, j.chunk, j.id, v)
 	if v == VerdictAccept {
 		n.answerKept(j.chunk, j.id)
 	}
@@ -278,5 +278,5 @@ func (n *Node[P]) finishGate(id uint64) {
 		return
 	}
 	delete(n.gates, id)
-	ReleaseGate(nodeGateEnv[P]{nodeReleaseEnv[P]{n, o.commits}}, n.ties, o.root, o.gate, o.groups)
+	ReleaseGate(nodeGateEnv[P]{nodeReleaseEnv[P]{n, o.commits}}, &n.ties, o.root, o.gate, o.groups)
 }

@@ -254,17 +254,17 @@ func (n *memNode) onMessage(from int, m Message) {
 func (n *memNode) Mine() Holdings                 { return n.mine }
 func (n *memNode) Peers() PeerHoldings[int]       { return n.peers }
 func (n *memNode) Pushed() Pushes[int]            { return n.pushed }
-func (n *memNode) Asks() *Asks[int]               { return n.asks }
+func (n *memNode) Asks() *Asks[int]               { return &n.asks }
 func (n *memNode) Served() Served[int]            { return n.served }
-func (n *memNode) Offers() *Offers[int]           { return n.offers }
-func (n *memNode) Promises() *Promises[int]       { return n.promises }
-func (n *memNode) LastResorts() *LastResorts[int] { return n.lastResorts }
-func (n *memNode) IHave() *IHaveLimits[int]       { return n.ihave }
-func (n *memNode) HeldBack() *HeldBack            { return n.heldBack }
+func (n *memNode) Offers() *Offers[int]           { return &n.offers }
+func (n *memNode) Promises() *Promises[int]       { return &n.promises }
+func (n *memNode) LastResorts() *LastResorts[int] { return &n.lastResorts }
+func (n *memNode) IHave() *IHaveLimits[int]       { return &n.ihave }
+func (n *memNode) HeldBack() *HeldBack            { return &n.heldBack }
 func (n *memNode) History() *GossipHistory        { return &n.history }
 func (n *memNode) Pace() *PaceQueue[int]          { return &n.pace }
-func (n *memNode) Ties() *Ties[int]               { return n.ties }
-func (n *memNode) Pending() *Pending[int]         { return n.pending }
+func (n *memNode) Ties() *Ties[int]               { return &n.ties }
+func (n *memNode) Pending() *Pending[int]         { return &n.pending }
 func (n *memNode) Machine() *Machine[struct{}]    { return n.m }
 func (n *memNode) Rel() *Relations[int]           { return n.rel }
 

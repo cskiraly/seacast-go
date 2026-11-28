@@ -132,7 +132,7 @@ func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 	n.meetGate(c.Group)
 	kept := n.pending.Of(p)
 	lim := Limits{PendingPerPeer: n.cfg.PendingPerPeer}
-	if _, again := n.pending.Defer(nodeAdmitEnv[P]{nodeTieEnv[P]{n}}, n.ties, p, c, id, lim); again {
+	if _, again := n.pending.Defer(nodeAdmitEnv[P]{nodeTieEnv[P]{n}}, &n.ties, p, c, id, lim); again {
 		return AdmitContinue // the gate opened meanwhile
 	}
 	n.count(nrDefer)
@@ -152,7 +152,7 @@ func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 // of the live window, go. The host hears of each copy of its pipeline that goes (EventKeptDropped).
 func (n *Node[P]) dropStaleWaits() {
 	never := func(GroupID) bool { return false }
-	for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, n.pending, n.ties) {
+	for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, &n.pending, &n.ties) {
 		if _, ok := n.kept[w.ID]; !ok {
 			continue
 		}
@@ -244,7 +244,7 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 		work.Token = GateToken{id}
 	}
 	if id == 0 {
-		ReleaseGate(env, n.ties, root, gate, groups)
+		ReleaseGate(env, &n.ties, root, gate, groups)
 	}
 	return work
 }
@@ -402,7 +402,7 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 		return
 	}
 	n.count(nrDelivered)
-	OnValidated(nodeChunkEnv[P]{n}, n.asks, a.Peer, c, a.ID, VerdictAccept)
+	OnValidated(nodeChunkEnv[P]{n}, &n.asks, a.Peer, c, a.ID, VerdictAccept)
 	n.answerKept(c, a.ID)
 }
 
