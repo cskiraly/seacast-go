@@ -52,6 +52,9 @@ func (e nodeEnv[P]) ClosePromises(g GroupID) {
 func (e nodeEnv[P]) SendHolding(g GroupID) { e.n.sendHolding(g, e.n.scope(g)) }
 func (e nodeEnv[P]) DropGroup(g GroupID) {
 	e.n.forgetQueued(g) // the writer discards them unwritten
+	for _, gs := range e.n.pushed {
+		delete(gs, g) // and its pushes queued
+	}
 	DropGroup(nodeDropEnv{e.n.w}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(GroupID, uint64) (int, bool) { return 0, false }

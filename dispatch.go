@@ -972,6 +972,8 @@ type Report struct {
 	// after Done.
 	Written []EntryItem
 	Chunks  []Flight
+	// settled is the probes among Written that settled between Finalize and the write's end.
+	settled []ItemID
 }
 
 // WrittenAsks calls f with each ask the report's write carried, in order.
@@ -983,11 +985,15 @@ func (r Report) WrittenAsks(f func(AskItem)) {
 	}
 }
 
-// LiveProbes calls f with each of our probes the report's write carried, in order: those not
-// settled when the write was finalized, whose wait starts at the write (seacast.md §4.6, R5).
+// LiveProbes calls f with each of our probes a successful write carried, in order: those still
+// unsettled when the write ended, whose wait starts at the write (seacast.md §4.6, R5). A failed
+// report has none.
 func (r Report) LiveProbes(f func(AskItem)) {
+	if r.Kind != ReportWritten {
+		return
+	}
 	for _, it := range r.Written {
-		if isProbe(it) {
+		if isProbe(it) && !slices.Contains(r.settled, it.ID) {
 			f(*it.Ask)
 		}
 	}
@@ -1245,6 +1251,7 @@ func (w *Writer) discardQueued(g GroupID) int {
 	for _, we := range ends {
 		we.mu.Lock()
 		delete(we.owed, g)
+		delete(we.pushed, g) // its pushes queued go unwritten
 		we.owedAnswers = slices.DeleteFunc(we.owedAnswers, func(c Chunk) bool { return c.Group == g })
 		if q := we.q; q != nil {
 			q.Lock()
@@ -1409,7 +1416,11 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 			if w.cfg.Project {
 				if !solicited && w.projected(we, has, c.Group) {
 					w.mu.Unlock()
-					w.recoverLate(we, it, w.unpush(we, it.Marks, c.Group, c.Index))
+					r := RecoverNone // a push of the chunk still queued stays pushed
+					if !w.pushQueued(we, c.Group, c.Index) {
+						r = w.unpush(we, it.Marks, c.Group, c.Index)
+					}
+					w.recoverLate(we, it, r)
 					w.mu.Lock()
 					drop(k)
 					continue
@@ -1544,8 +1555,27 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 		Written: b.Entry.Items}
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
+	} else if slices.ContainsFunc(b.Entry.Items, isProbe) {
+		r.settled = w.settledProbes(q, b.Entry.Items)
 	}
 	w.post(q.End, r)
+}
+
+// settledProbes is the item ids of our probes among items that settled by now, after Finalize.
+func (w *Writer) settledProbes(q QueueRef, items []EntryItem) []ItemID {
+	we := w.endOf(q)
+	if we == nil {
+		return nil
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	var out []ItemID
+	for _, it := range items {
+		if isProbe(it) && we.settled.has(it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index) {
+			out = append(out, it.ID)
+		}
+	}
+	return out
 }
 
 // Wake makes q's writer try again.
