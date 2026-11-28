@@ -83,6 +83,9 @@ type Config struct {
 	// after they were made, a chunk's time asked once its window has run, and the parks that ended.
 	// The announcers leave out a peer whose offers of the group are past it. Zero: none of this.
 	OfferTTL time.Duration
+	// Counted, where set, is told of each rule the node applies, on the node's goroutine, for a
+	// binding's metrics (Counter, CounterName).
+	Counted func(Counter)
 	// LiveWindow is the live window's width in slots (seacast.md §4.2), with the slots the types give
 	// (Slotted) and the node's current slot (AdvanceSlot); zero: no window.
 	LiveWindow uint64

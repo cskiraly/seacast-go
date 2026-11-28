@@ -1278,6 +1278,9 @@ func (n *Node[P]) count(r nodeRule) {
 	if n.hooks.rule != nil {
 		n.hooks.rule(r)
 	}
+	if n.cfg.Counted != nil {
+		n.cfg.Counted(r)
+	}
 }
 
 // --- The node's timers ---
