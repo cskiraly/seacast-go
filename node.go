@@ -395,7 +395,7 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, ex
 	held := append([]AskItem(nil), asks...)
 	items := make([]EntryItem, 0, len(extra.Answers)+len(answers)+len(held)+len(extra.Controls))
 	for _, w := range extra.Answers {
-		items = append(items, EntryItem{ID: n.item(), Wire: w})
+		items = append(items, EntryItem{ID: n.item(), Wire: w, Marks: MarkData})
 	}
 	for _, c := range answers {
 		e, _ := n.pushed.Entry(p, c.Group)

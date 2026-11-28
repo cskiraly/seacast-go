@@ -18,7 +18,9 @@ type Queue interface {
 }
 
 // NewQueue is the library's queue: capacity places over both lanes, refused when full, nothing
-// evicted. wireSize prices an entry for the byte room; nil prices every entry at zero.
+// evicted. An owed answer the writer replays (MarkReplay) is admitted only below capacity in all,
+// and takes no place from another entry: the others are counted without it. wireSize prices an
+// entry for the byte room; nil prices every entry at zero.
 func NewQueue(capacity int, wireSize func(End, Entry) int) Queue {
 	q := &boundedQueue{capacity: capacity, wireSize: wireSize}
 	for l := range q.lanes {
@@ -38,8 +40,18 @@ func (q *boundedQueue) Len(lane Lane) int         { return len(q.lanes[lane]) }
 func (q *boundedQueue) At(lane Lane, i int) Entry { return q.lanes[lane][i] }
 
 func (q *boundedQueue) Push(e Entry) PushResult {
-	if len(q.lanes[LaneNormal])+len(q.lanes[LaneUrgent]) >= q.capacity {
-		return PushResult{}
+	if n := len(q.lanes[LaneNormal]) + len(q.lanes[LaneUrgent]); n >= q.capacity {
+		if e.replay() {
+			return PushResult{}
+		}
+		for _, x := range q.lanes[LaneNormal] {
+			if x.replay() {
+				n--
+			}
+		}
+		if n >= q.capacity {
+			return PushResult{}
+		}
 	}
 	q.lanes[e.Lane] = append(q.lanes[e.Lane], e)
 	return PushResult{Stored: true}

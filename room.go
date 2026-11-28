@@ -20,7 +20,8 @@ type Room interface {
 	// Take reserves need bytes for the entry chosen, or puts the writer in line, keeping its
 	// place; held is a grant Before returned.
 	Take(q QueueRef, held Grant, need int) (Grant, bool)
-	// Settle records what left with a grant: its unused part goes back.
+	// Settle records what left with a grant: its unused part goes back. It copies what it keeps of
+	// sent, which the writer reuses.
 	Settle(q QueueRef, grant Grant, sent []Flight, at time.Time)
 	// Leave takes an idle writer out of the line.
 	Leave(q QueueRef)
@@ -117,6 +118,9 @@ func (r *byteRoom) Take(q QueueRef, _ Grant, need int) (Grant, bool) {
 	if !ok {
 		return nil, false
 	}
+	if need == 0 {
+		return byteGrant(0), true // nothing to reserve: an entry priced at nothing takes no room
+	}
 	r.at = r.now()
 	if !r.w.AcquireRoom(roomEnv{r}, k, need) {
 		return nil, false
@@ -134,6 +138,9 @@ func (r *byteRoom) Settle(q QueueRef, grant Grant, sent []Flight, at time.Time) 
 	left := int(g)
 	if ok {
 		for _, f := range sent {
+			if f.Bytes == 0 {
+				continue // priced at nothing: not in flight
+			}
 			key := windowKey[uint64]{k, f.Group, f.Index}
 			if _, dup := r.w.sent[key]; !dup {
 				r.flights[key] = f

@@ -30,6 +30,13 @@ const (
 	MarkOwn
 	// MarkRepair: a rebuilt chunk pushed after a decode.
 	MarkRepair
+	// MarkReplay: an owed answer the writer replayed into the queue. It takes no place from a later
+	// push: a queue admits it only below its capacity in all, and counts the other entries without
+	// it (rpc_queue's fullLocked).
+	MarkReplay
+	// MarkData: a binding's own item that is data, as a stock publish: the room's wait counts it as
+	// it counts a chunk, and its pop takes no slot.
+	MarkData
 )
 
 // AskPurpose is why the node asks: on an offer, or by its own want (seacast.md §3).
@@ -109,6 +116,41 @@ func (e Entry) chunkItem() int {
 		}
 	}
 	return -1
+}
+
+// replay says whether e is an owed answer the writer replayed (MarkReplay on each item).
+func (e Entry) replay() bool {
+	for _, it := range e.Items {
+		if it.Marks&MarkReplay == 0 {
+			return false
+		}
+	}
+	return len(e.Items) > 0
+}
+
+// data says whether e carries data for the room's wait: a chunk, or a binding's data item.
+func (e Entry) data() bool {
+	for _, it := range e.Items {
+		if _, ok := it.chunk(); ok || it.Marks&MarkData != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// payload says whether e carries the protocol's chunks and no binding's data: what an owed answer
+// may be chosen among (rpc_queue's payloadFrame).
+func (e Entry) payload() bool {
+	chunk := false
+	for _, it := range e.Items {
+		if it.Marks&MarkData != 0 {
+			return false
+		}
+		if _, ok := it.chunk(); ok {
+			chunk = true
+		}
+	}
+	return chunk
 }
 
 // Disposition is what became of an item at its enqueue.

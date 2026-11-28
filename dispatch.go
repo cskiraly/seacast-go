@@ -79,6 +79,7 @@ func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg Writ
 type writerEnd struct {
 	mu            sync.Mutex // the peer lock
 	end           End
+	fbuf          [1]Flight // the flight a pop hands the room (Settle copies it), under mu
 	ref           QueueRef
 	q             Queue // nil while no queue is attached
 	owedRelations []EntryItem
@@ -1143,14 +1144,8 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, RoomWait, error) {
 			w.room.Leave(ref)
 			return Batch{}, dispatchIdle, nil, nil
 		}
-		k := w.choose(q)
-		entry := q.At(LaneNormal, k)
-		need := 0
-		if entry.chunkItem() >= 0 {
-			need = q.WireSize(ref.End, entry)
-		}
-		if need > 0 && we.grant == nil {
-			if wait := w.room.Before(ref, true); wait != nil {
+		if we.grant == nil {
+			if wait := w.room.Before(ref, dataWaits(q)); wait != nil {
 				q.Unlock()
 				select { // an urgent signal from before this check is stale: the lane was read
 				case <-we.urgent:
@@ -1159,25 +1154,39 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, RoomWait, error) {
 				return Batch{}, dispatchWait, wait, nil
 			}
 		}
+		k := w.choose(q)
+		entry := q.At(LaneNormal, k)
+		chunk := entry.chunkItem() >= 0
+		need := 0
+		if chunk {
+			need = q.WireSize(ref.End, entry)
+		}
 		var grant Grant
-		if need > 0 {
+		if chunk {
 			g, ok := w.room.Take(ref, we.grant, need)
 			if !ok {
 				q.Unlock()
 				return Batch{}, dispatchWait, nil, nil
 			}
 			grant, we.grant = g, nil
+		} else if we.grant != nil { // a normal pop that sends no chunk: the grant goes back
+			w.giveBack(ref, we.grant)
+			we.grant = nil
 		}
 		q.Remove(LaneNormal, k)
 		q.Unlock()
 		out := w.filter(we, entry)
-		var flights []Flight
-		if c := out.chunkItem(); c >= 0 && need > 0 {
-			ch, _ := out.Items[c].chunk()
-			flights = []Flight{{Item: out.Items[c].ID, Group: ch.Group, Index: ch.Index, Bytes: need, Marks: out.Items[c].Marks}}
-		}
-		if need > 0 {
-			w.room.Settle(ref, grant, flights, w.now())
+		var flights []Flight // the flights that take bytes, which the batch's report names
+		if chunk {
+			sent := we.fbuf[:0]
+			if c := out.chunkItem(); c >= 0 {
+				ch, _ := out.Items[c].chunk()
+				sent = append(sent, Flight{Item: out.Items[c].ID, Group: ch.Group, Index: ch.Index, Bytes: need, Marks: out.Items[c].Marks})
+				if need > 0 {
+					flights = slices.Clone(sent)
+				}
+			}
+			w.room.Settle(ref, grant, sent, w.now())
 		}
 		if len(out.Items) == 0 {
 			continue // nothing was left of the entry: start again from the urgent lane
@@ -1186,6 +1195,31 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, RoomWait, error) {
 			return b, dispatchReady, nil, nil
 		}
 	}
+}
+
+// dataWaits says whether q's normal lane holds data the room's wait counts: an entry with a chunk
+// or a binding's data, but no replayed answer behind the first entry that is neither a replay nor
+// the protocol's chunks, which it may not pass (rpc_queue's hasDataLocked and replayLead). Under
+// q's lock.
+func dataWaits(q Queue) bool {
+	n := q.Len(LaneNormal)
+	lead := n
+	for k := range n {
+		if e := q.At(LaneNormal, k); !e.replay() && !e.payload() {
+			lead = k
+			break
+		}
+	}
+	for k := range n {
+		e := q.At(LaneNormal, k)
+		if e.replay() && k >= lead {
+			continue
+		}
+		if e.data() {
+			return true
+		}
+	}
+	return false
 }
 
 // discardQueued is discard_queued(g) (seacast-lite.md §4.6): g's chunks, offers and asks leave every
@@ -1237,8 +1271,9 @@ func (w *Writer) discardQueued(g GroupID) int {
 	return n
 }
 
-// queueOwed is queue_owed_relations and the owed answer of next_to_send, under we's lock: owed
-// relations in order while the queue takes them, a JOIN on the urgent lane, then one owed answer.
+// queueOwed is queue_owed_relations and the owed answers of next_to_send, under we's lock: owed
+// relations in order while the queue takes them, a JOIN on the urgent lane, then the owed answers
+// while the queue takes them, each marked a replay, which takes no place from a later push.
 func (w *Writer) queueOwed(we *writerEnd) {
 	for len(we.owedRelations) > 0 {
 		it := we.owedRelations[0]
@@ -1265,15 +1300,15 @@ func (w *Writer) queueOwed(we *writerEnd) {
 			continue
 		}
 		we.q.Lock()
-		res := we.q.Push(Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: c, Marks: MarkSolicited}}})
+		res := we.q.Push(Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: c, Marks: MarkSolicited | MarkReplay}}})
 		we.q.Unlock()
 		for _, v := range res.Evicted {
 			w.recoverEvicted(we, v)
 		}
-		if res.Stored {
-			we.owedAnswers = we.owedAnswers[1:]
+		if !res.Stored {
+			break
 		}
-		break
+		we.owedAnswers = we.owedAnswers[1:]
 	}
 }
 
