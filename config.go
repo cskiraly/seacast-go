@@ -49,8 +49,9 @@ type Config struct {
 	PendingPerPeer int
 	// HaveTTL is a holding's lifetime in heartbeats (HAVE_TTL).
 	HaveTTL int
-	// Retransmissions is GOSSIP_RETRANSMISSION: an answer from the host's message cache goes to a
-	// peer that many times at most; 0 bounds nothing.
+	// Retransmissions is GOSSIP_RETRANSMISSION: a chunk is answered to a peer that many times at
+	// most, counted per ask that finds a copy, in the host's message cache or the store; 0 bounds
+	// nothing.
 	Retransmissions int
 	// Window is IWANT_WINDOW, RetrySlack RETRY_SLACK, Promise PROMISE, ParkTTL PARK_TTL and
 	// Heartbeat HEARTBEAT. Heartbeats fall at whole multiples of Heartbeat on the host's clock.

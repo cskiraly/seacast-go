@@ -22,6 +22,9 @@ type Node[P cmp.Ordered] struct {
 	// asks are the asks the node has open, served the indices each peer was answered.
 	asks   Asks[P]
 	served Served[P]
+	// serveTx is the answers of each chunk to each peer against the retransmission limit, whichever
+	// of the host's cache and the store had the copy (§4.5's serve_count).
+	serveTx map[chunkKey]map[P]int
 	// origin is the groups the node publishes, with its paced source.
 	origin map[GroupID]*Origin[P]
 	// offers is the offer table: each link's offers, and each chunk's offerers in the order they
@@ -252,7 +255,8 @@ func (n *Node[P]) Known(now time.Time, g GroupID) {
 // its GRAFTs and PRUNEs, then its holdings, and one response (End). The frame counts once against
 // the offer-bearing frames if an offer's type is one the link has joined; each offer's candidates
 // are drawn and selected in turn, so the next sees the limits the last left. Without AskOnOffer an
-// offer is only checked (ValidHave). The node keeps none of f.
+// offer is only checked (ValidHave). An index is answered once a frame, and counted once, however
+// many of its WANTs name it (§4.5). The node keeps none of f.
 func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 	fr := n.Begin(now, end)
 	defer fr.End(HostParts{})
@@ -297,6 +301,9 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			continue
 		}
 		for _, i := range w.Bits.Indices() {
+			if fr.answered(w.Group, i) {
+				continue // §4.5: answered once a frame
+			}
 			if c, ok := fr.serve(w.Group, i, "", w.Probe); ok {
 				fr.answers = append(fr.answers, c)
 			}

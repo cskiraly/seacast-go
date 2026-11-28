@@ -228,15 +228,16 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 			continue
 		}
 		c, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe)
-		if ok && !fr.answered(c) {
+		if ok && !fr.answered(c.Group, c.Index) {
 			fr.answers = append(fr.answers, c)
 		}
 	}
 }
 
-func (fr *IncomingFrame[P]) answered(c Chunk) bool {
+// answered says whether the frame's reply answers index i of g.
+func (fr *IncomingFrame[P]) answered(g GroupID, i uint32) bool {
 	for _, a := range fr.answers {
-		if a.Group == c.Group && a.Index == c.Index {
+		if a.Group == g && a.Index == i {
 			return true
 		}
 	}
@@ -244,9 +245,9 @@ func (fr *IncomingFrame[P]) answered(c Chunk) bool {
 }
 
 // serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
-// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), the host's serve
-// policy on its wire topic and the retransmission limit. It says whether the chunk is answered,
-// and then counts it served.
+// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), counted against
+// the retransmission limit whether the cache or the store has it, the host's serve policy on its
+// wire topic and that limit. It says whether the chunk is answered, and then counts it served.
 func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe bool) (Chunk, bool) {
 	n, p := fr.n, fr.p
 	env := nodeWantEnv[P]{n}
@@ -260,6 +261,9 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe bool) (C
 	c, count, fromStore, ok := n.fetch(fr.end, g, i, id)
 	if !ok {
 		return Chunk{}, false
+	}
+	if n.cfg.Retransmissions > 0 {
+		count = n.serveCount(g, i, p) // the cache's count would let a peer pull the limit from each
 	}
 	if n.servePolicy != nil {
 		var t Topic
@@ -282,6 +286,21 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe bool) (C
 	}
 	n.count(nrServe)
 	return c, true
+}
+
+// serveCount counts an ask of chunk i of g by p that found a copy, and returns its count.
+func (n *Node[P]) serveCount(g GroupID, i uint32, p P) int {
+	k := chunkKey{g, i}
+	if n.serveTx == nil {
+		n.serveTx = map[chunkKey]map[P]int{}
+	}
+	m := n.serveTx[k]
+	if m == nil {
+		m = map[P]int{}
+		n.serveTx[k] = m
+	}
+	m[p]++
+	return m[p]
 }
 
 // fetch is the copy of chunk i of g to answer end with: the host's message cache's, by id (the
