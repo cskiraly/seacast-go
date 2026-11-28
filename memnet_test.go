@@ -500,7 +500,7 @@ func (n *memNode) publish(chunks []Chunk) {
 				sends = append(sends, SourceSend[int]{Peer: p, Index: c.Index})
 			}
 			return targets, sends
-		}, nrSourceStripe)
+		}, nrSourceStripe, nil)
 	}
 	n.written()
 }

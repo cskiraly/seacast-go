@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"fmt"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
@@ -232,8 +233,12 @@ func (q *ftQueue) PushParts(e Entry, put func(Entry) Admitted) Admitted {
 		at = append(at, k)
 	}
 	e.Items = kept
+	// The recorded binding's boolean for the RPC: admitted when every fragment was, a fragment over
+	// the size limit dropped makes it false, and so does nothing put at all.
+	ok, any := true, false
 	answer := func(f Entry, pos []int) {
 		got := put(f)
+		ok, any = ok && got.RPCOK, true
 		for j, rec := range got.Items {
 			out.Items[at[pos[j]]] = rec
 			switch rec.Recovery {
@@ -258,6 +263,7 @@ func (q *ftQueue) PushParts(e Entry, put func(Entry) Admitted) Admitted {
 			}
 			answer(frag, pos[f])
 		}
+		out.RPCOK = ok && any
 		return out
 	}
 	// The size limit: chunks first, packed; then the other items.
@@ -302,12 +308,14 @@ func (q *ftQueue) PushParts(e Entry, put func(Entry) Admitted) Admitted {
 			for _, j := range over {
 				q.rec.line("drop %s", q.rec.entry(frag([]int{j})))
 				out.Items[at[j]].QueueResult = QueueResult{Fate: Discarded, Cause: CauseOversize}
+				ok = false
 			}
 		}
 	}
 	for _, idx := range pack(rest, false) {
 		answer(frag(idx), idx)
 	}
+	out.RPCOK = ok && any
 	return out
 }
 
@@ -579,9 +587,35 @@ func TestForkTraceReplyInPart(t *testing.T) {
 	}
 }
 
-// peersAdmitted is why a batch's peer count is missing: PublishResult.PeersAdmitted is B0's, where
-// the recorded counts are checked.
-const peersAdmitted = "PublishResult.PeersAdmitted, B0's"
+// mergeScheduler yields, for each end in the order of its first add, one entry with every chunk
+// added for it, as the recorded binding's one RPC to a peer carried a batch's chunks.
+type mergeScheduler struct {
+	order []End
+	by    map[End]Entry
+}
+
+func (s *mergeScheduler) Add(end End, _ string, e Entry) {
+	if s.by == nil {
+		s.by = map[End]Entry{}
+	}
+	m, seen := s.by[end]
+	if !seen {
+		s.order = append(s.order, end)
+		m = Entry{ID: e.ID, Lane: e.Lane}
+	}
+	m.Items = append(m.Items, e.Items...)
+	s.by[end] = m
+}
+
+func (s *mergeScheduler) All() iter.Seq2[End, Entry] {
+	return func(yield func(End, Entry) bool) {
+		for _, end := range s.order {
+			if !yield(end, s.by[end]) {
+				return
+			}
+		}
+	}
+}
 
 // oneStep is why a pop can't come between a push and its recovery: the writer pushes a fragment
 // and recovers its refusal in one step under the peer lock. The recorded binding pushed, then owed
@@ -589,11 +623,10 @@ const peersAdmitted = "PublishResult.PeersAdmitted, B0's"
 // offer was owed, and here it comes after and takes the offer with the filler it pops.
 const oneStep = "a push and its recovery in one step under the peer lock"
 
-// slotDiffs are the frame-slot batch's differences: the batch's peer count, and the holding written
-// before the owed offer that rides on it (with_owed on the urgent entry), where the recorded
-// binding's frame put its IHAVE before its IDONTWANT.
+// slotDiffs are the frame-slot batch's differences: the holding written before the owed offer that
+// rides on it (with_owed on the urgent entry), where the recorded binding's frame put its IHAVE
+// before its IDONTWANT.
 var slotDiffs = []ftDiff{
-	{At: 6, Why: peersAdmitted},
 	{At: 10, With: []string{"written idontwant:1 ihave:1"}, Why: "an entry's items in order: the holding, then the owed offer riding on it"},
 }
 
@@ -612,9 +645,10 @@ func TestForkTracePushRecovery(t *testing.T) {
 		chunks int  // the chunks published
 		direct bool // the push alone, without Publish's holding
 		pop    bool // a writer pop and write right after the push
+		merge  bool // the batch's chunks to P in one entry, as the recorded binding's one RPC
 		diffs  []ftDiff
 	}{
-		{name: "push-refused", places: 4, chunks: 1, diffs: []ftDiff{{At: 7, Why: peersAdmitted}}},
+		{name: "push-refused", places: 4, chunks: 1},
 		{name: "push-refused-split", places: 4, chunks: 1, direct: true, diffs: []ftDiff{
 			{At: 5, Why: oneStep},
 		}},
@@ -627,14 +661,13 @@ func TestForkTracePushRecovery(t *testing.T) {
 		}},
 		{name: "batch-two-chunks", places: 4, free: 2, chunks: 2, diffs: []ftDiff{
 			{At: 4, With: []string{"admit msg:a", "drop msg:b"}, Why: oneChunkEntry},
-			{At: 5, Why: peersAdmitted},
 			{At: 6, With: []string{"owed answers [], offers [1]; occupancy 4 of 4"}, Why: oneChunkEntry + ": b, refused, is unpushed and owed as an offer"},
 			{At: 7, With: []string{"unpushed 1, offers owed 1"}, Why: oneChunkEntry + ": b, refused, is unpushed and owed as an offer"},
 			{At: 9, With: []string{"written idontwant:1 ihave:1"}, Why: "an entry's items in order: the holding, then the owed offer riding on it"},
 			{At: 12, With: []string{"written msg:a", "admit msg:b", "written msg:b"}, Why: oneChunkEntry + ": P asks for the offered b, and S answers"},
 			{At: 13, With: []string{"P holds 2 chunks; offers sent 1"}, Why: oneChunkEntry + ": the offer of b"},
 		}},
-		{name: "batch-two-chunks-frame-slots", places: 4, free: 2, chunks: 2, diffs: slotDiffs},
+		{name: "batch-two-chunks-frame-slots", places: 4, free: 2, chunks: 2, merge: true, diffs: slotDiffs},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			g := rigGroup(1)
@@ -654,7 +687,12 @@ func TestForkTracePushRecovery(t *testing.T) {
 				r.n.hold(shards[0])
 				r.n.push("P", shards[0])
 			} else {
-				r.n.Publish(r.now, PublishInput{Shards: shards})
+				in := PublishInput{Shards: shards}
+				if c.merge {
+					in.Scheduler = &mergeScheduler{}
+				}
+				res := r.n.Publish(r.now, in)
+				r.rec.line("batch admitted whole to %d peers", res.PeersAdmitted)
 			}
 			if c.pop {
 				b, ok := r.pop("P")

@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"cmp"
+	"iter"
 	"slices"
 	"time"
 )
@@ -520,18 +521,33 @@ func (n *Node[P]) armRetries(asks []AskItem) {
 	}
 }
 
-// PublishInput is what the node publishes: every chunk of one group, by index.
+// PublishInput is what the node publishes: every chunk of one group, by index. Scheduler, when set,
+// orders the pushes: the node adds each to it and sends what it yields, in its order.
 type PublishInput struct {
-	Shards []Chunk
+	Shards    []Chunk
+	Scheduler BatchScheduler
 }
 
-// PublishResult is a publish's outcome.
-type PublishResult struct{}
+// BatchScheduler orders a publication's pushes, as a binding's scheduler of its RPCs does. Add takes
+// each push SourcePlan chooses, in its order: an entry of one chunk for end, with the chunk's
+// id. All yields the entries to send, in the order to send them. It may merge a peer's entries into
+// one, and leave out what the peer no longer wants.
+type BatchScheduler interface {
+	Add(end End, id string, entry Entry)
+	All() iter.Seq2[End, Entry]
+}
+
+// PublishResult is a publish's outcome. PeersAdmitted is the peers at least one of whose entries
+// the writer admitted: by Admitted.RPCOK with a Scheduler, and by each push's receipt without one.
+type PublishResult struct {
+	PeersAdmitted int
+}
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
 // SourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
 // every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
-// its lead.
+// its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
+// first entry the scheduler yields for it.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
 	if len(in.Shards) == 0 || n.expired[in.Shards[0].Group] {
@@ -541,15 +557,16 @@ func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	if r == 0 {
 		r = n.cfg.RNode
 	}
-	n.publish(in.Shards, func(g GroupID) ([][]P, []SourceSend[P]) {
+	admitted := n.publish(in.Shards, func(g GroupID) ([][]P, []SourceSend[P]) {
 		count := uint32(len(in.Shards)) // lint:ignore uintcast -- a group's chunk count.
 		return SourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
-	}, nrSourcePlan)
-	return PublishResult{}
+	}, nrSourcePlan, in.Scheduler)
+	return PublishResult{PeersAdmitted: admitted}
 }
 
-// publish is Publish with the choice of whom each chunk goes to, and the rule that counts its pushes.
-func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceSend[P]), r nodeRule) {
+// publish is Publish with the choice of whom each chunk goes to, the rule that counts its pushes and
+// the scheduler, if any. It answers the peers that at least one entry was admitted to.
+func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceSend[P]), r nodeRule, sched BatchScheduler) int {
 	for _, c := range chunks {
 		n.hold(c)
 		n.remember(c)
@@ -560,33 +577,96 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 	g := chunks[0].Group
 	n.m.Published(n.env(), g)
 	targets, sends := plan(g)
+	var o *Origin[P]
 	if n.cfg.Paced {
-		o := &Origin[P]{}
+		o = &Origin[P]{}
 		n.origin[g] = o
 		for _, c := range chunks {
 			o.Plan(c.Index, targets[c.Index])
 		}
+	} else {
+		n.count(nrSourceHolding)
+		to := n.links
+		if n.mesh != nil {
+			to = n.mesh.Scope(g)
+		}
+		n.sendHolding(g, to)
+	}
+	if sched != nil {
 		for _, s := range sends {
+			n.count(r)
+			if end, up := n.ends[s.Peer]; up {
+				c := chunks[s.Index]
+				it := EntryItem{ID: n.item(), Msg: c, Marks: MarkPush | MarkOweOffer}
+				sched.Add(end, n.host.ChunkID(c), Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{it}})
+			}
+		}
+		return n.drain(g, o, sched)
+	}
+	var admitted []P
+	for _, s := range sends {
+		if o != nil {
 			if b, ok := o.Lead(s.Peer, s.Index); ok {
 				n.count(nrSourceLead)
 				all, done := OriginClaims(b, n.indexCount(g))
 				n.send(s.Peer, Have{Group: g, Bits: b, ClaimAll: all, Complete: done}, 0)
 			}
-			n.count(r)
-			n.push(s.Peer, chunks[s.Index])
 		}
-		return
-	}
-	n.count(nrSourceHolding)
-	to := n.links
-	if n.mesh != nil {
-		to = n.mesh.Scope(g)
-	}
-	n.sendHolding(g, to)
-	for _, s := range sends {
 		n.count(r)
-		n.push(s.Peer, chunks[s.Index])
+		if n.push(s.Peer, chunks[s.Index]) && !slices.Contains(admitted, s.Peer) {
+			admitted = append(admitted, s.Peer)
+		}
 	}
+	return len(admitted)
+}
+
+// drain sends what sched yields, in its order (the binding's scheduler of the publication's RPCs):
+// each entry's chunks are recorded as pushed when it goes to the writer, and unpushed where their
+// receipts say so, as push does. With o, Paced's origin, a peer's lead holding goes first in the
+// first entry yielded for it, naming the first chunk of it. It answers the peers that at least one
+// entry was admitted to (RPCOK).
+func (n *Node[P]) drain(g GroupID, o *Origin[P], sched BatchScheduler) int {
+	var admitted []P
+	for end, e := range sched.All() {
+		p, ok := n.endPeer[end]
+		if !ok {
+			continue // the link went meanwhile
+		}
+		first := e.chunkItem()
+		if first < 0 {
+			continue
+		}
+		if o != nil {
+			c, _ := e.Items[first].chunk()
+			if b, ok := o.Lead(p, c.Index); ok {
+				n.count(nrSourceLead)
+				all, done := OriginClaims(b, n.indexCount(g))
+				lead := EntryItem{ID: n.item(), Msg: Have{Group: g, Bits: b, ClaimAll: all, Complete: done}}
+				e.Items = append([]EntryItem{lead}, e.Items...)
+			}
+		}
+		var xs [][]Projection
+		for _, it := range e.Items {
+			if c, ok := it.chunk(); ok {
+				xs = append(xs, n.notePush(p, c))
+			}
+		}
+		a := n.w.Enqueue(end, e)
+		k := 0
+		for j, it := range e.Items {
+			if c, ok := it.chunk(); ok {
+				n.unpushRefused(p, c, xs[k], a.Items[j])
+				k++
+			}
+		}
+		if n.hooks.sent != nil {
+			n.hooks.sent(p, nil)
+		}
+		if a.RPCOK && !slices.Contains(admitted, p) {
+			admitted = append(admitted, p)
+		}
+	}
+	return len(admitted)
 }
 
 // BlockInstalled is the gate's opening for root (seacast-lite.md §4.2's on_block_installed):
@@ -852,8 +932,8 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 
 // push sends c to p as a push, recorded as pushed. A push the queue refuses or evicts is owed to p as an offer
 // (seacast.md §5.2's unpush): every push goes to a peer drawn from the relations or the source's
-// pool, the peers unpush owes, as they stand at the send.
-func (n *Node[P]) push(p P, c Chunk) {
+// pool, the peers unpush owes, as they stand at the send. It says whether the queue took it.
+func (n *Node[P]) push(p P, c Chunk) bool {
 	pr, cells := n.projector(c)
 	if !cells {
 		e, _ := n.pushed.Entry(p, c.Group)
@@ -862,7 +942,7 @@ func (n *Node[P]) push(p P, c Chunk) {
 		if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
 			e.Bits.Clear(c.Index) // not queued, and no copy queued: not pushed (§5.2's unpush)
 		}
-		return
+		return rec.Fate == Queued
 	}
 	xs := pr.Project(c) // note_push under every group c fills (R4)
 	for _, x := range xs {
@@ -870,11 +950,42 @@ func (n *Node[P]) push(p P, c Chunk) {
 		e.Bits.Set(x.Index)
 	}
 	rec := n.send(p, c, MarkPush|MarkOweOffer)
-	if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
-		for _, x := range xs {
-			if e := n.pushed.Of(p, x.Group); e != nil {
-				e.Bits.Clear(x.Index)
-			}
+	n.unpushRefused(p, c, xs, rec)
+	return rec.Fate == Queued
+}
+
+// notePush records c as pushed to p, under every group c fills with a projector (R4), and answers
+// the projections; nil without one.
+func (n *Node[P]) notePush(p P, c Chunk) []Projection {
+	pr, cells := n.projector(c)
+	if !cells {
+		e, _ := n.pushed.Entry(p, c.Group)
+		e.Bits.Set(c.Index)
+		return nil
+	}
+	xs := pr.Project(c)
+	for _, x := range xs {
+		e, _ := n.pushed.Entry(p, x.Group)
+		e.Bits.Set(x.Index)
+	}
+	return xs
+}
+
+// unpushRefused takes back notePush's record of c to p, under xs or c's own group without them,
+// when rec says no copy was queued (§5.2's unpush).
+func (n *Node[P]) unpushRefused(p P, c Chunk, xs []Projection, rec ItemReceipt) {
+	if rec.Fate != Discarded && rec.Recovery != RecoverUnpushed && rec.Recovery != RecoverOwedOffer {
+		return
+	}
+	if xs == nil {
+		if e := n.pushed.Of(p, c.Group); e != nil {
+			e.Bits.Clear(c.Index)
+		}
+		return
+	}
+	for _, x := range xs {
+		if e := n.pushed.Of(p, x.Group); e != nil {
+			e.Bits.Clear(x.Index)
 		}
 	}
 }
