@@ -66,6 +66,23 @@ type Config struct {
 	// neither pushed nor offered the chunk. OwnFirst: the source's pushes carry MarkOwn, which the
 	// writer sends first (seacast.md §4.12, own_chunk).
 	ForwardPerID, SenderInForward, OwnFirst bool
+	// AckByHolding: a later copy of an id is acknowledged where the node holds its index and the id
+	// neither waits nor was rejected, also where another id brought the index (an id ignored, or
+	// accepted once its index was held). OutstandingBeforeParked: an offered index with an ask of it
+	// open to the peer is passed over before the peer's park is read, so that it arms no last resort.
+	// JoinedByLink: on a host mesh every link counts as joined, its asks served and its offers and
+	// claims taken, as gossipsub takes them from any peer. PaceSkipHeld: a paced job whose every chunk
+	// the peer holds by its tick is passed over within the tick, and the next job goes.
+	AckByHolding, OutstandingBeforeParked, JoinedByLink, PaceSkipHeld bool
+	// OfferGroupsPerPeer is the most groups whose offers are kept per peer: a further group's offers
+	// are not kept until one of the peer's ages out (OfferTTL) or expires. Zero: no bound.
+	OfferGroupsPerPeer int
+	// OfferTTL is an offer's lifetime from the peer's last offer of its group (seacast-lite.md §8.1):
+	// at the heartbeat's BeatSweep the offers past it go, as drop_offer, and the retry runs for each
+	// chunk whose ask or promise went with them; the tries and the last resorts' counts go OfferTTL
+	// after they were made, a chunk's time asked once its window has run, and the parks that ended.
+	// The announcers leave out a peer whose offers of the group are past it. Zero: none of this.
+	OfferTTL time.Duration
 	// LiveWindow is the live window's width in slots (seacast.md §4.2), with the slots the types give
 	// (Slotted) and the node's current slot (AdvanceSlot); zero: no window.
 	LiveWindow uint64

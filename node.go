@@ -40,7 +40,9 @@ type Node[P cmp.Ordered] struct {
 	// outstanding. It is made with room for more than 8: below that Go allocates its first group at
 	// the first insert, in a frame. recs is the receipts of the node's last enqueue of asks.
 	queued map[askKey[P]]ItemID
-	recs   []ItemReceipt
+	// lastOffer is each peer's last offer of a group, with OfferTTL or OfferGroupsPerPeer.
+	lastOffer map[P]map[GroupID]time.Time
+	recs      []ItemReceipt
 	// ihave and heldBack are this heartbeat's IHAVE counts per peer and the asks they held back;
 	// beat says whether the next heartbeat is armed.
 	ihave    *IHaveLimits[P]
@@ -308,6 +310,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	}
 	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: n.offers, Asks: n.asks,
 		LastResorts: n.lastResorts, Promises: n.promises, IHave: n.ihave, Ties: n.ties}, p)
+	delete(n.lastOffer, p)
 	n.probesClose(p)
 	n.claimantClose(p)
 	n.rel.Close(p)
@@ -1084,6 +1087,10 @@ func (n *Node[P]) joined(p P, t TypeID) bool {
 		return n.rel.Joined(p, t) && n.w.Joined(n.ends[p], t)
 	}
 	if n.mesh != nil {
+		if n.cfg.JoinedByLink {
+			_, linked := n.ends[p]
+			return linked
+		}
 		for _, j := range n.subs[p] {
 			if j.ObjectType == t {
 				return true
@@ -1159,8 +1166,8 @@ func (n *Node[P]) claim(g GroupID, i uint32) bool {
 // id seen and not stored is one rejected, or an accepted copy the node did not store: a second id of
 // an index it holds, or a chunk of a group it dropped.
 type idRec struct {
-	group  GroupID
-	stored bool
+	group            GroupID
+	stored, rejected bool
 }
 
 // isSeen and markSeen are the seen cache: the host's where it keeps one, and the node's own record
@@ -1180,6 +1187,24 @@ func (n *Node[P]) markSeen(g GroupID, mid string) {
 	if n.seen != nil {
 		n.seen.MarkSeen(mid)
 	}
+}
+
+// markRejected records mid, an id of a chunk of g, as seen and rejected.
+func (n *Node[P]) markRejected(g GroupID, mid string) {
+	n.markSeen(g, mid)
+	r := n.ids[mid]
+	r.rejected = true
+	n.ids[mid] = r
+}
+
+// ackable says whether a later copy of mid may be acknowledged: its id was stored, or with
+// AckByHolding it was not rejected.
+func (n *Node[P]) ackable(mid string) bool {
+	r := n.ids[mid]
+	if n.cfg.AckByHolding {
+		return !r.rejected
+	}
+	return r.stored
 }
 
 // objectType is g's type; ok is false for a type the node doesn't run.
@@ -1381,6 +1406,6 @@ func (n *Node[P]) armPace() {
 func (n *Node[P]) paceTick() {
 	n.count(nrPace)
 	n.ticking = false
-	OnPaceTick(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
+	n.paceOne()
 	n.armPace()
 }

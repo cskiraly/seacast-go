@@ -313,7 +313,7 @@ func (n *Node[P]) FinishGate(now time.Time, tok GateToken) {
 // copy of its probed cell once the first copy is delivered (keepProbeCopy).
 func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 	n.now = now
-	if n.pending.Has(a.ID) || !n.ids[a.ID].stored || !n.mine.Held(c.Group, c.Index) {
+	if n.pending.Has(a.ID) || !n.ackable(a.ID) || !n.mine.Held(c.Group, c.Index) {
 		if !n.pending.Has(a.ID) && !n.isSeen(a.ID) {
 			n.keepProbeCopy(a.Peer, c, a.ID)
 		}
@@ -348,7 +348,7 @@ func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerd
 	n.now = now
 	switch v {
 	case ObservedReject:
-		n.markSeen(c.Group, a.ID)
+		n.markRejected(c.Group, a.ID)
 		n.count(nrRejected)
 	case ObservedIgnore:
 		n.count(nrIgnored)
@@ -421,6 +421,12 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	}
 	DropGroup(nodeDropEnv{n.w}, &n.history, &n.pace, g)
 	n.offers.ForgetGroup(g)
+	for p, byGroup := range n.lastOffer {
+		delete(byGroup, g)
+		if len(byGroup) == 0 {
+			delete(n.lastOffer, p)
+		}
+	}
 	n.asks.ForgetGroup(g)
 	n.lastResorts.ForgetGroup(g)
 	n.promises.ForgetGroup(g)

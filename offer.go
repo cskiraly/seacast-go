@@ -213,6 +213,8 @@ func OfferCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 	if !env.Admitted(p, g) || env.Deferred(p, m) {
 		return nil
 	}
+	o, ok := env.(outstandingFirst)
+	first := ok && o.outstandingFirst()
 	var cands []uint32
 	for _, i := range m.Bits.Indices() {
 		if !env.Wants(g, i) || env.Holds(g, i) {
@@ -220,6 +222,9 @@ func OfferCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 		}
 		env.AddOffer(p, g, i)
 		if env.Gated(g, i) || env.Tied(p, g, i) {
+			continue
+		}
+		if first && env.Outstanding(p, g, i) {
 			continue
 		}
 		if env.Parked(p, g) {
@@ -232,6 +237,12 @@ func OfferCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 		cands = append(cands, i)
 	}
 	return cands
+}
+
+// outstandingFirst is an OfferEnv that passes over an index with an ask of it open to the peer
+// before it reads the peer's park, so that such an index arms no last resort.
+type outstandingFirst interface {
+	outstandingFirst() bool
 }
 
 // drawOrder puts xs in the random order on_offer takes its candidates in, drawn from r.

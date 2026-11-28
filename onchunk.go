@@ -94,6 +94,11 @@ type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
+// rejectIn is a ChunkEnv that records a rejected id as such, beside its record of it as seen.
+type rejectIn interface {
+	markRejectedIn(g GroupID, mid string)
+}
+
 // everyID is a ChunkEnv that forwards a copy accepted under a new id also where its chunk was held
 // before: OnValidated then acts on every axis the copy projects into, not only the new ones.
 type everyID interface {
@@ -155,6 +160,9 @@ func OnValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 		env.MarkSeen(mid)
 	}
 	if v == VerdictReject {
+		if r, ok := env.(rejectIn); ok {
+			r.markRejectedIn(c.Group, mid)
+		}
 		env.Fault(p, FaultChunkRejected)
 		return
 	}

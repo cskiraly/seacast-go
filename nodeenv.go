@@ -125,13 +125,14 @@ func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32) {}
 func (e nodeChunkEnv[P]) ServeWaitingProbe(g GroupID, i uint32) {
 	e.n.serveKeptProbes(g, i)
 }
-func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool   { return e.n.claim(g, i) }
-func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)        { e.n.m.CheckCompletion(e.n.env(), g) }
-func (e nodeChunkEnv[P]) Scope(g GroupID) []P              { return e.n.scope(g) }
-func (e nodeChunkEnv[P]) MarkSeen(string)                  { panic("seacast: the node marks an id with its group") }
-func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string) { e.n.markSeen(g, mid) }
-func (e nodeChunkEnv[P]) forwardEveryID() bool             { return e.n.cfg.ForwardPerID }
-func (e nodeChunkEnv[P]) Duty(g GroupID) Duty              { return e.n.dutyFor(g.Type()) }
+func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool       { return e.n.claim(g, i) }
+func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)            { e.n.m.CheckCompletion(e.n.env(), g) }
+func (e nodeChunkEnv[P]) Scope(g GroupID) []P                  { return e.n.scope(g) }
+func (e nodeChunkEnv[P]) MarkSeen(string)                      { panic("seacast: the node marks an id with its group") }
+func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string)     { e.n.markSeen(g, mid) }
+func (e nodeChunkEnv[P]) forwardEveryID() bool                 { return e.n.cfg.ForwardPerID }
+func (e nodeChunkEnv[P]) markRejectedIn(g GroupID, mid string) { e.n.markRejected(g, mid) }
+func (e nodeChunkEnv[P]) Duty(g GroupID) Duty                  { return e.n.dutyFor(g.Type()) }
 
 // ProbeAnswer is probe_answer: p's copy of chunk i of g, accepted or a duplicate (probeAnswer).
 func (e nodeChunkEnv[P]) ProbeAnswer(g GroupID, i uint32, p P) { e.n.probeAnswer(g, i, p) }
@@ -366,7 +367,7 @@ func (e nodeReleaseEnv[P]) IndexCount(g GroupID) (uint32, bool) {
 }
 func (e nodeReleaseEnv[P]) Joined(p P, g GroupID) bool        { return e.n.joined(p, g.Type()) }
 func (e nodeReleaseEnv[P]) Holds(g GroupID, i uint32) bool    { return e.n.mine.Held(g, i) }
-func (e nodeReleaseEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.offers.Add(p, g, i) }
+func (e nodeReleaseEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.addOffer(p, g, i) }
 func (e nodeReleaseEnv[P]) Authenticable(g GroupID) bool      { return e.n.authenticable(g) }
 func (e nodeReleaseEnv[P]) RetryOffer(g GroupID, i uint32)    { e.n.retry(g, i) }
 func (e nodeReleaseEnv[P]) ClearAskedParked(g GroupID, i uint32, p P) {
@@ -463,7 +464,8 @@ type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeOfferEnv[P]) Expired(g GroupID) bool         { return e.n.isExpired(g) }
 func (e nodeOfferEnv[P]) IndexCount(g GroupID) int       { return e.n.indexCount(g) }
-func (e nodeOfferEnv[P]) Admitted(P, GroupID) bool       { return true }
+func (e nodeOfferEnv[P]) Admitted(p P, g GroupID) bool   { return e.n.offerAdmitted(p, g) }
+func (e nodeOfferEnv[P]) outstandingFirst() bool         { return e.n.cfg.OutstandingBeforeParked }
 func (e nodeOfferEnv[P]) Deferred(P, Have) bool          { return false }
 func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool     { return true }
 func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
@@ -488,7 +490,7 @@ func (e nodeOfferEnv[P]) OverLimits(p P) bool {
 }
 func (e nodeOfferEnv[P]) Asked(p P)                         { e.n.ihave.Ask(p) }
 func (e nodeOfferEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
-func (e nodeOfferEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.offers.Add(p, g, i) }
+func (e nodeOfferEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.addOffer(p, g, i) }
 func (e nodeOfferEnv[P]) LastResort(g GroupID, i uint32)    { e.n.lastResort(g, i) }
 func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i) }
 
@@ -505,7 +507,9 @@ func (e nodeRetryEnv[P]) Announcers(g GroupID, i uint32) []P {
 	if r, ok := e.n.draws.(AnnouncerRanker[P]); ok {
 		rank = func(p P) uint64 { return r.AnnouncerRank(g, i, p) }
 	}
-	return e.n.offers.Announcers(g, i, e.n.links, rank)
+	return slices.DeleteFunc(e.n.offers.Announcers(g, i, e.n.links, rank), func(p P) bool {
+		return e.n.offerLapsed(p, g) // its offers of g past OfferTTL, not swept yet
+	})
 }
 func (e nodeRetryEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }

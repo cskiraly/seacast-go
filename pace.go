@@ -81,6 +81,42 @@ func OnPaceTick[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers PeerHoldin
 	return ok
 }
 
+// OnPaceTickSkipHeld is OnPaceTick where a job whose every chunk the peer holds by the tick is passed
+// over within the tick, and the next job goes instead. It says whether a job went.
+func OnPaceTickSkipHeld[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers PeerHoldings[P], pushed Pushes[P],
+	now time.Time, heartbeat time.Duration) bool {
+	for {
+		j, ok := pq.Next(now, heartbeat, env.Connected)
+		if !ok {
+			return false
+		}
+		if holdsAll(peers, j.Peer, j.IDs) {
+			continue
+		}
+		SendGossip(env, peers, pushed, j.Peer, j.IDs)
+		return true
+	}
+}
+
+// holdsAll says whether p's holdings name every chunk of ids.
+func holdsAll[P comparable](peers PeerHoldings[P], p P, ids []GroupBits) bool {
+	for _, gb := range ids {
+		h := peers.Of(p, gb.Group)
+		if h == nil {
+			return false
+		}
+		if h.Complete {
+			continue
+		}
+		for _, i := range gb.Bits.Indices() {
+			if !h.Bits.Has(i) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // PaceHeartbeat is on_heartbeat's gossip, paced: as HeartbeatGossip, but each peer drawn gets a job
 // queued at now with the history's chunks, for the ticks to offer, and the heartbeat itself offers
 // nothing.

@@ -18,6 +18,8 @@ const (
 	// The node's holding of a group at zero expires the group (Expire); a peer's holding at zero
 	// leaves the writer's copy of it, so that a later holding names its indices anew.
 	BeatAge
+	// BeatSweep: the offers past OfferTTL go, with the tries, last resorts and parks past theirs.
+	BeatSweep
 	// BeatGossip: the heartbeat's gossip, paced or not.
 	BeatGossip
 	// BeatPace: one tick of the paced gossip.
@@ -37,12 +39,124 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 		}
 	case BeatAge:
 		n.age()
+	case BeatSweep:
+		n.sweep()
 	case BeatGossip:
 		n.gossip()
 	case BeatPace:
 		n.count(nrPace)
-		OnPaceTick(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
+		n.paceOne()
 	}
+}
+
+// paceOne is one pace tick: OnPaceTick, or with PaceSkipHeld OnPaceTickSkipHeld.
+func (n *Node[P]) paceOne() bool {
+	if n.cfg.PaceSkipHeld {
+		return OnPaceTickSkipHeld(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
+	}
+	return OnPaceTick(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
+}
+
+// sweep is BeatSweep, with OfferTTL: each peer's offers of a group past OfferTTL since its last offer
+// of it go, as drop_offer, in the peers' and the groups' order; the tries, last-resort counts, times
+// asked and parks age; and the retry runs for each chunk not held whose ask or promise went.
+func (n *Node[P]) sweep() {
+	ttl := n.cfg.OfferTTL
+	if ttl <= 0 {
+		return
+	}
+	var retry []chunkKey
+	peers := make([]P, 0, len(n.lastOffer))
+	for p := range n.lastOffer {
+		peers = append(peers, p)
+	}
+	slices.Sort(peers)
+	for _, p := range peers {
+		byGroup := n.lastOffer[p]
+		for _, g := range sortedKeys(byGroup) {
+			if n.now.Sub(byGroup[g]) < ttl {
+				continue
+			}
+			delete(byGroup, g)
+			for _, i := range n.offers.Indices(p, g) {
+				if n.dropAgedOffer(p, g, i) {
+					retry = append(retry, chunkKey{g, i})
+				}
+			}
+		}
+		if len(byGroup) == 0 {
+			delete(n.lastOffer, p)
+		}
+	}
+	n.asks.Sweep(n.now, n.cfg.Window, ttl)
+	n.lastResorts.Sweep(n.now, ttl)
+	n.promises.Sweep(n.now)
+	for _, k := range retry {
+		if !n.mine.Held(k.g, k.i) {
+			n.retry(k.g, k.i)
+		}
+	}
+}
+
+// dropAgedOffer is drop_offer for p's offer of chunk i of g, past OfferTTL: the offer goes, an ask of
+// the chunk still queued to p leaves its queue, and p's promise of it closes. It says whether an ask
+// or a promise went.
+func (n *Node[P]) dropAgedOffer(p P, g GroupID, i uint32) bool {
+	n.offers.Drop(p, g, i)
+	open := false
+	k := askKey[P]{chunkKey{g, i}, p}
+	if _, queued := n.queued[k]; queued {
+		delete(n.queued, k)
+		if end, ok := n.ends[p]; ok {
+			n.w.dropTiedAsks(end, g, i)
+		}
+		open = true
+	}
+	if n.promises.Promised(p, g, i) {
+		n.promises.CloseFrom(g, i, p)
+		open = true
+	}
+	return open
+}
+
+// addOffer is add_offer with the offers' bound and lifetime: p's offer of chunk i of g renews its
+// offers of g (OfferTTL).
+func (n *Node[P]) addOffer(p P, g GroupID, i uint32) {
+	if i >= MaxPlainChunks {
+		return
+	}
+	if n.cfg.OfferTTL > 0 || n.cfg.OfferGroupsPerPeer > 0 {
+		if n.lastOffer == nil {
+			n.lastOffer = map[P]map[GroupID]time.Time{}
+		}
+		byGroup := n.lastOffer[p]
+		if byGroup == nil {
+			byGroup = map[GroupID]time.Time{}
+			n.lastOffer[p] = byGroup
+		}
+		byGroup[g] = n.now
+	}
+	n.offers.Add(p, g, i)
+}
+
+// offerAdmitted says whether p's offers of g are kept: with OfferGroupsPerPeer, p's offers name g
+// already or fewer groups than the bound.
+func (n *Node[P]) offerAdmitted(p P, g GroupID) bool {
+	if n.cfg.OfferGroupsPerPeer <= 0 {
+		return true
+	}
+	byGroup := n.lastOffer[p]
+	_, known := byGroup[g]
+	return known || len(byGroup) < n.cfg.OfferGroupsPerPeer
+}
+
+// offerLapsed says whether p's offers of g are past OfferTTL, not swept yet.
+func (n *Node[P]) offerLapsed(p P, g GroupID) bool {
+	if n.cfg.OfferTTL <= 0 {
+		return false
+	}
+	at, ok := n.lastOffer[p][g]
+	return ok && n.now.Sub(at) >= n.cfg.OfferTTL
 }
 
 // gossip is the heartbeat's gossip, with Gossip: HeartbeatGossip, or with PacedGossip
