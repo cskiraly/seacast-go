@@ -106,10 +106,12 @@ type Node[P cmp.Ordered] struct {
 	lives   map[GroupID]uint64
 	op      uint64
 	// kept is the attempts of the copies Admit kept for their gate, by id; gates is the openings
-	// whose kept copies the host resumes, until FinishGate, numbered by gateSeq.
+	// whose kept copies the host resumes, until FinishGate, numbered by gateSeq. met is the groups
+	// whose closed gate something met: a copy deferred, or an offer held back (GroupKnown).
 	kept    map[string]Attempt[P]
 	gates   map[uint64]gateOpening
 	gateSeq uint64
+	met     map[GroupID]bool
 	// now is the time of the event the node is in.
 	now time.Time
 	// hooks are a test's views into the node's work.
@@ -529,12 +531,16 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 }
 
 // BlockInstalled is the gate's opening for root (seacast-lite.md §4.2's on_block_installed):
-// committed is the group the root commits, and every group under the root is released. The copies
-// Frame kept resume level 1 at once; those of the host's pipeline come back to the host (GateWork).
+// committed is the group the root commits, and every group under the root is released. The node
+// files a copy that waits, and its sender's tie, under the group's key (nodeTieEnv), as the
+// gossipsub binding does, where seacast-lite.md files them under the block's root: so root is the
+// committed group's key. The copies Frame kept resume level 1 at once; those of the host's pipeline
+// come back to the host (GateWork).
 func (n *Node[P]) BlockInstalled(now time.Time, root [32]byte, committed GroupID) GateWork[P] {
 	n.now = now
 	n.count(nrGate)
 	commits := func(g GroupID) bool { return g == committed }
+	delete(n.met, committed)
 	return n.openGate(root, commits, func(GroupID) bool { return true }, []GroupID{committed})
 }
 

@@ -218,6 +218,7 @@ func (e nodeChunkEnv[P]) Tie(p P, c Chunk) {
 // Where level 1 answers otherwise now, the gate opened meanwhile, and c goes on through on_validated.
 func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
 	e.n.count(nrDefer)
+	e.n.meetGate(c.Group)
 	mid := e.n.host.ChunkID(c)
 	lim := Limits{PendingPerPeer: e.n.cfg.PendingPerPeer}
 	if v, again := e.n.pending.Defer(nodeDeferEnv[P]{nodeTieEnv[P](e)}, &e.n.ties, p, c, mid, lim); again {
@@ -404,7 +405,14 @@ func (e nodeOfferEnv[P]) Deferred(P, Have) bool          { return false }
 func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool     { return true }
 func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
 func (e nodeOfferEnv[P]) Gated(g GroupID, _ uint32) bool {
-	return e.n.stopPull(g) || !e.n.authenticable(g)
+	if e.n.stopPull(g) {
+		return true
+	}
+	if !e.n.authenticable(g) {
+		e.n.meetGate(g) // an offer held back: the gate's opening asks for it
+		return true
+	}
+	return false
 }
 func (e nodeOfferEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
 func (e nodeOfferEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }

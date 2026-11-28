@@ -49,3 +49,93 @@ func TestNodeOpenDropsBeyond(t *testing.T) {
 		t.Errorf("written to p: %q, want no ask of chunk 5", w)
 	}
 }
+
+// TestNodeGateRetriesTiedGroup: p pushes chunks 0 and 1 of g while g's gate is shut. The node keeps
+// chunk 0, and with its store for p full it ties p for chunk 1 without keeping it, so g has no
+// offer. When g's shape is known, the release turns p's tie into an offer, and the node asks p for
+// chunk 1: the ledger of every group the opening releases is retried (on_header_validated).
+func TestNodeGateRetriesTiedGroup(t *testing.T) {
+	cfg := askRigCfg()
+	cfg.PendingPerPeer = 1
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p")
+	r.gateShut = true
+	g := rigGroup(1)
+	r.n.Known(r.now, g)
+	c0, c1 := rigChunk(g, 0), rigChunk(g, 1)
+	if adm, _ := r.n.Admit(r.now, r.n.ends["p"], c0, r.ChunkID(c0)); adm != AdmitKept {
+		t.Fatalf("chunk 0 with its gate shut: %v, want kept", adm)
+	}
+	r.n.Admit(r.now, r.n.ends["p"], c1, r.ChunkID(c1))
+	if r.n.pending.Has(r.ChunkID(c1)) || !r.n.ties.Tied("p", g, 1) || r.n.offers.Offered("p", g, 1) {
+		t.Fatalf("chunk 1: kept %v, tied %v, offered %v; want tied only", r.n.pending.Has(r.ChunkID(c1)),
+			r.n.ties.Tied("p", g, 1), r.n.offers.Offered("p", g, 1))
+	}
+	r.gateShut = false
+	work := r.n.GroupKnown(r.now, g)
+	for _, k := range work.Copies {
+		if r.n.PreDeliver(r.now, k.Attempt, k.Chunk) {
+			r.n.Delivered(r.now, k.Attempt, k.Chunk)
+		}
+	}
+	r.n.FinishGate(r.now, work.Token)
+	w := r.drain("p", map[GroupID]string{g: "g"})
+	if !slices.Contains(w, "ask:g/1") {
+		t.Errorf("written to p: %q, want the ask of chunk 1", w)
+	}
+}
+
+// TestNodeHeaderDropsBeyond: p offers chunks 1 and 5 of a column g while g's header is unknown, so
+// its count is too, and the node holds both offers back. The header gives g 4 cells: at its
+// validation, the offer of chunk 5 goes before the gate opens (drop_beyond, as the gossipsub
+// binding runs it first), and the node asks p for chunk 1 only.
+func TestNodeHeaderDropsBeyond(t *testing.T) {
+	cfg := askRigCfg()
+	cfg.Duty, cfg.ForkDigest = DutyForward, [4]byte{1, 2, 3, 4}
+	cfg.RelationParams = RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p")
+	r.n.cfg.Relations = true
+	r.count, r.types, r.gateShut = 0, []TypeID{TypeColumn}, true
+	r.frame("p", Join{ObjectType: TypeColumn, ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward,
+		Colours: 1})
+	r.drain("p", nil)
+	root := [32]byte{1}
+	g := NewGroupID(TypeColumn, root, 0)
+	names := map[GroupID]string{g: "g"}
+	r.frame("p", Have{Group: g, Bits: bitsOf(1, 5), Offer: true})
+	if w := r.drain("p", names); len(w) != 0 {
+		t.Fatalf("written to p with g's gate shut: %q, want nothing", w)
+	}
+	if !r.n.offers.Offered("p", g, 1) || !r.n.offers.Offered("p", g, 5) {
+		t.Fatal("p's offers of chunks 1 and 5 are not recorded")
+	}
+	r.count, r.gateShut = 4, false
+	r.n.FinishGate(r.now, r.n.HeaderValidated(r.now, root).Token)
+	if w := r.drain("p", names); !slices.Equal(w, []string{"ask:g/1"}) {
+		t.Errorf("written to p at the header: %q, want the ask of chunk 1 only", w)
+	}
+	if r.n.offers.Offered("p", g, 5) {
+		t.Error("p's offer of chunk 5, beyond g's count, is still recorded")
+	}
+}
+
+// TestNodeGroupKnownNothingMet: p offers chunks 0 and 1 of g, whose gate is open, in one frame. The
+// frame's IHAVE allowance takes the ask of chunk 0 and holds chunk 1's back. Then g's shape is
+// known: nothing met its gate shut, so nothing opens and no ledger is retried. The ask of chunk 1
+// waits for the heartbeat, as in the gossipsub binding.
+func TestNodeGroupKnownNothingMet(t *testing.T) {
+	cfg := Config{AskOnOffer: true, IHaveLimits: true, MaxIHaveMessages: 10, MaxIHaveLength: 1,
+		Window: 200 * time.Millisecond, Heartbeat: 700 * time.Millisecond}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p")
+	g := rigGroup(1)
+	names := map[GroupID]string{g: "g"}
+	r.frame("p", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+	if w := r.drain("p", names); len(w) != 1 {
+		t.Fatalf("written to p for the offer: %q, want one ask", w)
+	}
+	if work := r.n.GroupKnown(r.now, g); len(work.Copies) != 0 || work.Token != (GateToken{}) {
+		t.Fatalf("GroupKnown on a gate nothing met: %+v, want no work", work)
+	}
+	if w := r.drain("p", names); len(w) != 0 {
+		t.Errorf("written to p at GroupKnown: %q, want nothing before the heartbeat", w)
+	}
+}

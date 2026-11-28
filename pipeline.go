@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"cmp"
+	"slices"
 	"time"
 )
 
@@ -122,6 +123,7 @@ func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 	if !validated && n.isSeen(id) {
 		return AdmitContinue // on_chunk's seen comes first: the host's seen check takes it
 	}
+	n.meetGate(c.Group)
 	kept := n.pending.Of(p)
 	lim := Limits{PendingPerPeer: n.cfg.PendingPerPeer}
 	if _, again := n.pending.Defer(nodeAdmitEnv[P]{nodeTieEnv[P]{n}}, &n.ties, p, c, id, lim); again {
@@ -204,25 +206,59 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 }
 
 // HeaderValidated is on_header_validated for root (seacast.md §4.2): the gates of root's cell
-// groups open, those the registry now finds authenticable, and the header commits each of them. The
-// kept copies go as at BlockInstalled; the groups whose ledger is retried are root's offered ones.
+// groups open, those the registry now finds authenticable, and the header commits each of them.
+// First, what named an index beyond a group's count goes (drop_beyond), as the gossipsub binding
+// does before it opens the gates. The kept copies go as at BlockInstalled; the groups whose ledger
+// is retried are root's offered or tied ones, whose ties the release turns into offers.
 func (n *Node[P]) HeaderValidated(now time.Time, root [32]byte) GateWork[P] {
 	n.now = now
 	n.count(nrGate)
 	gate := func(g GroupID) bool { return g.Type() != TypePayload && g.Key() == root && n.authenticable(g) }
-	return n.openGate(root, gate, gate, n.offers.Groups(gate))
+	groups := n.gateGroups(root, gate)
+	for _, g := range groups {
+		n.dropBeyond(g)
+		delete(n.met, g)
+	}
+	return n.openGate(root, gate, gate, groups)
 }
 
 // GroupKnown is g's shape known: its type learned g's index count and threshold, and answers them
 // from now on (as the gossipsub binding's payload type notes a group's shape before it tells its
-// router). What named an index of g the count has not goes (drop_beyond), and then g's gate opens,
-// as at on_header_validated for g alone: its kept copies go back in GateWork.
+// router). What named an index of g the count has not goes (drop_beyond). Then, if something met
+// g's gate closed, the gate opens, as at on_header_validated for g alone: its kept copies go back in
+// GateWork. A gate nothing met opens nothing and retries no ledger, as in the gossipsub binding: a
+// type whose gate never closed tells the node the count, not an opening.
 func (n *Node[P]) GroupKnown(now time.Time, g GroupID) GateWork[P] {
 	n.now = now
 	n.dropBeyond(g)
+	if !n.met[g] {
+		return GateWork[P]{}
+	}
+	delete(n.met, g)
 	n.count(nrGate)
 	gate := func(x GroupID) bool { return x == g && n.authenticable(x) }
-	return n.openGate(g.Key(), gate, gate, n.offers.Groups(gate))
+	return n.openGate(g.Key(), gate, gate, n.gateGroups(g.Key(), gate))
+}
+
+// gateGroups is the groups whose ledger a gate's opening retries: those offered, and those tied
+// under root, whose ties the release turns into offers.
+func (n *Node[P]) gateGroups(root [32]byte, gate func(GroupID) bool) []GroupID {
+	gs := n.offers.Groups(gate)
+	for _, g := range n.ties.Groups(root, gate) {
+		if !slices.Contains(gs, g) {
+			gs = append(gs, g)
+		}
+	}
+	slices.Sort(gs)
+	return gs
+}
+
+// meetGate records that something met g's closed gate, so that its opening has work to do.
+func (n *Node[P]) meetGate(g GroupID) {
+	if n.met == nil {
+		n.met = map[GroupID]bool{}
+	}
+	n.met[g] = true
 }
 
 // FinishGate ends the opening tok names, once the host resumed its kept copies: the ties release,
@@ -350,6 +386,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	}
 	delete(n.open, g)
 	delete(n.origin, g)
+	delete(n.met, g)
 }
 
 // groupToken is g's lifetime as it stands.

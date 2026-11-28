@@ -291,6 +291,21 @@ func (t *Ties[P]) ForgetRoot(root [32]byte) {
 	delete(t.tied, root)
 }
 
+// Groups is the groups tied under root that in selects, in order: those a release of root's gate
+// may make offers of.
+func (t *Ties[P]) Groups(root [32]byte, in func(GroupID) bool) []GroupID {
+	var gs []GroupID
+	for _, held := range t.tied[root] {
+		for g := range held {
+			if in(g) && !slices.Contains(gs, g) {
+				gs = append(gs, g)
+			}
+		}
+	}
+	slices.Sort(gs)
+	return gs
+}
+
 // Pairs is the number of (root, peer) pairs with a tie.
 func (t *Ties[P]) Pairs() int {
 	n := 0
