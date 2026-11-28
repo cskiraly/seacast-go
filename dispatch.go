@@ -1046,15 +1046,16 @@ func (w *Writer) Poll(q QueueRef) (Batch, bool, error) {
 }
 
 // hold keeps g, a room's grant from a wait, for q's next normal selection; if q is no longer its
-// end's queue, g goes back and hold says false.
+// end's queue, g goes back and hold says false. A grant beyond the one held goes back too.
 func (w *Writer) hold(we *writerEnd, q QueueRef, g Grant) bool {
 	we.mu.Lock()
-	cur := we.ref == q && we.q != nil && we.grant == nil
-	if cur {
+	cur := we.ref == q && we.q != nil
+	keep := cur && we.grant == nil
+	if keep {
 		we.grant = g
 	}
 	we.mu.Unlock()
-	if !cur {
+	if !keep {
 		w.giveBack(q, g)
 	}
 	return cur
