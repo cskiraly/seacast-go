@@ -308,6 +308,10 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 		return
 	}
 	end := n.ends[p]
+	if n.w.whole(end) {
+		n.respondWhole(p, end, asks, answers)
+		return
+	}
 	// ctl is the asks' items, with a place first for the answer they ride on; held is the asks
 	// they point to. One ask takes one allocation for both.
 	var ctl []EntryItem
@@ -340,6 +344,26 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 			n.w.enqueueOne(end, n.entry(), LaneNormal, it)
 		}
 	}
+	if n.hooks.sent != nil {
+		n.hooks.sent(p, held)
+	}
+	n.armRetries(asks)
+}
+
+// respondWhole is respond as one logical entry, the answers first and the asks after them, for a
+// queue that splits its own fragments (seacast.md §4's one reply), or for no queue.
+func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk) {
+	held := append([]AskItem(nil), asks...)
+	items := make([]EntryItem, 0, len(answers)+len(held))
+	for _, c := range answers {
+		e, _ := n.pushed.Entry(p, c.Group)
+		e.Bits.Set(c.Index)
+		items = append(items, EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited})
+	}
+	for k := range held {
+		items = append(items, EntryItem{ID: held[k].Item, Ask: &held[k]})
+	}
+	n.w.Enqueue(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
 	if n.hooks.sent != nil {
 		n.hooks.sent(p, held)
 	}
@@ -524,10 +548,13 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 }
 
 // push is a push of c to p, recorded as pushed.
+// push sends c to p as a push. A push the queue refuses or evicts is owed to p as an offer
+// (seacast.md §5.2's unpush): every push goes to a peer drawn from the relations or the source's
+// pool, the peers unpush owes, as they stand at the send.
 func (n *Node[P]) push(p P, c Chunk) {
 	e, _ := n.pushed.Entry(p, c.Group)
 	e.Bits.Set(c.Index)
-	n.send(p, c, MarkPush)
+	n.send(p, c, MarkPush|MarkOweOffer)
 }
 
 // --- The node's state ---

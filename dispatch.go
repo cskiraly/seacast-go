@@ -3,6 +3,7 @@ package seacast
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -35,6 +36,21 @@ type Writer struct {
 	// newly is the node side's scratch for the indices a holding newly names: only the node's
 	// goroutine calls notePeerHas.
 	newly []uint32
+	hooks writerHooks
+}
+
+// writerHooks are the tests' view of what the writer discards with no queue to put it on.
+type writerHooks struct {
+	discarded func(end End, e Entry)
+}
+
+// FragmentPusher is an optional Queue that splits a logical entry into its physical fragments
+// itself: a size limit, one frame per slot, a loss it injects. Enqueue hands it the whole entry, on
+// the producer's goroutine and outside the peer lock. put pushes one fragment under the peer lock,
+// recovers what the queue refuses as Enqueue does, and answers the fragment's items in order.
+// PushParts answers every item of e in e's order, with its cause for each item it drops itself.
+type FragmentPusher interface {
+	PushParts(e Entry, put func(Entry) Admitted) Admitted
 }
 
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
@@ -285,18 +301,16 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 		out.Items[k].Item = it.ID
 	}
 	if we == nil {
-		for k := range out.Items {
-			out.Items[k].QueueResult = QueueResult{Fate: Discarded, Cause: CauseMissingQueue}
-		}
-		return out
+		return w.discard(end, e, out)
 	}
 	we.mu.Lock()
 	if we.q == nil {
 		we.mu.Unlock()
-		for k := range out.Items {
-			out.Items[k].QueueResult = QueueResult{Fate: Discarded, Cause: CauseMissingQueue}
-		}
-		return out
+		return w.discard(end, e, out)
+	}
+	if fp, ok := we.q.(FragmentPusher); ok {
+		we.mu.Unlock()
+		return w.pushParts(we, fp, e, out)
 	}
 	chunks := 0
 	for _, it := range e.Items {
@@ -322,6 +336,94 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 	return out
 }
 
+// discard answers every item of e as discarded for want of a queue, owing nothing.
+func (w *Writer) discard(end End, e Entry, out Admitted) Admitted {
+	for k := range out.Items {
+		out.Items[k].QueueResult = QueueResult{Fate: Discarded, Cause: CauseMissingQueue}
+	}
+	if w.hooks.discarded != nil {
+		w.hooks.discarded(end, e)
+	}
+	return out
+}
+
+// pushParts is Enqueue through a queue that splits e itself. Each fragment it puts is numbered in
+// turn and pushed under the peer lock; a queue detached meanwhile discards the fragment.
+func (w *Writer) pushParts(we *writerEnd, fp FragmentPusher, e Entry, out Admitted) Admitted {
+	var frag FragmentID
+	put := func(f Entry) Admitted {
+		frag++
+		f.ID, f.Fragment = e.ID, frag
+		rec := make([]ItemReceipt, len(f.Items))
+		for j, it := range f.Items {
+			rec[j].Item = it.ID
+		}
+		we.mu.Lock()
+		if we.q == nil {
+			we.mu.Unlock()
+			return w.discard(we.end, f, Admitted{Items: rec})
+		}
+		w.pushFragment(we, f, nil, rec)
+		reports := w.takeEvicted(we)
+		we.mu.Unlock()
+		we.signal()
+		for _, r := range reports {
+			w.post(we.end, r)
+		}
+		return Admitted{Items: rec}
+	}
+	got := fp.PushParts(e, put)
+	if len(got.Items) != len(out.Items) {
+		panic(fmt.Sprintf("seacast: PushParts answered %d items of %d", len(got.Items), len(out.Items)))
+	}
+	for k := range got.Items {
+		got.Items[k].Item = out.Items[k].Item
+	}
+	return got
+}
+
+// discardOne and discardEntry tell the tests' hook what the node's sends discard for want of a
+// queue. They are apart from the sends so that the sends' receipts stay on the stack.
+func (w *Writer) discardOne(end End, id EntryID, lane Lane, it EntryItem) {
+	if w.hooks.discarded != nil {
+		w.hooks.discarded(end, Entry{ID: id, Lane: lane, Items: []EntryItem{it}})
+	}
+}
+
+func (w *Writer) discardEntry(end End, e Entry) {
+	if w.hooks.discarded != nil {
+		w.hooks.discarded(end, e)
+	}
+}
+
+// pushPartsOne is a node's send through a queue that splits its own fragments: the receipt of the
+// entry's first item.
+func (w *Writer) pushPartsOne(we *writerEnd, fp FragmentPusher, e Entry) ItemReceipt {
+	out := Admitted{Items: make([]ItemReceipt, len(e.Items))}
+	for k, it := range e.Items {
+		out.Items[k].Item = it.ID
+	}
+	return w.pushParts(we, fp, e, out).Items[0]
+}
+
+// whole says whether a reply to end goes to Enqueue as one logical entry: its queue splits its own
+// fragments, or there is no queue, so the reply is dropped as one.
+func (w *Writer) whole(end End) bool {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return true
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	if we.q == nil {
+		return true
+	}
+	_, ok := we.q.(FragmentPusher)
+	return ok
+}
+
 // enqueueOne is Enqueue of an entry of one item, with its one receipt: the node's own sends, without
 // the receipts' slice.
 func (w *Writer) enqueueOne(end End, id EntryID, lane Lane, it EntryItem) ItemReceipt {
@@ -330,12 +432,18 @@ func (w *Writer) enqueueOne(end End, id EntryID, lane Lane, it EntryItem) ItemRe
 	w.mu.Unlock()
 	rec := [1]ItemReceipt{{Item: it.ID, QueueResult: QueueResult{Fate: Discarded, Cause: CauseMissingQueue}}}
 	if we == nil {
+		w.discardOne(end, id, lane, it)
 		return rec[0]
 	}
 	we.mu.Lock()
 	if we.q == nil {
 		we.mu.Unlock()
+		w.discardOne(end, id, lane, it)
 		return rec[0]
+	}
+	if fp, ok := we.q.(FragmentPusher); ok {
+		we.mu.Unlock()
+		return w.pushPartsOne(we, fp, Entry{ID: id, Lane: lane, Items: []EntryItem{it}})
 	}
 	w.pushFragment(we, Entry{ID: id, Fragment: 1, Lane: lane, Items: []EntryItem{it}}, nil, rec[:])
 	reports := w.takeEvicted(we)
@@ -355,6 +463,7 @@ func (w *Writer) enqueueEntry(end End, e Entry) {
 	we := w.ends[end]
 	w.mu.Unlock()
 	if we == nil {
+		w.discardEntry(end, e)
 		return
 	}
 	var buf [8]ItemReceipt
@@ -366,6 +475,12 @@ func (w *Writer) enqueueEntry(end End, e Entry) {
 	we.mu.Lock()
 	if we.q == nil {
 		we.mu.Unlock()
+		w.discardEntry(end, e)
+		return
+	}
+	if fp, ok := we.q.(FragmentPusher); ok {
+		we.mu.Unlock()
+		w.pushPartsOne(we, fp, e)
 		return
 	}
 	e.Fragment = 1
