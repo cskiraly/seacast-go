@@ -72,10 +72,11 @@ func (n *Node[P]) validate(p P, end End, c Chunk, mid string, gate uint64) {
 // verdict acts on nothing: one of a job the node doesn't wait for, or of another lifetime of the
 // group. Otherwise it goes on as on_validated: a group that expired meanwhile takes nothing, a
 // deferral keeps the copy for its gate, a reject marks the id and is a fault against the sender,
-// and an accept fills and forwards. Where the sender's connection closed meanwhile, an accept
-// still fills and forwards, with nothing sent to the sender; a reject marks the id and reports the
-// fault on the end the copy came on; and a deferral keeps nothing, since what a connection kept
-// goes with it. The verdicts of a gate opening's copies apply in the order the copies came, and
+// and an accept fills and forwards. Where the sender's connection closed or was replaced
+// meanwhile, an accept still fills and forwards, and its acknowledgement goes to the peer: nowhere
+// for a closed connection, the new one for a replaced connection, as on the host's pipeline
+// (Delivered); a reject marks the id and reports the fault on the end the copy came on; and a
+// deferral keeps nothing, since what a connection kept goes with it. The verdicts of a gate opening's copies apply in the order the copies came, and
 // the opening's rest runs after the last.
 func (n *Node[P]) Verified(now time.Time, tok Token, v Verdict) {
 	n.now = now
@@ -118,7 +119,8 @@ func (n *Node[P]) drainGate(id uint64) {
 }
 
 // applyVerdict applies v to j's copy if its group is in the job's lifetime still. Where the sender's
-// connection closed meanwhile, a deferral keeps nothing, and a reject is reported on the copy's end.
+// connection closed or was replaced meanwhile, a deferral keeps nothing, and a reject is reported on
+// the copy's end; an accept goes on as on_validated, addressed to the peer.
 func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 	if j.group != n.groupToken(j.chunk.Group) {
 		return

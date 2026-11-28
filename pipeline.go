@@ -162,7 +162,8 @@ type KeptCopy[P comparable] struct {
 // GateWork is what a gate's opening leaves the host: the copies of its pipeline the node kept, in
 // the order they came, to resume through the pipeline after Admit (the seen check, validation,
 // PreDeliver and Delivered), and the token that finishes the opening once they are resumed
-// (FinishGate). With no such copy the opening is finished already, and the token is zero.
+// (FinishGate). With no such copy the token is zero, and the host has nothing to finish: the
+// opening's rest has run, or runs once the Validator's verdicts on the copies Frame kept are in.
 type GateWork[P comparable] struct {
 	Token  GateToken
 	Copies []KeptCopy[P]

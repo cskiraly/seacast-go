@@ -189,9 +189,10 @@ func TestNodeHostAllThree(t *testing.T) {
 	}
 }
 
-// TestNodeChunkHandles: chunks travel as handles, never copied. The chunk a frame brings is the one the Validator's job checks, the one the host's
-// store keeps, and the one the node pushes on, by its bytes' address. A copy the host's pipeline had
-// kept at a shut gate comes back at the opening as that same handle.
+// TestNodeChunkHandles: chunks travel as handles, never copied. The chunk a frame brings is the one
+// the Validator's job holds, the one its work hands the type's Verify, the one the host's store
+// keeps, and the one the node pushes on, by its bytes' address. A copy the host's pipeline had kept
+// at a shut gate comes back at the opening as that same handle.
 func TestNodeChunkHandles(t *testing.T) {
 	g := rigGroup(1)
 	var h *allHost
@@ -199,6 +200,8 @@ func TestNodeChunkHandles(t *testing.T) {
 		h = &allHost{nodeRig: r, seen: map[string]bool{}, store: mapStore{}}
 		return h
 	}, q8, "p", "q")
+	var verified []Chunk
+	r.reject = func(c Chunk) bool { verified = append(verified, c); return false }
 	r.n.Known(r.now, g)
 	c0 := rigChunk(g, 0)
 	r.frame("p", c0)
@@ -206,6 +209,9 @@ func TestNodeChunkHandles(t *testing.T) {
 		t.Fatal("the Validator's job doesn't hold the frame's chunk")
 	}
 	h.verdict(0)
+	if len(verified) != 1 || !sameData(verified[0], c0) {
+		t.Error("the job's work doesn't hand the type's Verify the frame's chunk")
+	}
 	if len(h.puts) != 1 || !sameData(h.puts[0], c0) {
 		t.Error("the host's store doesn't keep the frame's chunk")
 	}
