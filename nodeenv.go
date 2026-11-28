@@ -113,7 +113,7 @@ type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) }
 func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending.Has(mid) }
-func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid] }
+func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid].stored }
 func (e nodeChunkEnv[P]) ProbeAnswer(GroupID, uint32, P)    {}
 func (e nodeChunkEnv[P]) Expired(g GroupID) bool            { return e.n.expired[g] }
 func (e nodeChunkEnv[P]) Live(Chunk) bool                   { return true }
@@ -124,7 +124,8 @@ func (e nodeChunkEnv[P]) ServeWaitingProbe(GroupID, uint32) {}
 func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool    { return e.n.claim(g, i) }
 func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)         { e.n.m.CheckCompletion(e.n.env(), g) }
 func (e nodeChunkEnv[P]) Scope(g GroupID) []P               { return e.n.scope(g) }
-func (e nodeChunkEnv[P]) MarkSeen(mid string)               { e.n.markSeen(mid) }
+func (e nodeChunkEnv[P]) MarkSeen(string)                   { panic("seacast: the node marks an id with its group") }
+func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string)  { e.n.markSeen(g, mid) }
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty               { return e.n.dutyFor(g.Type()) }
 
 // Project is c's type's project, or its own group and index for a type without one.

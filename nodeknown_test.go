@@ -157,20 +157,56 @@ func TestNodePublishAfterExpiry(t *testing.T) {
 	}
 }
 
-// TestNodeExpireForgetsIDs: the node stores chunk 0 of g, received, and keeps a rejected id of g's
-// chunk 1. At g's expiry the stored chunk's id goes with the chunk, and the rejected id stays.
+// TestNodeExpireForgetsIDs: the node stores chunk 0 of g, rejects chunk 1, and accepts a second copy
+// of index 0 under another id, which it only acknowledges. At g's expiry all three ids go
+// (seacast-lite.md §8.1: ids are kept per group), with the node's store and with the host's. Each
+// later copy is then kept out by the tombstone, as before: nothing is sent for it.
 func TestNodeExpireForgetsIDs(t *testing.T) {
-	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p")
-	g := rigGroup(1)
-	r.n.Known(r.now, g)
-	c0, c1 := rigChunk(g, 0), rigChunk(g, 1)
-	r.frame("p", c0)
-	r.n.markSeen(r.ChunkID(c1))
-	r.n.Expire(r.now, g)
-	if _, ok := r.n.ids[r.ChunkID(c0)]; ok {
-		t.Error("the expired group's stored chunk 0 keeps its id")
+	for _, hostStore := range []bool{false, true} {
+		r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p")
+		if hostStore {
+			r.n.store = mapStore{}
+		}
+		g := rigGroup(1)
+		names := map[GroupID]string{g: "g"}
+		r.n.Known(r.now, g)
+		c0, c1, again := rigChunk(g, 0), rigChunk(g, 1), rigChunk(g, 0)
+		again.Data = []byte("another copy of chunk 0")
+		r.reject = func(c Chunk) bool { return c.Index == 1 }
+		r.frame("p", c0, c1, again)
+		r.drain("p", names)
+		ids := map[string]string{"stored chunk 0": r.ChunkID(c0), "rejected chunk 1": r.ChunkID(c1),
+			"chunk 0's other copy": r.ChunkID(again)}
+		for name, id := range ids {
+			if !r.n.isSeen(id) {
+				t.Fatalf("host store %v: the id of %s is not seen before the expiry", hostStore, name)
+			}
+		}
+		r.n.Expire(r.now, g)
+		for name, id := range ids {
+			if _, ok := r.n.ids[id]; ok {
+				t.Errorf("host store %v: the id of %s stays after the expiry", hostStore, name)
+			}
+		}
+		r.frame("p", c0, c1, again)
+		if w := r.drain("p", names); len(w) != 0 {
+			t.Errorf("host store %v: written to p for the later copies: %q, want nothing", hostStore, w)
+		}
 	}
-	if !r.n.isSeen(r.ChunkID(c1)) {
-		t.Error("the rejected id of chunk 1 went at the expiry")
+}
+
+// mapStore is a host's store that keeps what the node puts.
+type mapStore map[chunkKey]Chunk
+
+func (s mapStore) Put(g GroupID, i uint32, c Chunk) { s[chunkKey{g, i}] = c }
+func (s mapStore) Get(g GroupID, i uint32) (Chunk, bool) {
+	c, ok := s[chunkKey{g, i}]
+	return c, ok
+}
+func (s mapStore) Drop(g GroupID) {
+	for k := range s {
+		if k.g == g {
+			delete(s, k)
+		}
 	}
 }

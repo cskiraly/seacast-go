@@ -38,6 +38,8 @@ type nodeRig struct {
 	cells bool
 	// decode, when set, is the cell types' level 2 (rigDecodeType): they decode at K.
 	decode func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool)
+	// reject, when set, is the chunks level 1 rejects; it accepts every other.
+	reject func(c Chunk) bool
 }
 
 func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *nodeRig {
@@ -155,9 +157,12 @@ func (t rigType) Threshold(GroupID) int {
 	}
 	return t.r.count
 }
-func (t rigType) Verify(Chunk) Verdict {
+func (t rigType) Verify(c Chunk) Verdict {
 	if t.r.gateShut {
 		return VerdictDefer
+	}
+	if t.r.reject != nil && t.r.reject(c) {
+		return VerdictReject
 	}
 	return VerdictAccept
 }

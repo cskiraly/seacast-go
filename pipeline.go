@@ -280,7 +280,7 @@ func (n *Node[P]) FinishGate(now time.Time, tok GateToken) {
 // was rejected.
 func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 	n.now = now
-	if n.pending.Has(a.ID) || !n.ids[a.ID] || !n.mine.Held(c.Group, c.Index) {
+	if n.pending.Has(a.ID) || !n.ids[a.ID].stored || !n.mine.Held(c.Group, c.Index) {
 		n.count(nrDupUnacked)
 		return DupUnacked
 	}
@@ -295,7 +295,8 @@ func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 }
 
 // Validated observes the host's verdict v on a's copy c. A reject marks the id, so that its later
-// copies are never acknowledged, after its group's expiry or its sender's going too; the sender's
+// copies are never acknowledged, after its sender's going too, and after its group's expiry, when
+// the tombstone keeps them out and a reject that comes later still marks the id; the sender's
 // penalty is the host's. An ignore is counted. A throttled copy marks nothing, and its sender's
 // promise of the chunk closes without a charge: the sender answered. So does an ask of it still
 // queued to the sender, whose write report comes later and opens no promise. The chunk stays
@@ -306,7 +307,7 @@ func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerd
 	n.now = now
 	switch v {
 	case ObservedReject:
-		n.markSeen(a.ID)
+		n.markSeen(c.Group, a.ID)
 		n.count(nrRejected)
 	case ObservedIgnore:
 		n.count(nrIgnored)
@@ -390,10 +391,17 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.met, g)
 }
 
-// forgetIDs drops the node's record of the ids of g's stored chunks, at g's expiry (seacast-lite.md
-// §8.1: own chunks and ids go, leaving the tombstone). The ids are computed here, not kept by group
-// at each chunk. An id marked rejected stays: it is no chunk the node stores.
+// forgetIDs drops the node's record of g's ids at g's expiry (seacast-lite.md §8.1: own chunks and
+// ids go, leaving the tombstone): every id of a chunk of g, stored or not, and the id of every chunk
+// stored in g, which a chunk of another group projects into it (R4). The tombstone keeps every later
+// copy of g's chunks out before its id is looked at. A record made after the expiry stays: the host
+// pipeline's late reject marks its id as the fork does.
 func (n *Node[P]) forgetIDs(g GroupID) {
+	for mid, r := range n.ids {
+		if r.group == g {
+			delete(n.ids, mid)
+		}
+	}
 	if n.store == nil {
 		for _, c := range n.chunks[g] {
 			delete(n.ids, n.host.ChunkID(c))

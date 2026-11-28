@@ -88,6 +88,12 @@ type ChunkEnv[P comparable] interface {
 	Forward(p P, c Chunk, acting []Projection)
 }
 
+// seenIn is a ChunkEnv that keeps its record of an id with the group of its chunk, which the
+// record's lifetime follows; OnValidated marks an id there in place of MarkSeen.
+type seenIn interface {
+	markSeenIn(g GroupID, mid string)
+}
+
 // OnChunk is on_chunk: c, under id mid, from p. A copy of an id seen or waiting goes no further:
 // where a chunk was stored under the id, it answers p's probe and is acknowledged; where a copy
 // waits for its gate, p is tied too. A chunk of an expired group, or whose slot is out of the
@@ -123,7 +129,11 @@ func OnValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 		env.Defer(p, c)
 		return
 	}
-	env.MarkSeen(mid)
+	if s, ok := env.(seenIn); ok {
+		s.markSeenIn(c.Group, mid)
+	} else {
+		env.MarkSeen(mid)
+	}
 	if v == VerdictReject {
 		env.Fault(p, FaultChunkRejected)
 		return

@@ -122,8 +122,8 @@ func (p *ftPipe) give(v ObservedVerdict) {
 
 // rejected says whether the node marked id rejected: seen, and no chunk stored under it.
 func (r *ftRig) rejected(id string) bool {
-	stored, ok := r.n.ids[id]
-	return ok && !stored
+	rec, ok := r.n.ids[id]
+	return ok && !rec.stored
 }
 
 // TestForkTraceValidateLate: B's chunk 0 of a live group is held in S's validation. Then B

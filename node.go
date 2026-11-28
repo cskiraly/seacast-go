@@ -71,11 +71,10 @@ type Node[P cmp.Ordered] struct {
 	host Host
 	reg  Registry
 	// seen and store are the host's authorities, nil where the node keeps its own: ids is the
-	// node's record by chunk id (true where a chunk was stored under it, false where it was seen
-	// and not stored), and chunks its store.
+	// node's record by chunk id, kept beside a host's seen cache too, and chunks its store.
 	seen   SeenCache
 	store  ChunkStore
-	ids    map[string]bool
+	ids    map[string]idRec
 	chunks map[GroupID]map[uint32]Chunk
 	// rebuilt is the indices of each group the node holds from its own decode, not from the network.
 	rebuilt map[GroupID]*Bits
@@ -181,7 +180,7 @@ const (
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
 	n := &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
-		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]bool{},
+		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]idRec{},
 		chunks: map[GroupID]map[uint32]Chunk{}, rebuilt: map[GroupID]*Bits{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
 		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8), subs: map[P]map[Topic]Join{}}
 	if s, ok := host.(SeenCache); ok {
@@ -838,7 +837,7 @@ func (n *Node[P]) keep(c Chunk) { n.keepAt(c.Group, c.Index, c) }
 func (n *Node[P]) keepAt(g GroupID, i uint32, c Chunk) {
 	n.storeAt(g, i, c)
 	mid := n.host.ChunkID(c)
-	n.ids[mid] = true
+	n.ids[mid] = idRec{group: c.Group, stored: true}
 	if n.seen != nil {
 		n.seen.MarkSeen(mid)
 	}
@@ -883,6 +882,15 @@ func (n *Node[P]) claim(g GroupID, i uint32) bool {
 	return true
 }
 
+// idRec is the node's record of a chunk id: the group of its chunk, whose expiry ends the record
+// (seacast-lite.md §8.1: ids are kept per group), and whether a chunk was stored under it. An id
+// seen and not stored is one rejected, or an accepted copy the node did not store: a second id of an
+// index it holds, or a chunk of a group it dropped.
+type idRec struct {
+	group  GroupID
+	stored bool
+}
+
 // isSeen and markSeen are the seen cache: the host's where it keeps one, and the node's own record
 // always.
 func (n *Node[P]) isSeen(mid string) bool {
@@ -892,9 +900,10 @@ func (n *Node[P]) isSeen(mid string) bool {
 	return n.seen != nil && n.seen.Seen(mid)
 }
 
-func (n *Node[P]) markSeen(mid string) {
+// markSeen records mid, an id of a chunk of g, as seen; a record of it already, stored or not, stays.
+func (n *Node[P]) markSeen(g GroupID, mid string) {
 	if _, ok := n.ids[mid]; !ok {
-		n.ids[mid] = false
+		n.ids[mid] = idRec{group: g}
 	}
 	if n.seen != nil {
 		n.seen.MarkSeen(mid)
