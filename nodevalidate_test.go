@@ -401,3 +401,31 @@ func TestNodeInstallLeavesHeaderTies(t *testing.T) {
 		t.Errorf("the host's pipeline: written to p after FinishGate %q, want the ask of chunk 1", got)
 	}
 }
+
+// TestNodeValidatorHeldVerdictGuards: g's gate opens with p's chunk 0 and q's chunk 1 kept, and
+// both go to the Validator. Chunk 1's verdict comes back first and waits behind chunk 0's. A copy
+// of chunk 1 that p sends meanwhile is still under validation: it makes no job and fills nothing,
+// so chunk 1 isn't held before chunk 0's verdict is in. Then both apply, in order.
+func TestNodeValidatorHeldVerdictGuards(t *testing.T) {
+	g := rigGroup(1)
+	r, h := newValRig(t, Config{Duty: DutyForward, PendingPerPeer: 4}, "p", "q")
+	r.gateShut = true
+	r.n.Known(r.now, g)
+	r.frame("p", rigChunk(g, 0))
+	r.frame("q", rigChunk(g, 1))
+	r.gateShut = false
+	r.n.GroupKnown(r.now, g)
+	if len(h.jobs) != 2 {
+		t.Fatalf("jobs at the opening: %d, want 2", len(h.jobs))
+	}
+	h.verdict(1)
+	r.frame("p", rigChunk(g, 1))
+	if len(h.jobs) != 2 || r.n.mine.Held(g, 1) {
+		t.Errorf("p's copy of chunk 1 while its verdict waits: %d jobs, chunk 1 held %v; want 2, false", len(h.jobs),
+			r.n.mine.Held(g, 1))
+	}
+	h.verdict(0)
+	if !r.n.mine.Held(g, 0) || !r.n.mine.Held(g, 1) || r.n.isValidating(r.ChunkID(rigChunk(g, 1))) {
+		t.Error("after chunk 0's verdict: a chunk isn't held, or chunk 1's id is still under validation")
+	}
+}

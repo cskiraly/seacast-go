@@ -7,9 +7,9 @@ import (
 
 // Level 1 off the node's goroutine. A standalone node runs a chunk's level 1 in Frame, at once,
 // unless its host has a Validator: then the node hands the check to it and goes on, and the verdict
-// comes back with Verified under the job's token. In between, the chunk's id is being validated: a
-// later copy of it goes no further and is not acknowledged, as a copy of an id the host's seen cache
-// marks before validation. A verdict of another lifetime of the group, or one handed back already,
+// comes back with Verified under the job's token. Until the verdict applies, the chunk's id is being
+// validated: a later copy of it goes no further and is not acknowledged, as a copy of an id the
+// host's seen cache marks before validation. A verdict of another lifetime of the group, or one handed back already,
 // is stale and acts on nothing.
 //
 // A gate's opening resumes level 1 for the copies Frame kept, in the order they came; with a
@@ -82,12 +82,9 @@ func (n *Node[P]) Verified(now time.Time, tok Token, v Verdict) {
 	if !ok || j.done || tok.Group != j.group {
 		return
 	}
-	if n.validatingIDs[j.id] == tok.Op {
-		delete(n.validatingIDs, j.id)
-	}
 	n.count(nrVerified)
 	if j.gate == 0 {
-		delete(n.validating, tok.Op)
+		n.endValidation(tok.Op, j)
 		n.applyVerdict(j, v)
 		return
 	}
@@ -109,7 +106,7 @@ func (n *Node[P]) drainGate(id uint64) {
 		if !j.done {
 			return
 		}
-		delete(n.validating, op)
+		n.endValidation(op, j)
 		o.order = o.order[1:]
 		n.gates[id] = o
 		n.applyVerdict(j, j.v)
@@ -137,6 +134,15 @@ func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 		}
 	}
 	OnValidated(nodeChunkEnv[P]{n}, &n.asks, j.peer, j.chunk, j.id, v)
+}
+
+// endValidation ends job op, j, as its verdict applies: until then its id is under validation, even
+// once the verdict is back and waits behind an earlier copy's.
+func (n *Node[P]) endValidation(op uint64, j validation[P]) {
+	delete(n.validating, op)
+	if n.validatingIDs[j.id] == op {
+		delete(n.validatingIDs, j.id)
+	}
 }
 
 // isValidating says whether a copy under mid is with the Validator: a later copy goes no further.
