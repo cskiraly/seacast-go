@@ -91,8 +91,10 @@ type Node[P cmp.Ordered] struct {
 	servePolicy ServePolicy
 	pullPolicy  RequestPolicy
 	// mesh is the host's mesh, nil where the node keeps the relations or none (mesh.go); subs is
-	// each peer's subscriptions the host committed, with their JOINs.
-	mesh Mesh[P]
+	// each peer's subscriptions the host committed, with their JOINs. gossipTo is the host's
+	// targets of the heartbeat's gossip, nil where every group goes to each peer drawn.
+	mesh     Mesh[P]
+	gossipTo GossipTargets[P]
 	// worker runs the decodes, nil where the host runs none.
 	worker DecodeWorker
 	// validator runs level 1, nil where the node runs it at once (validate.go); validating is the
@@ -263,6 +265,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.servePolicy, _ = host.(ServePolicy)
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
+	n.gossipTo, _ = host.(GossipTargets[P])
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)
 	return n

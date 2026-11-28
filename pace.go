@@ -118,14 +118,18 @@ func holdsAll[P comparable](peers PeerHoldings[P], p P, ids []GroupBits) bool {
 }
 
 // PaceHeartbeat is on_heartbeat's gossip, paced: as HeartbeatGossip, but each peer drawn gets a job
-// queued at now with the history's chunks, for the ticks to offer, and the heartbeat itself offers
-// nothing.
+// queued at now with the history's chunks (its own, for a targeted env), for the ticks to offer, and
+// the heartbeat itself offers nothing.
 func PaceHeartbeat[P comparable](env GossipEnv[P], h *GossipHistory, pq *PaceQueue[P], now time.Time,
 	dLazy int, factor float64, windows int) {
 	ids := h.Gossip()
-	eligible := env.Eligible()
+	eligible, of := gossipPeers(env, ids)
 	for _, q := range env.Sample(eligible, GossipCount(len(eligible), dLazy, factor)) {
-		pq.Push(q, ids, now)
+		qi := ids
+		if of != nil {
+			qi = of[q]
+		}
+		pq.Push(q, qi, now)
 	}
 	h.Shift(windows)
 }

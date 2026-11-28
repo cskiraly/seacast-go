@@ -26,6 +26,15 @@ type Mesh[P cmp.Ordered] interface {
 	Eligible(t TypeID) []P
 }
 
+// GossipTargets is an optional authority: the groups a peer the heartbeat's gossip may draw can be
+// offered. On gossipsub's wires a group's chunks travel on one topic, and a peer is offered the group
+// only where it is eligible on that topic (joined, outside the topic's mesh and fanout), as gossipsub
+// builds a peer's IHAVEs from the topics it is eligible on. A peer that can be offered none of the
+// gossip's groups is not drawn. Without it, a peer drawn is offered every group.
+type GossipTargets[P cmp.Ordered] interface {
+	GossipTo(p P, g GroupID) bool
+}
+
 // PushQuery names a push the node chooses peers for: chunk Index of Group, the node's own (Source)
 // or one it relays.
 type PushQuery struct {

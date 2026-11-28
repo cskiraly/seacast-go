@@ -98,6 +98,97 @@ func TestOnPaceTick(t *testing.T) {
 	}
 }
 
+// targetGossipEnv is fakeGossipEnv with targets (to: the groups each peer may be offered) and, with
+// batch, a peer's offers sent together. Its offers name their groups.
+type targetGossipEnv struct {
+	*fakeGossipEnv
+	to    map[string][]GroupID
+	batch bool
+	names map[GroupID]string
+}
+
+func (e *targetGossipEnv) targeted() bool                    { return true }
+func (e *targetGossipEnv) GossipTo(p string, g GroupID) bool { return slices.Contains(e.to[p], g) }
+func (e *targetGossipEnv) batched() bool                     { return e.batch }
+func (e *targetGossipEnv) Announce(p string, g GroupID, b Bits) {
+	e.offers = append(e.offers, fmt.Sprintf("%s %s%v", p, e.names[g], b.Indices()))
+}
+func (e *targetGossipEnv) AnnounceAll(p string, offers []Have) {
+	s := p
+	for _, h := range offers {
+		s += fmt.Sprintf(" %s%v", e.names[h.Group], h.Bits.Indices())
+	}
+	e.offers = append(e.offers, s+" (together)")
+}
+
+// TestGossipTargets: with targets, a peer drawn is offered only the groups it may be offered, and a
+// peer that may be offered none is not eligible: the draw is of 3 peers, not 4. Batched, a peer's two
+// offers go together, and a single offer goes alone either way. The paced heartbeat queues each peer
+// a job of its own groups.
+func TestGossipTargets(t *testing.T) {
+	g := NewGroupID(TypePayload, [32]byte{7}, 0)
+	h := NewGroupID(TypePayload, [32]byte{8}, 0)
+	newEnv := func(batch bool) (*targetGossipEnv, *GossipHistory) {
+		env := &targetGossipEnv{fakeGossipEnv: &fakeGossipEnv{eligible: []string{"a", "b", "c", "d"}},
+			to: map[string][]GroupID{"a": {g}, "b": {g, h}, "d": {h}}, batch: batch, names: map[GroupID]string{g: "g", h: "h"}}
+		var x GossipHistory
+		x.Put(g, 0)
+		x.Put(h, 1)
+		return env, &x
+	}
+	for _, batch := range []bool{false, true} {
+		env, x := newEnv(batch)
+		HeartbeatGossip(env, x, PeerHoldings[string]{}, Pushes[string]{}, 1, 1, 2)
+		want := []string{"a g[0]", "b g[0]", "b h[1]", "d h[1]"}
+		if batch {
+			want = []string{"a g[0]", "b g[0] h[1] (together)", "d h[1]"}
+		}
+		if !slices.Equal(env.offers, want) || !slices.Equal(env.samples, []int{3}) {
+			t.Errorf("batched %v: offered %q from draws of %v; want %q from 3", batch, env.offers, env.samples, want)
+		}
+	}
+	env, x := newEnv(false)
+	var pq PaceQueue[string]
+	t0, hb := time.Unix(10, 0), 700*time.Millisecond
+	PaceHeartbeat(env, x, &pq, t0, 1, 1, 2)
+	var got []string
+	all := func(string) bool { return true }
+	for j, ok := pq.Next(t0, hb, all); ok; j, ok = pq.Next(t0, hb, all) {
+		got = append(got, paceString(j, g, h, t0))
+	}
+	if want := []string{"a [g:[0]] 0s", "b [g:[0] h:[1]] 0s", "d [h:[1]] 0s"}; !slices.Equal(got, want) {
+		t.Errorf("paced: queued %q, want %q", got, want)
+	}
+}
+
+// gossipToHost is the node rig's host with gossip targets: every peer may be offered group 1 alone.
+type gossipToHost struct{ *nodeRig }
+
+func (gossipToHost) GossipTo(_ string, g GroupID) bool { return g == rigGroup(1) }
+
+// TestNodeGossipOneEntry: the node's gossip env is targeted only for a host with GossipTargets, and
+// batched only with GossipOneEntry. Its AnnounceAll queues the offers as one entry, each counted as a
+// gossip offer.
+func TestNodeGossipOneEntry(t *testing.T) {
+	g, h := rigGroup(1), rigGroup(2)
+	queue := func() Queue { return NewQueue(8, nil) }
+	r := newNodeRig(t, Config{}, queue, "B")
+	if e := (nodeGossipEnv[string]{r.n}); e.targeted() || e.batched() {
+		t.Fatalf("a plain host and config: targeted %v, batched %v", e.targeted(), e.batched())
+	}
+	r = newNodeRigWith(t, Config{GossipOneEntry: true}, func(r *nodeRig) Host { return gossipToHost{r} }, queue, "B")
+	e := nodeGossipEnv[string]{r.n}
+	if !e.targeted() || !e.batched() || !e.GossipTo("B", g) || e.GossipTo("B", h) {
+		t.Fatalf("targeted %v, batched %v, g %v, h %v", e.targeted(), e.batched(), e.GossipTo("B", g), e.GossipTo("B", h))
+	}
+	rules := map[nodeRule]int{}
+	r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+	e.AnnounceAll("B", []Have{{Group: g, Bits: bitsOf(0), Offer: true}, {Group: h, Bits: bitsOf(1), Offer: true}})
+	if got, want := r.drain("B", map[GroupID]string{g: "g", h: "h"}), []string{"offer:g[0] offer:h[1]"}; !slices.Equal(got, want) || rules[nrGossip] != 2 {
+		t.Fatalf("written %q with %d gossip offers counted; want %q and 2", got, rules[nrGossip], want)
+	}
+}
+
 // TestPaceHeartbeat: the heartbeat queues the history's chunks for GossipCount of the eligible, as
 // drawn, at its time, offers nothing itself, and moves the history on as HeartbeatGossip does.
 func TestPaceHeartbeat(t *testing.T) {

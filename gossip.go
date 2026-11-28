@@ -99,17 +99,72 @@ type GossipEnv[P comparable] interface {
 	Announce(p P, g GroupID, b Bits)
 }
 
+// gossipTargets is a GossipEnv that, when targeted, offers a peer only the groups GossipTo names
+// for it: on gossipsub's wires, the groups of the topics the peer is eligible on.
+type gossipTargets[P comparable] interface {
+	targeted() bool
+	GossipTo(p P, g GroupID) bool
+}
+
+// gossipBatch is a GossipEnv that, when batched, sends a job's offers to one peer together
+// (AnnounceAll), as gossipsub sends a peer's IHAVEs in one RPC.
+type gossipBatch[P comparable] interface {
+	batched() bool
+	AnnounceAll(p P, offers []Have)
+}
+
 // SendGossip is send_gossip(q, ids): each group of ids the heartbeat offers goes to q as an offer,
 // less what q holds or was pushed and outside its interest (OfferBits). An empty offer is not sent.
+// A batched env takes two or more offers together.
 func SendGossip[P comparable](env GossipEnv[P], peers PeerHoldings[P], pushed Pushes[P], q P, ids []GroupBits) {
+	var batch []Have
+	be, ok := env.(gossipBatch[P])
+	batched := ok && be.batched()
 	for _, gb := range ids {
 		if !env.Gossiped(gb.Group) {
 			continue
 		}
 		if b := OfferBits(peers, pushed, q, gb.Group, gb.Bits, env.Interest(q, gb.Group)); b.Count() > 0 {
+			if batched {
+				batch = append(batch, Have{Group: gb.Group, Bits: b, Offer: true})
+				continue
+			}
 			env.Announce(q, gb.Group, b)
 		}
 	}
+	switch len(batch) {
+	case 0:
+	case 1:
+		env.Announce(q, batch[0].Group, batch[0].Bits)
+	default:
+		be.AnnounceAll(q, batch)
+	}
+}
+
+// gossipPeers is gossip_eligible over the history's ids: the eligible peers, and for a targeted env
+// each one's groups (GossipTo), where a peer that may be offered none of them is not eligible.
+// Without targets every eligible peer takes every group, and of is nil.
+func gossipPeers[P comparable](env GossipEnv[P], ids []GroupBits) (eligible []P, of map[P][]GroupBits) {
+	eligible = env.Eligible()
+	t, ok := env.(gossipTargets[P])
+	if !ok || !t.targeted() {
+		return eligible, nil
+	}
+	of = map[P][]GroupBits{}
+	kept := eligible[:0:0]
+	for _, p := range eligible {
+		var mine []GroupBits
+		for _, gb := range ids {
+			if t.GossipTo(p, gb.Group) {
+				mine = append(mine, gb)
+			}
+		}
+		if len(mine) > 0 {
+			kept = append(kept, p)
+			of[p] = mine
+		}
+	}
+	return kept, of
 }
 
 // HeartbeatGossip is on_heartbeat's gossip, unpaced: the history's chunks go to GossipCount of the
@@ -117,9 +172,13 @@ func SendGossip[P comparable](env GossipEnv[P], peers PeerHoldings[P], pushed Pu
 func HeartbeatGossip[P comparable](env GossipEnv[P], h *GossipHistory, peers PeerHoldings[P], pushed Pushes[P],
 	dLazy int, factor float64, windows int) {
 	ids := h.Gossip()
-	eligible := env.Eligible()
+	eligible, of := gossipPeers(env, ids)
 	for _, q := range env.Sample(eligible, GossipCount(len(eligible), dLazy, factor)) {
-		SendGossip(env, peers, pushed, q, ids)
+		qi := ids
+		if of != nil {
+			qi = of[q]
+		}
+		SendGossip(env, peers, pushed, q, qi)
 	}
 	h.Shift(windows)
 }

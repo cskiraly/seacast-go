@@ -47,12 +47,15 @@ type Config struct {
 	MaxIHaveMessages, MaxIHaveLength int
 	// Gossip: the heartbeat's gossip (seacast-lite.md §6.4) to DLazy links or GossipFactor of the
 	// eligible (D_LAZY, GOSSIP_FACTOR), over the chunks of the last GossipWindows heartbeats.
-	// PacedGossip [c15] queues its offers and sends one a tick of Heartbeat / 16.
-	Gossip        bool
-	DLazy         int
-	GossipFactor  float64
-	GossipWindows int
-	PacedGossip   bool
+	// PacedGossip [c15] queues its offers and sends one a tick of Heartbeat / 16. GossipOneEntry: the
+	// offers of one peer's gossip go to its queue as one entry, as gossipsub sends a peer's IHAVEs in
+	// one RPC; without it each group's offer is an entry of its own.
+	Gossip         bool
+	DLazy          int
+	GossipFactor   float64
+	GossipWindows  int
+	PacedGossip    bool
+	GossipOneEntry bool
 	// PendingPerPeer is the copies the deferred store keeps per peer while their gate is closed.
 	PendingPerPeer int
 	// HaveTTL is a holding's lifetime in heartbeats (HAVE_TTL).

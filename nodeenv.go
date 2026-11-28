@@ -618,6 +618,27 @@ func (e nodeGossipEnv[P]) Announce(p P, g GroupID, b Bits) {
 	e.n.count(nrGossip)
 	e.n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 }
+func (e nodeGossipEnv[P]) targeted() bool               { return e.n.gossipTo != nil }
+func (e nodeGossipEnv[P]) GossipTo(p P, g GroupID) bool { return e.n.gossipTo.GossipTo(p, g) }
+func (e nodeGossipEnv[P]) batched() bool                { return e.n.cfg.GossipOneEntry }
+
+// AnnounceAll sends p the offers as one entry, each owed if the queue refuses it (GossipOneEntry).
+func (e nodeGossipEnv[P]) AnnounceAll(p P, offers []Have) {
+	n := e.n
+	items := make([]EntryItem, len(offers))
+	for k, h := range offers {
+		n.count(nrGossip)
+		items[k] = EntryItem{ID: n.item(), Msg: h}
+	}
+	end, up := n.ends[p]
+	if !up { // no link to p: nothing is sent
+		return
+	}
+	n.w.Enqueue(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
+	if n.hooks.sent != nil {
+		n.hooks.sent(p, nil)
+	}
+}
 
 // nodeRelEnv is the relations' RelationEnv: the types the registry names, the config's relation
 // parameters (one family, 0), every link with interest ALL. A relation's message the writer takes or
