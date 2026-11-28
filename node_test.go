@@ -36,6 +36,8 @@ type nodeRig struct {
 	// are cell types: a chunk fills its column and its row (rigCellType).
 	types []TypeID
 	cells bool
+	// decode, when set, is the cell types' level 2 (rigDecodeType): they decode at K.
+	decode func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool)
 }
 
 // rigTimer is a timer the node armed: its kind, when it is due and what it runs.
@@ -131,10 +133,22 @@ func (g rigReg) Type(t TypeID) (ObjectType, bool) {
 		return nil, false
 	}
 	if g.r.cells && t != TypePayload {
+		if g.r.decode != nil {
+			return rigDecodeType{rigCellType{rigType(g)}}, true
+		}
 		return rigCellType{rigType(g)}, true
 	}
 	return rigType(g), true
 }
+
+// rigDecodeType is a cell type with level 2, r.decode, which it runs at K.
+type rigDecodeType struct{ rigCellType }
+
+func (t rigDecodeType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
+	return t.r.decode(g, held)
+}
+func (rigDecodeType) DecodeAtK(GroupID) bool                    { return true }
+func (rigDecodeType) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
 
 // rigCellType is a cell type of the rig: the chunk at index i of column c is the cell (i, c),
 // which fills column c at i and row i at c (R4), whichever of the two is its own group.

@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -65,4 +66,165 @@ func sameSet(a, b []string) bool {
 	slices.Sort(a)
 	slices.Sort(b)
 	return slices.Equal(a, b)
+}
+
+// decodeHost is the rig's host with a DecodeWorker that keeps each job for the scene to run.
+type decodeHost struct {
+	*nodeRig
+	jobs []decodeCall
+}
+
+type decodeCall struct {
+	tok Token
+	job DecodeJob
+}
+
+func (h *decodeHost) Decode(tok Token, job DecodeJob) { h.jobs = append(h.jobs, decodeCall{tok, job}) }
+
+// finish runs job k's work and hands the node its result, with payload where it is done.
+func (h *decodeHost) finish(k int, payload any) {
+	c := h.jobs[k]
+	chunks, ok := c.job.Work()
+	res := DecodeResult{Status: DecodeFailed}
+	if ok {
+		res = DecodeResult{Status: DecodeDone, Payload: payload}
+		for i, ch := range chunks {
+			res.Cells = append(res.Cells, IndexedChunk{Index: i, Chunk: ch})
+		}
+	}
+	h.n.Decoded(h.now, c.tok, res)
+}
+
+// decodeRig is cellRig with level 2: four indices per group, K = 2, decoded at K by the host's
+// worker. The decode rebuilds every index the job didn't hold, or fails where fail says.
+func decodeRig(t *testing.T, fail bool) *decodeHost {
+	var h *decodeHost
+	cfg := Config{Duties: map[TypeID]Duty{TypeColumn: DutyForward, TypeRow: DutyNone}, RNode: 2}
+	r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { h = &decodeHost{nodeRig: r}; return h },
+		func() Queue { return NewQueue(16, nil) }, "p", "q")
+	r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 2
+	r.decode = func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
+		return func() (map[uint32]Chunk, bool) {
+			if fail {
+				return nil, false
+			}
+			out := map[uint32]Chunk{}
+			for i := range uint32(4) {
+				if !slices.Contains(held, i) {
+					out[i] = rigCell(g, i)
+				}
+			}
+			return out, true
+		}
+	}
+	return h
+}
+
+// decodedEvents is the payloads the host was handed for g.
+func (h *decodeHost) decodedEvents(g GroupID) []any {
+	var out []any
+	for _, e := range h.events {
+		if e.Kind == EventDecoded && e.Group == g {
+			out = append(out, e.Payload)
+		}
+	}
+	return out
+}
+
+func testColumn() GroupID {
+	var key [32]byte
+	key[0] = 9
+	return NewGroupID(TypeColumn, key, 3)
+}
+
+// TestNodeDecodeRebuilds: cells 0 and 1 of column 3 come from p, and the column decodes at K = 2,
+// from the two held. The decode rebuilds cells 2 and 3: the node stores them as rebuilt, each
+// fills its row as rebuilt, and the column is complete; the host is handed the object once.
+func TestNodeDecodeRebuilds(t *testing.T) {
+	h := decodeRig(t, false)
+	gc := testColumn()
+	h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
+	if len(h.jobs) != 1 || !slices.Equal(h.jobs[0].job.Held, []uint32{0, 1}) {
+		t.Fatalf("decode jobs: %+v, want one, from cells 0 and 1", h.jobs)
+	}
+	h.finish(0, "column 3")
+	ce := nodeChunkEnv[string]{h.n}
+	for i := range uint32(4) {
+		row := NewGroupID(TypeRow, gc.Key(), uint16(i))
+		if got, want := ce.Rebuilt(gc, i), i >= 2; got != want || ce.Rebuilt(row, 3) != want {
+			t.Errorf("cell %d: rebuilt in the column %v and in its row %v, want %v", i, got, ce.Rebuilt(row, 3), want)
+		}
+	}
+	if s := h.n.m.Lookup(gc); s == nil || s.State != Complete {
+		t.Errorf("the column's state: %v, want complete", s)
+	}
+	if got := h.decodedEvents(gc); !slices.Equal(got, []any{"column 3"}) {
+		t.Errorf("objects handed to the host: %v, want the column's, once", got)
+	}
+}
+
+// TestNodeDecodeNothingNew: the column decodes at K from cells 0 and 1, and cells
+// 2 and 3 arrive before the result. The decode has nothing new: nothing is stored or rebuilt, and
+// no row is filled by it. The column is complete, and the host is handed the object once.
+func TestNodeDecodeNothingNew(t *testing.T) {
+	h := decodeRig(t, false)
+	gc := testColumn()
+	h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
+	h.frame("p", rigCell(gc, 2), rigCell(gc, 3))
+	h.drain("p", nil)
+	h.drain("q", nil)
+	h.finish(0, "column 3")
+	if len(h.n.rebuilt) != 0 {
+		t.Errorf("rebuilt: %v, want nothing", h.n.rebuilt)
+	}
+	if s := h.n.m.Lookup(gc); s == nil || s.State != Complete {
+		t.Errorf("the column's state: %v, want complete", s)
+	}
+	if got := h.decodedEvents(gc); !slices.Equal(got, []any{"column 3"}) {
+		t.Errorf("objects handed to the host: %v, want the column's, once", got)
+	}
+	if w := slices.Concat(h.drain("p", nil), h.drain("q", nil)); slices.ContainsFunc(w, func(s string) bool { return !strings.HasPrefix(s, "have:") }) {
+		t.Errorf("written after the decode: %q, want holdings only", w)
+	}
+}
+
+// TestNodeDecodeFailedWhileValidating: the host's pipeline holds cell 2 in
+// validation while the column decodes from cells 0 and 1, and the decode fails: the column is
+// INVALID, its pull stopped. The cell's accept then marks its id seen, and its fill stops at
+// INVALID: the column stores nothing and forwards nothing, and stays INVALID.
+func TestNodeDecodeFailedWhileValidating(t *testing.T) {
+	h := decodeRig(t, true)
+	gc := testColumn()
+	h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
+	h.drain("p", nil)
+	h.drain("q", nil)
+	c := rigCell(gc, 2)
+	id := h.ChunkID(c)
+	adm, a := h.n.Admit(h.now, h.n.ends["p"], c, id)
+	if adm != AdmitContinue {
+		t.Fatalf("admission of cell 2: %v, want continue", adm)
+	}
+	h.finish(0, nil)
+	if s := h.n.m.Lookup(gc); s == nil || s.State != Invalid || !h.n.stopPull(gc) {
+		t.Fatalf("the column after the failed decode: %+v, want INVALID with its pull stopped", s)
+	}
+	h.n.Validated(h.now, a, c, ObservedAccept)
+	if h.n.PreDeliver(h.now, a, c) {
+		h.n.Delivered(h.now, a, c)
+	}
+	if !h.n.isSeen(id) {
+		t.Error("cell 2's id is not seen")
+	}
+	if _, ok := h.n.chunk(gc, 2); ok {
+		t.Error("the column stored cell 2")
+	}
+	if w := h.drain("q", map[GroupID]string{gc: "c"}); slices.Contains(w, "c/2") {
+		t.Errorf("written to q: %q, want no push of cell 2", w)
+	}
+	if s := h.n.m.Lookup(gc); s == nil || s.State != Invalid {
+		t.Errorf("the column's state: %+v, want INVALID", s)
+	}
+	if got := h.decodedEvents(gc); len(got) != 0 {
+		t.Errorf("objects handed to the host: %v, want none", got)
+	}
 }
