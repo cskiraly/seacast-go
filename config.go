@@ -1,0 +1,173 @@
+package seacast
+
+import (
+	"cmp"
+	"math/rand/v2"
+	"time"
+)
+
+// Config is a node's settings (NewNode): its duty, the protocol's constants, and the switches of
+// the rules a binding may leave off. Every field is read on the node's goroutine, at each event.
+type Config struct {
+	// Duty is the node's duty on every type it runs (duty_for): FORWARD forwards what it accepts.
+	Duty Duty
+	// RNode is R_NODE, a forwarding node's push budget per chunk. SourceR is the source's (R),
+	// through SourcePlan. ServeLimit is SERVE_LIMIT; 0 bounds nothing.
+	RNode, SourceR, ServeLimit int
+	// Relations: the node keeps its own relations (seacast.md §4.1). It sends its JOIN on each link
+	// it opens, grafts and prunes at each upkeep, and pushes to its out-pushees. Without them, every
+	// link counts as joined to the payload and as a relation both ways, as on a host's mesh.
+	Relations bool
+	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
+	RelationParams RelationParams
+	ForkDigest     [4]byte
+	// Paced is [P4]: the source paces its holding through Origin, a lead before each link's first
+	// chunk and its acknowledgements after, in place of its whole holding before any chunk.
+	Paced bool
+	// AskOnOffer: an offer goes through on_offer and its asks are sent. Without it, an offer is only
+	// checked (ValidHave).
+	AskOnOffer bool
+	// Retry: an ask on an offer arms retry_offer, and a written ask opens a promise
+	// (seacast-lite.md §6.1).
+	Retry bool
+	// LastResort: with Retry, a chunk whose announcers are all parked is asked of them once more
+	// each (LastResorts).
+	LastResort bool
+	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
+	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
+	IHaveLimits                      bool
+	MaxIHaveMessages, MaxIHaveLength int
+	// Gossip: the heartbeat's gossip (seacast-lite.md §6.4) to DLazy links or GossipFactor of the
+	// eligible (D_LAZY, GOSSIP_FACTOR), over the chunks of the last GossipWindows heartbeats.
+	// PacedGossip [c15] queues its offers and sends one a tick of Heartbeat / 16.
+	Gossip        bool
+	DLazy         int
+	GossipFactor  float64
+	GossipWindows int
+	PacedGossip   bool
+	// PendingPerPeer is the copies the deferred store keeps per peer while their gate is closed.
+	PendingPerPeer int
+	// HaveTTL is a holding's lifetime in heartbeats (HAVE_TTL).
+	HaveTTL int
+	// Window is IWANT_WINDOW, RetrySlack RETRY_SLACK, Promise PROMISE, ParkTTL PARK_TTL and
+	// Heartbeat HEARTBEAT. Heartbeats fall at whole multiples of Heartbeat on the host's clock.
+	Window, RetrySlack, Promise, ParkTTL, Heartbeat time.Duration
+}
+
+// Host is the binding's side of a node: where its notifications go, and a chunk's id. Its methods
+// run on the node's goroutine, answer at once and never call back into the node. A host may also
+// implement the optional authorities below (SeenCache, ChunkStore, Draws, Timers); NewNode selects
+// them once.
+type Host interface {
+	Event(e NodeEvent)
+	// ChunkID is c's id: the seen cache's key, and the deferred store's.
+	ChunkID(c Chunk) string
+}
+
+// NodeEventKind is what a NodeEvent reports.
+type NodeEventKind uint8
+
+const (
+	// EventGroup is the group machine's Event for Group.
+	EventGroup NodeEventKind = iota + 1
+	// EventFault is a Fault against the peer at End, for its score.
+	EventFault
+	// EventRelationEvicted is a queue at End that evicted a JOIN, GRAFT or PRUNE, which a queue
+	// must never do: the relations with that peer no longer match what it was sent.
+	EventRelationEvicted
+)
+
+// NodeEvent is one notification from the node.
+type NodeEvent struct {
+	Kind  NodeEventKind
+	Group GroupID
+	Event Event
+	End   End
+	Fault Fault
+}
+
+// Registry is the object types the node runs.
+type Registry interface {
+	Type(t TypeID) (ObjectType, bool)
+}
+
+// ObjectType is one type's functions that the node reads (seacast.md §6): its groups' shape and
+// level 1.
+type ObjectType interface {
+	// IndexCount is g's number of indices, and Threshold K, the count a decode needs.
+	IndexCount(g GroupID) int
+	Threshold(g GroupID) int
+	// Verify is level 1, T.verify(c, T.header_of(c)): VerdictDefer while c's gate is closed.
+	Verify(c Chunk) Verdict
+	// Authenticable says whether g's chunks can be checked now: its gate is open.
+	Authenticable(g GroupID) bool
+}
+
+// SeenCache is an optional authority: the ids seen before, accepted or rejected. Without one, the
+// node keeps its own.
+type SeenCache interface {
+	Seen(id string) bool
+	MarkSeen(id string)
+}
+
+// ChunkStore is an optional authority: the chunks the node holds, to serve asks for them. Without
+// one, the node keeps its own.
+type ChunkStore interface {
+	Put(g GroupID, i uint32, c Chunk)
+	Get(g GroupID, i uint32) (Chunk, bool)
+	Drop(g GroupID)
+}
+
+// Draws is an optional authority: the node's random choices. Without one, the node draws from
+// math/rand/v2, with no rank of its own (choose_push's ties go to the larger peer).
+type Draws[P cmp.Ordered] interface {
+	// PushChoice is choose_push's tie-break and draw for chunk i of g.
+	PushChoice(g GroupID, i uint32) PushChoice[P]
+	// OfferDraw is on_offer's draw: an int in [0, n).
+	OfferDraw(n int) int
+	// GossipSample and RelationSample draw k of ps without replacement, for the heartbeat's gossip
+	// and for the relations.
+	GossipSample(ps []P, k int) []P
+	RelationSample(ps []P, k int) []P
+}
+
+// TimerKind names what a node's timer is for.
+type TimerKind string
+
+const (
+	TimerRetry      TimerKind = "retry"
+	TimerPromise    TimerKind = "promise"
+	TimerLastResort TimerKind = "last resort"
+	TimerHeartbeat  TimerKind = "heartbeat"
+	TimerPace       TimerKind = "pace"
+	TimerGroup      TimerKind = "group"
+)
+
+// Timers is the authority a node's timers run on while the node keeps no deadline of its own: fire
+// runs on the node's goroutine d after the call, with the host's time then. A host whose node arms
+// timers implements it; a node that arms one without it panics.
+type Timers interface {
+	After(kind TimerKind, d time.Duration, fire func(now time.Time))
+}
+
+// randDraws is the node's draws without a Draws authority.
+type randDraws[P cmp.Ordered] struct{}
+
+func (randDraws[P]) PushChoice(GroupID, uint32) PushChoice[P] {
+	return PushChoice[P]{Rank: func(P) uint64 { return 0 }, Intn: rand.IntN}
+}
+func (randDraws[P]) OfferDraw(n int) int            { return rand.IntN(n) }
+func (randDraws[P]) GossipSample(ps []P, k int) []P { return sampleOf(ps, k) }
+func (randDraws[P]) RelationSample(ps []P, k int) []P {
+	return sampleOf(ps, k)
+}
+
+// sampleOf is k of ps drawn without replacement, in the order drawn.
+func sampleOf[P any](ps []P, k int) []P {
+	c := append([]P(nil), ps...)
+	for j := range k {
+		r := j + rand.IntN(len(c)-j)
+		c[j], c[r] = c[r], c[j]
+	}
+	return c[:k]
+}

@@ -32,6 +32,9 @@ type Writer struct {
 	nextItem ItemID
 	popOrder uint64
 	nextRef  uint64
+	// newly is the node side's scratch for the indices a holding newly names: only the node's
+	// goroutine calls notePeerHas.
+	newly []uint32
 }
 
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
@@ -46,7 +49,8 @@ type WriterConfig struct {
 // NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
 func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg WriterConfig) *Writer {
 	w := &Writer{room: room, now: now, post: post, cfg: cfg, ends: map[End]*writerEnd{},
-		peerHas: map[End]groupSet{}, mine: groupSet{}, expired: map[GroupID]bool{}}
+		peerHas: map[End]groupSet{}, mine: make(groupSet, 8), expired: map[GroupID]bool{},
+		newly: make([]uint32, 0, 64)}
 	if t, ok := room.(TimedRoom); ok {
 		w.timed = t
 	}
@@ -90,12 +94,12 @@ func (m groupSet) clear(g GroupID, i uint32) {
 	}
 }
 
-// or folds enc into g's bitmap and returns the indices newly set.
-func (m groupSet) or(g GroupID, enc []byte) []uint32 {
+// or folds enc into g's bitmap and returns the indices newly set, appended to dst.
+func (m groupSet) or(g GroupID, enc []byte, dst []uint32) []uint32 {
 	b := m[g]
-	newly := b.Or(enc)
+	dst = b.orInto(enc, dst)
 	m[g] = b
-	return newly
+	return dst
 }
 
 func (m groupSet) has(g GroupID, i uint32) bool { return m[g].Has(i) }
@@ -192,7 +196,8 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 		w.mu.Unlock()
 		return
 	}
-	newly := m.or(g, bits.Bytes())
+	newly := m.or(g, bits.Bytes(), w.newly[:0])
+	w.newly = newly[:0]
 	we := w.ends[end]
 	w.mu.Unlock()
 	if we == nil || len(newly) == 0 {
@@ -319,7 +324,7 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 
 // enqueueOne is Enqueue of an entry of one item, with its one receipt: the node's own sends, without
 // the receipts' slice.
-func (w *Writer) enqueueOne(end End, lane Lane, it EntryItem) ItemReceipt {
+func (w *Writer) enqueueOne(end End, id EntryID, lane Lane, it EntryItem) ItemReceipt {
 	w.mu.Lock()
 	we := w.ends[end]
 	w.mu.Unlock()
@@ -332,7 +337,7 @@ func (w *Writer) enqueueOne(end End, lane Lane, it EntryItem) ItemReceipt {
 		we.mu.Unlock()
 		return rec[0]
 	}
-	w.pushFragment(we, Entry{Fragment: 1, Lane: lane, Items: []EntryItem{it}}, nil, rec[:])
+	w.pushFragment(we, Entry{ID: id, Fragment: 1, Lane: lane, Items: []EntryItem{it}}, nil, rec[:])
 	reports := w.takeEvicted(we)
 	we.mu.Unlock()
 	we.signal()
@@ -340,6 +345,36 @@ func (w *Writer) enqueueOne(end End, lane Lane, it EntryItem) ItemReceipt {
 		w.post(end, r)
 	}
 	return rec[0]
+}
+
+// enqueueEntry is Enqueue of e, which carries no chunk, without the receipts: the node's asks, whose
+// promises open at their write.
+func (w *Writer) enqueueEntry(end End, e Entry) {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return
+	}
+	var buf [8]ItemReceipt
+	rec := buf[:0]
+	if len(e.Items) > len(buf) {
+		rec = make([]ItemReceipt, 0, len(e.Items))
+	}
+	rec = rec[:len(e.Items)]
+	we.mu.Lock()
+	if we.q == nil {
+		we.mu.Unlock()
+		return
+	}
+	e.Fragment = 1
+	w.pushFragment(we, e, nil, rec)
+	reports := w.takeEvicted(we)
+	we.mu.Unlock()
+	we.signal()
+	for _, r := range reports {
+		w.post(end, r)
+	}
 }
 
 // splitEntry is the library's push of a logical entry: one chunk per fragment, the other items on
@@ -454,7 +489,7 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 		return RecoverOwedRelation
 	case Have:
 		if m.Offer && w.live(m.Group) {
-			we.owed.or(m.Group, m.Bits.Bytes())
+			we.owed.or(m.Group, m.Bits.Bytes(), nil)
 			return RecoverOwedOffer
 		}
 		return RecoverNone
@@ -855,7 +890,7 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 	w.mu.Unlock()
 	for _, it := range e.Items {
 		if h, ok := it.Msg.(Have); ok && h.Offer {
-			we.offeredTo.or(h.Group, h.Bits.Bytes())
+			we.offeredTo.or(h.Group, h.Bits.Bytes(), nil)
 		}
 	}
 	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights}, true

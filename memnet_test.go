@@ -17,17 +17,13 @@ import (
 )
 
 // An in-memory binding, for tests: nodes in one process, each link two in-memory streams that
-// carry seacast-bindings.md §2.2's frames. The core gives the state (the node's holdings, the
-// peers' holdings, the pushes), the group machine, the encoding, the relations, the forward's
-// choice of whom to push and offer to, the intake of a holding, what a chunk's arrival does and
-// whom the node's holding goes to, the answer to an ask, the asks on an offer, their retry, the
-// promises and the park, the last resort, the IHAVE limits and what they hold back, the heartbeat's
-// gossip and its pacing, the source's paced holding and, as an option, whom the source pushes, and
-// the ties and the deferred store of a copy that waits for its gate. What the core has no rule for
-// yet (level 1 and its gate, the seen cache and the store, and the asks on a quiet network), and the
-// source's stripe that the older tests keep, this binding supplies in the simplest form itself. Every rule it applies,
-// its own or the core's, is named below as a memRule and counted. Its own are the list of what a
-// core node has still to take over before a binding can be this thin.
+// carry seacast-bindings.md §2.2's frames. Each node is the core's Node, which applies the rules,
+// keeps the seen cache and the store, and sends through its Writer. This binding gives it its
+// events (links, frames, the publish, the gate's opening, the write reports), its host (the faults
+// and the group events, a chunk's id), its timers on the binding's clock, its draws, and level 1
+// and the gate (memType). It writes each writer's entries to the streams as they are queued. Two
+// rules stay its own: the source's stripe that the older tests keep, and the asks on a quiet
+// network. Every rule applied, the core's or its own, is named below as a memRule and counted.
 
 // memRule names a rule this binding applies: one of its own, or the core's where the binding still
 // calls it by hand.
@@ -64,15 +60,14 @@ const (
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
 
+// memNode is one node of the in-memory network: the core's Node, and what this binding gives it.
+// It is the node's Host, its Timers and its Draws; its registry is memType, level 1 and the gate.
 type memNode struct {
-	// Node is the core's state of the node, which the rules here change until they move into it.
+	// Node is the core's node, whose events this binding calls.
 	*Node[int]
 	id      int
 	forward bool
-	links   []int
 	asked   map[GroupID]*Bits // every index the node asked, by either rule, for the tests
-	store   map[GroupID]map[uint32]Chunk
-	seen    map[string]bool // the seen cache by chunk id: true where a chunk was stored under the id
 	// gateClosed, with the net's gate, says the group's gate is closed.
 	gateClosed bool
 	net        *memNet
@@ -80,22 +75,54 @@ type memNode struct {
 	faults     []memFault // what the node's score would be told, in order
 	// refs is the queue attached to each link's end, which flush writes from.
 	refs map[int]QueueRef
+	// reports are the writer's reports the node has still to take (Written).
+	reports []memReport
+	// draw is where the gossip's next draw starts among the eligible links.
+	draw int
+}
+
+// memReport is one writer's report for the node, for an end.
+type memReport struct {
+	end End
+	r   Report
 }
 
 // memQueueCap is a link's queue: room for anything a test sends, so no send is refused.
 const memQueueCap = 1 << 20
 
-// send is the node's send of m to p through its writer, written to the stream at once: the writer's
-// queue is flushed after each send, so the frames go out in the order the rules sent them.
-func (n *memNode) send(p int, m Message) { n.sendMarked(p, m, 0) }
+// node is the node with the net's switches as its config: the tests set them after the net is
+// made, so the node reads them at each event.
+func (n *memNode) node() *Node[int] {
+	n.Node.cfg = n.net.config(n)
+	return n.Node
+}
 
-// sendMarked is send with a chunk's marks.
-func (n *memNode) sendMarked(p int, m Message, marks ChunkMarks) {
-	n.Node.send(p, m, marks)
+// config is the node's Config from the net's switches and constants.
+func (net *memNet) config(n *memNode) Config {
+	duty := DutyNone
+	if n.forward {
+		duty = DutyForward
+	}
+	return Config{Duty: duty, RNode: net.rNode, SourceR: net.sourceR, ServeLimit: net.limit,
+		Relations: net.relations, RelationParams: memRelParams, ForkDigest: memDigest, Paced: net.paced,
+		AskOnOffer: net.askOnOffer, Retry: net.retry, LastResort: net.lastResort, IHaveLimits: net.limits,
+		MaxIHaveMessages: net.maxIHaveMessages, MaxIHaveLength: net.maxIHaveLength, Gossip: net.gossip,
+		DLazy: net.dLazy, GossipFactor: net.gossipFactor, GossipWindows: memGossipWindows,
+		PacedGossip: net.pacedGossip, PendingPerPeer: net.pendingPerPeer, HaveTTL: 1, Window: memWindow,
+		RetrySlack: memRetrySlack, Promise: memPromise, ParkTTL: memParkTTL, Heartbeat: memHeartbeat}
+}
+
+// sent is the node's hook on each send: the asks are noted for the tests, and the writer's entries
+// for p go to the stream at once, so the frames go out in the order the rules sent them.
+func (n *memNode) sent(p int, asks []AskItem) {
+	for _, a := range asks {
+		n.noteAsked(a.Group, a.Index)
+	}
 	n.flush(p)
 }
 
-// flush writes every entry the writer has for p to the stream, in the order it hands them out.
+// flush writes every entry the writer has for p to the stream, in the order it hands them out: an
+// entry's messages in order, then its asks as one WANT per group.
 func (n *memNode) flush(p int) {
 	ref := n.refs[p]
 	for {
@@ -108,12 +135,119 @@ func (n *memNode) flush(p int) {
 		}
 		b, mode := n.w.Finalize(ref, b)
 		if mode == WriteBytes {
+			wants := make([]Want, 0, 1)
 			for _, it := range b.Entry.Items {
+				if a := it.Ask; a != nil {
+					k := slices.IndexFunc(wants, func(w Want) bool { return w.Group == a.Group })
+					if k < 0 {
+						wants = append(wants, Want{Group: a.Group})
+						k = len(wants) - 1
+					}
+					wants[k].Bits.Set(a.Index)
+					continue
+				}
 				n.net.send(n.id, p, it.Msg)
+			}
+			for _, w := range wants {
+				n.net.send(n.id, p, w)
 			}
 		}
 		n.w.Done(ref, b, WriteOK, n.net.now)
 	}
+}
+
+// written gives the node the writer's reports, in the order posted.
+func (n *memNode) written() {
+	for k := 0; k < len(n.reports); k++ {
+		r := n.reports[k]
+		n.node().Written(n.net.now, r.end, r.r)
+	}
+	n.reports = n.reports[:0]
+}
+
+// Event is the node's notification: a group's event, kept in order, or a fault against a peer.
+func (n *memNode) Event(e NodeEvent) {
+	switch e.Kind {
+	case EventGroup:
+		n.events = append(n.events, e.Event)
+	case EventFault:
+		p, _ := n.Peer(e.End)
+		n.fault(p, e.Fault)
+	default:
+		n.net.t.Fatalf("node %d: event %+v, which no queue here causes", n.id, e)
+	}
+}
+
+// ChunkID is c's id (ChunkID); every chunk a test here sends has one.
+func (n *memNode) ChunkID(c Chunk) string { return n.net.chunkID(c) }
+
+// After arms the node's timer of kind for d from now: it runs on the net's clock.
+func (n *memNode) After(kind TimerKind, d time.Duration, fire func(time.Time)) {
+	n.after(string(kind), d, func() {
+		n.node()
+		fire(n.net.now)
+		n.written()
+	})
+}
+
+// PushChoice is the binding's choose_push: the peer's index as the tie-break, a draw that always
+// takes the first place left, and no guard.
+func (n *memNode) PushChoice(GroupID, uint32) PushChoice[int] { return memPushChoice }
+
+// OfferDraw keeps the candidates' order.
+func (n *memNode) OfferDraw(k int) int { return k - 1 }
+
+// GossipSample takes the eligible in turn, from where the last draw stopped.
+func (n *memNode) GossipSample(ps []int, k int) []int {
+	var out []int
+	for j := range k {
+		out = append(out, ps[(n.draw+j)%len(ps)])
+	}
+	n.draw += k
+	return out
+}
+
+// RelationSample takes the first candidates.
+func (n *memNode) RelationSample(ps []int, k int) []int { return ps[:k] }
+
+// memType is the payload as the in-memory network runs it, for one node: n indices, complete at
+// k = n. Level 1 is the bytes the source published, and with the net's gate a chunk is deferred while
+// the node's gate is closed.
+type memType struct{ n *memNode }
+
+// memReg is a node's registry: the payload alone.
+type memReg struct{ n *memNode }
+
+func (r memReg) Type(t TypeID) (ObjectType, bool) {
+	if t != TypePayload {
+		return nil, false
+	}
+	return memType(r), true
+}
+
+func (t memType) IndexCount(GroupID) int     { return t.n.net.n }
+func (t memType) Threshold(GroupID) int      { return t.n.net.k }
+func (t memType) Authenticable(GroupID) bool { return !t.n.gateClosed }
+func (t memType) Verify(c Chunk) Verdict {
+	if t.n.gateClosed {
+		return VerdictDefer
+	}
+	if want, ok := t.n.net.valid[c.Index]; !ok || c.Group != t.n.net.group || !bytes.Equal(c.Data, want) {
+		return VerdictReject
+	}
+	return VerdictAccept
+}
+
+// relEnv is the node's relation env, as the tests read its JOIN.
+func (n *memNode) relEnv() nodeRelEnv[int] { return n.node().relEnv() }
+
+// remember is the node's gossip_history.put, as a test calls it for chunks it puts at a node.
+func (n *memNode) remember(c Chunk) { n.node().remember(c) }
+
+// onMessage is a frame from the node's link to from, handed to the node.
+func (n *memNode) onMessage(from int, m Message) {
+	n.node().Frame(n.net.now, n.ends[from], m)
+	n.written()
 }
 
 // The core's state that the tests read goes through these accessors. When the state moves into the
@@ -157,8 +291,8 @@ type memNet struct {
 	n, k    int
 	rNode   int // R_NODE, the forward's push budget
 	limit   int // SERVE_LIMIT; 0 bounds nothing
-	// sourceR: the source pushes each chunk to sourceR links (R) through the core's SourcePlan; 0 keeps
-	// the binding's stripe.
+	// sourceR: the source pushes each chunk to sourceR links (R) through the core's Publish and its
+	// SourcePlan; 0 keeps the binding's stripe.
 	sourceR int
 	// askOnOffer: an offer is asked for at once, through the core's OnOffer, instead of being
 	// ignored.
@@ -203,23 +337,38 @@ type memNet struct {
 	noTimerBaseline bool
 }
 
+// memRules names, for each of the core node's rules, the memRule it counts under.
+var memRules = [nrRules]memRule{
+	nrSourceHolding: ruleSourceHolding, nrSourceLead: ruleSourceLead, nrOriginAcked: ruleOriginAcked,
+	nrSourceStripe: ruleSourceStripe, nrSourcePlan: ruleSourcePlan, nrDefer: ruleDefer, nrTieWait: ruleTieWait,
+	nrResume: ruleResume, nrGate: ruleGate, nrAccept: ruleAccept, nrHolding: ruleHolding, nrAck: ruleAck,
+	nrForward: ruleForward, nrForwardRel: ruleForwardRel, nrOffer: ruleOffer, nrOffered: ruleOffered,
+	nrPeerHas: rulePeerHas, nrRetry: ruleRetry, nrPromise: rulePromise, nrLastResort: ruleLastResort,
+	nrAskParked: ruleAskParked, nrHoldBack: ruleHoldBack, nrHeartbeat: ruleHeartbeat, nrGossip: ruleGossip,
+	nrPace: rulePace, nrServe: ruleServe,
+}
+
 func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
 		now: memNow}
 	for i := range n {
+		nd := &memNode{id: i, forward: forward[i], asked: map[GroupID]*Bits{}, net: net, refs: map[int]QueueRef{},
+			reports: make([]memReport, 0, 16)}
 		clock := func() time.Time { return net.now }
-		w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock, func(End, Report) {}, WriterConfig{})
-		net.nodes = append(net.nodes, &memNode{Node: newNode[int](w), id: i, forward: forward[i],
-			asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{}, net: net,
-			refs: map[int]QueueRef{}})
+		w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock,
+			func(e End, r Report) { nd.reports = append(nd.reports, memReport{e, r}) }, WriterConfig{})
+		nd.Node = NewNode[int](net.config(nd), nd, w, memReg{nd})
+		nd.hooks = nodeHooks[int]{rule: func(r nodeRule) { net.rule(memRules[r]) }, sent: nd.sent}
+		net.nodes = append(net.nodes, nd)
 	}
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
 			net.streams[d] = &bytes.Buffer{}
 			net.order = append(net.order, d)
 			n := net.nodes[d[0]]
-			n.links = append(n.links, d[1])
-			n.refs[d[1]] = n.w.attach(n.linkUp(d[1]), NewQueue(memQueueCap, nil))
+			nd := n.node()
+			n.refs[d[1]] = nd.AttachQueue(net.now, nd.LinkUp(net.now, d[1], ConnUnknown, nil).End(),
+				NewQueue(memQueueCap, nil))
 		}
 	}
 	if _, test := t.(*testing.T); test {
@@ -293,8 +442,8 @@ func (net *memNet) peek(a, b int) Message {
 }
 
 // closeLink closes the link between a and b, as a connection closes: its two streams go, with what
-// waits on them, and each end drops the other from its links and forgets it (gone). Closing a link
-// that isn't there fails the test.
+// waits on them, and each end's node takes the link down (LinkDown). Closing a link that isn't there
+// fails the test.
 func (net *memNet) closeLink(a, b int) {
 	for _, d := range [][2]int{{a, b}, {b, a}} {
 		if net.streams[d] == nil {
@@ -303,100 +452,17 @@ func (net *memNet) closeLink(a, b int) {
 		delete(net.streams, d)
 		net.order = slices.DeleteFunc(net.order, func(e [2]int) bool { return e == d })
 		n := net.nodes[d[0]]
-		n.links = slices.DeleteFunc(n.links, func(p int) bool { return p == d[1] })
-		n.gone(d[1])
-		n.linkDown(d[1])
+		n.node().LinkDown(net.now, Link{end: n.ends[d[1]]})
 		delete(n.refs, d[1])
+		n.written()
 	}
 }
-
-// gone is the close of the node's connection to p (seacast-lite.md §8.1): the core's per-connection
-// state goes through PeerGone, and p's relations through Relations.Close.
-func (n *memNode) gone(p int) {
-	PeerGone(PeerState[int]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
-		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
-	n.rel.Close(p)
-}
-
-func (n *memNode) env() memEnv { return memEnv{n} }
 
 // memPushChoice is the binding's choose_push: the peer's index as the tie-break, a draw that
 // always takes the first place left, and no guard.
 var memPushChoice = PushChoice[int]{
 	Rank: func(p int) uint64 { return uint64(p) }, // lint:ignore uintcast -- a node index.
 	Intn: func(int) int { return 0 },
-}
-
-// holding is the node's holding of g. It claims complete alone, never claim_all, which no rule here
-// sends. For a group the node publishes with the net's paced source, it names what is acknowledged
-// and is complete once that is every chunk (the core's OriginClaims).
-func (n *memNode) holding(g GroupID) Have {
-	if o := n.origin[g]; o != nil {
-		b := o.Acked()
-		_, done := OriginClaims(b, n.net.n)
-		return Have{Group: g, Bits: b, Complete: done}
-	}
-	h := Have{Group: g, Complete: n.m.Lookup(g) != nil && n.m.Lookup(g).State == Complete}
-	if e := n.mine[g]; e != nil {
-		h.Bits = append(Bits(nil), e.Bits...)
-	}
-	return h
-}
-
-// sendHolding is send_have (§4.2): the node's holding of g to each of to.
-func (n *memNode) sendHolding(g GroupID, to []int) {
-	h := n.holding(g)
-	for _, p := range to {
-		n.send(p, h)
-	}
-}
-
-// scope is suppression_scope (§4.2): the links that may push g's family to the node. Without the
-// core's relations, every link may.
-func (n *memNode) scope(g GroupID) []int {
-	if n.net.relations { // the payload's one family and, at M = 1, its one colour
-		return n.rel.InPushers(g.Type(), 0, 0)
-	}
-	return n.links
-}
-
-// joined says whether the link to p has joined type t. Without the core's relations no link sends
-// a JOIN, and every link counts as joined to the payload, the one type every node runs, as a
-// gossipsub link to a topic both ends subscribe to.
-func (n *memNode) joined(p int, t TypeID) bool {
-	if n.net.relations {
-		return n.rel.Joined(p, t)
-	}
-	return t == TypePayload
-}
-
-// hold stores c and claims it, as the source does and as a test puts a chunk at a node directly.
-func (n *memNode) hold(c Chunk) {
-	n.keep(c)
-	n.claim(c.Group, c.Index)
-}
-
-// keep stores c under its index and records its id as stored: seen, and a copy of it acknowledged.
-func (n *memNode) keep(c Chunk) {
-	if n.store[c.Group] == nil {
-		n.store[c.Group] = map[uint32]Chunk{}
-	}
-	n.store[c.Group][c.Index] = c
-	n.seen[n.net.chunkID(c)] = true
-}
-
-// claim sets index i of g in the node's holding, and says whether it was not there yet.
-func (n *memNode) claim(g GroupID, i uint32) bool {
-	e := n.mine[g]
-	if e == nil {
-		e = &Holding{}
-		n.mine[g] = e
-	}
-	if e.Bits.Has(i) {
-		return false
-	}
-	e.Bits.Set(i)
-	return true
 }
 
 // chunkID is c's id (ChunkID); every chunk a test here sends has one.
@@ -408,141 +474,25 @@ func (net *memNet) chunkID(c Chunk) string {
 	return id
 }
 
-// answer is an answer to p's ask: recorded as pushed, as every chunk sent to p is, and marked an
-// answer for the writer.
-func (n *memNode) answer(p int, c Chunk) {
-	e, _ := n.pushed.Entry(p, c.Group)
-	e.Bits.Set(c.Index)
-	n.sendMarked(p, c, MarkSolicited)
-}
-
-func (n *memNode) push(p int, c Chunk) {
-	e, _ := n.pushed.Entry(p, c.Group)
-	e.Bits.Set(c.Index)
-	n.sendMarked(p, c, MarkPush)
-}
-
-// publish is the source: its holding first, then each chunk to one link, striped, or with the
-// net's sourceR to the links the core's SourcePlan chooses. With the net's paced source, a link's
-// first chunk follows its lead in place of the whole holding.
+// publish is the source: with the net's sourceR, the core's Publish; otherwise the core's publish
+// with the binding's stripe, chunk i to link i mod degree, in index order.
 func (n *memNode) publish(chunks []Chunk) {
-	for _, c := range chunks {
-		n.hold(c)
-		n.remember(c)
-	}
-	g := chunks[0].Group
-	n.m.CheckCompletion(n.env(), g)
-	targets, sends, rule := n.sourcePushes(g, chunks)
-	if n.net.paced {
-		o := &Origin[int]{}
-		n.origin[g] = o
-		for _, c := range chunks {
-			o.Plan(c.Index, targets[c.Index])
-		}
-		for _, s := range sends {
-			if b, ok := o.Lead(s.Peer, s.Index); ok {
-				n.net.rule(ruleSourceLead)
-				_, done := OriginClaims(b, n.net.n)
-				n.send(s.Peer, Have{Group: g, Bits: b, Complete: done})
-			}
-			n.net.rule(rule)
-			n.push(s.Peer, chunks[s.Index])
-		}
-		return
-	}
-	n.net.rule(ruleSourceHolding)
-	n.sendHolding(g, n.links)
-	for _, s := range sends {
-		n.net.rule(rule)
-		n.push(s.Peer, chunks[s.Index])
-	}
-}
-
-// sourcePushes is whom the source pushes each chunk of g to, and the sends in their order. Without
-// the net's sourceR it is the binding's stripe, chunk i to link i mod degree, in index order; with
-// it, the core's SourcePlan. chunks are the whole group's, by index.
-func (n *memNode) sourcePushes(g GroupID, chunks []Chunk) ([][]int, []SourceSend[int], memRule) {
+	nd := n.node()
 	if n.net.sourceR > 0 {
-		count := uint32(len(chunks)) // lint:ignore uintcast -- a test's chunk count.
-		targets, sends := SourcePlan(memSourceEnv{n, g}, n.peers, n.pushed, g, count, n.net.sourceR)
-		return targets, sends, ruleSourcePlan
-	}
-	var targets [][]int
-	var sends []SourceSend[int]
-	for i, c := range chunks {
-		p := n.links[i%len(n.links)]
-		targets = append(targets, []int{p})
-		sends = append(sends, SourceSend[int]{Peer: p, Index: c.Index})
-	}
-	return targets, sends, ruleSourceStripe
-}
-
-// memSourceEnv is the source's SourceEnv for a memNode and the group it publishes: its pool is the
-// one a forwarding node pushes over, every link, or with the net's relations its out-pushees, or
-// every link when it has none; every link's interest is ALL, its choice memPushChoice, and a push
-// noted is recorded as pushed.
-type memSourceEnv struct {
-	n *memNode
-	g GroupID
-}
-
-func (e memSourceEnv) Pool(uint32) []int {
-	if e.n.net.relations { // the payload's one family and, at M = 1, its one colour
-		if out := e.n.rel.OutPushees(e.g.Type(), 0, 0); len(out) > 0 {
-			return out
-		}
-	}
-	return e.n.links
-}
-func (e memSourceEnv) Interest(int) *Bits            { return nil }
-func (e memSourceEnv) Choice(uint32) PushChoice[int] { return memPushChoice }
-func (e memSourceEnv) NotePush(p int, i uint32) {
-	en, _ := e.n.pushed.Entry(p, e.g)
-	en.Bits.Set(i)
-}
-
-func (n *memNode) onMessage(from int, m Message) {
-	switch m := m.(type) {
-	case Chunk:
-		n.net.rule(ruleAccept)
-		OnChunk(memChunkEnv{n}, &n.asks, from, m, n.net.chunkID(m))
-	case Join:
-		n.rel.OnJoin(n.relEnv(), from, m)
-	case Graft:
-		n.rel.OnGraft(n.relEnv(), from, m)
-	case Prune:
-		n.rel.OnPrune(n.relEnv(), from, m)
-	case Have:
-		if m.Offer {
-			n.net.rule(ruleOffered)
-			if n.net.askOnOffer {
-				n.ihave.Frame(from)
-				var w Bits
-				for _, i := range OnOffer(memOfferEnv{n}, &n.asks, from, m, n.net.now, memWindow) {
-					w.Set(i)
-					n.noteAsked(m.Group, i)
-				}
-				if len(w) > 0 {
-					n.want(from, m.Group, w)
-				}
-				return
+		nd.Publish(n.net.now, PublishInput{Shards: chunks})
+	} else {
+		nd.publish(chunks, func(GroupID) ([][]int, []SourceSend[int]) {
+			var targets [][]int
+			var sends []SourceSend[int]
+			for i, c := range chunks {
+				p := nd.links[i%len(nd.links)]
+				targets = append(targets, []int{p})
+				sends = append(sends, SourceSend[int]{Peer: p, Index: c.Index})
 			}
-			if !ValidHave(m, n.net.n) {
-				n.fault(from, FaultInvalidOffer)
-			}
-			return
-		}
-		n.net.rule(rulePeerHas)
-		n.peers.OnHolding(memHoldEnv{n}, from, m)
-	case Want:
-		answer, _ := OnWant(memWantEnv{n}, n.peers, n.served, from, m)
-		for _, i := range answer {
-			n.net.rule(ruleServe)
-			n.answer(from, n.store[m.Group][i])
-		}
-	default:
-		n.net.t.Fatalf("node %d: %T, which no rule here sends", n.id, m)
+			return targets, sends
+		}, nrSourceStripe)
 	}
+	n.written()
 }
 
 // memNow is where the binding's clock starts, which stands still until a timer fires, memWindow
@@ -596,14 +546,24 @@ func (net *memNet) closeGate(d time.Duration, nodes ...int) {
 	}
 }
 
-// openGate is the gate's opening for the group (on_block_installed), through the core's OpenGate:
-// the net's group is the one its root commits, and every group under the root is released.
+// openGate is the gate's opening for the group (on_block_installed), through the core's
+// BlockInstalled: the net's group is the one its root commits.
 func (n *memNode) openGate() {
-	n.net.rule(ruleGate)
 	n.gateClosed = false
 	g := n.net.group
-	OpenGate(memGateEnv{memReleaseEnv{n}}, &n.pending, &n.ties, g.Key(), func(GroupID) bool { return true }, []GroupID{g})
+	n.node().BlockInstalled(n.net.now, g.Key(), g)
+	n.written()
 }
+
+// memDigest is the JOIN's fork digest, and memRelParams the payload's relations at M = 1, kept as
+// seacast-lite.md's mesh is (SYMMETRIC; §6.1).
+var (
+	memDigest    = [4]byte{0xde, 0xad, 0xbe, 0xef}
+	memRelParams = RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+)
+
+// memGossipWindows is how many heartbeats' chunks the history keeps: stock gossipsub's 3.
+const memGossipWindows = 3
 
 // armed is the number of timers armed and not yet run.
 func (net *memNet) armed() int { return len(net.timers) }
@@ -693,116 +653,6 @@ func (net *memNet) checkTimers() {
 	}
 }
 
-// want sends p one WANT of w's indices of g. With the net's retry each arms the retry for when the
-// window has closed, and opens a promise, with its timer, unless one is open to p for the chunk.
-func (n *memNode) want(p int, g GroupID, w Bits) {
-	n.send(p, Want{Group: g, Bits: w})
-	if !n.net.retry {
-		return
-	}
-	for _, i := range w.Indices() {
-		n.after("retry", memWindow+memRetrySlack, func() { n.retry(g, i) })
-		if at := n.net.now; n.promises.Open(g, i, p, at) {
-			n.after("promise", memPromise, func() { n.promiseDue(g, i, p, at) })
-		}
-	}
-}
-
-// promiseDue is a promise's timer: the core's Due, which parks p for g if the promise opened at at
-// is still open.
-func (n *memNode) promiseDue(g GroupID, i uint32, p int, at time.Time) {
-	n.net.rule(rulePromise)
-	n.promises.Due(g, i, p, at, n.net.now, memParkTTL)
-}
-
-// retry is the retry's timer: the core's RetryOffer for chunk i of g.
-func (n *memNode) retry(g GroupID, i uint32) {
-	n.net.rule(ruleRetry)
-	RetryOffer(memRetryEnv{n}, &n.asks, g, i, n.net.now, memWindow)
-}
-
-// lastResort is last_resort for chunk i of g, from the retry or an offer: with the net's
-// lastResort the core's Arm, whose timer runs askParked, and otherwise nothing.
-func (n *memNode) lastResort(g GroupID, i uint32) {
-	n.net.rule(ruleLastResort)
-	if n.net.lastResort {
-		n.lastResorts.Arm(memRetryEnv{n}, g, i, memPromise)
-	}
-}
-
-// holdBack keeps the ask of chunk i of g for the node's next heartbeat, armed now if it isn't:
-// heartbeats fall every memHeartbeat from memNow.
-func (n *memNode) holdBack(g GroupID, i uint32) {
-	n.net.rule(ruleHoldBack)
-	n.heldBack.Hold(g, i)
-	n.armBeat()
-}
-
-// remember is gossip_history.put, with the net's gossip: c joins the history, and the node's next
-// heartbeat is armed if it isn't.
-func (n *memNode) remember(c Chunk) {
-	if !n.net.gossip {
-		return
-	}
-	n.history.Put(c.Group, c.Index)
-	n.armBeat()
-}
-
-// armBeat arms the node's next heartbeat if it isn't armed: heartbeats fall every memHeartbeat
-// from memNow.
-func (n *memNode) armBeat() {
-	if !n.beat {
-		n.beat = true
-		n.after("heartbeat", memHeartbeat-n.net.now.Sub(memNow)%memHeartbeat, n.heartbeat)
-	}
-}
-
-// heartbeat is the node's heartbeat: the core's HeartbeatLimits, whose retry is the node's, and,
-// with the net's gossip, its HeartbeatGossip, or with the paced gossip its PaceHeartbeat, the next
-// heartbeat armed while the history holds a chunk.
-func (n *memNode) heartbeat() {
-	n.net.rule(ruleHeartbeat)
-	n.beat = false
-	HeartbeatLimits(&n.ihave, &n.heldBack, n.retry)
-	if n.net.gossip {
-		if n.net.pacedGossip {
-			PaceHeartbeat(memGossipEnv{n}, &n.history, &n.pace, n.net.now, n.net.dLazy, n.net.gossipFactor,
-				memGossipWindows)
-			n.armPace()
-		} else {
-			HeartbeatGossip(memGossipEnv{n}, &n.history, n.peers, n.pushed, n.net.dLazy, n.net.gossipFactor,
-				memGossipWindows)
-		}
-		if !n.history.Empty() {
-			n.armBeat()
-		}
-	}
-}
-
-// armPace arms the node's next pace tick, memPaceTick from now, if it isn't armed and a job waits.
-// Heartbeats fall at whole ticks from memNow, so the ticks fall where a ticker started at the first
-// job and never stopped would put them; at a heartbeat's instant the tick comes after it.
-func (n *memNode) armPace() {
-	if !n.ticking && n.pace.Len() > 0 {
-		n.ticking = true
-		n.after("pace", memPaceTick, n.paceTick)
-	}
-}
-
-// paceTick is the paced gossip's tick: the core's OnPaceTick, the next tick armed while a job waits.
-func (n *memNode) paceTick() {
-	n.net.rule(rulePace)
-	n.ticking = false
-	OnPaceTick(memGossipEnv{n}, &n.pace, n.peers, n.pushed, n.net.now, memHeartbeat)
-	n.armPace()
-}
-
-// askParked is the last resort's timer: the core's AskParked for chunk i of g.
-func (n *memNode) askParked(g GroupID, i uint32) {
-	n.net.rule(ruleAskParked)
-	n.lastResorts.AskParked(memRetryEnv{n}, &n.asks, g, i, n.net.now, memWindow, memRetrySlack)
-}
-
 // noteAsked records that the node asked index i of g.
 func (n *memNode) noteAsked(g GroupID, i uint32) {
 	if n.asked[g] == nil {
@@ -842,441 +692,22 @@ func (n *memNode) ask(g GroupID) bool {
 	for _, p := range n.links {
 		if w := wants[p]; w != nil {
 			n.net.rule(ruleAsk)
-			n.send(p, Want{Group: g, Bits: *w})
+			n.node().send(p, Want{Group: g, Bits: *w}, 0)
 		}
 	}
+	n.written()
 	return len(wants) > 0
-}
-
-// memEnv is the group machine's Env for a memNode: a type of n indices, all wanted, that completes
-// at k = n and has no decode and no later duty.
-type memEnv struct{ n *memNode }
-
-func (e memEnv) Now() time.Time { return e.n.net.now }
-func (e memEnv) After(time.Duration, Timer) {
-	e.n.net.t.Fatal("a later duty armed, for a type without one")
-}
-func (e memEnv) Event(_ GroupID, ev Event) { e.n.events = append(e.n.events, ev) }
-func (e memEnv) Known(GroupID) bool        { return true }
-func (e memEnv) Holdings() Holdings        { return e.n.mine }
-func (e memEnv) Interest(GroupID) *Bits {
-	var all Bits
-	for i := range e.n.net.n {
-		all.Set(uint32(i))
-	}
-	return &all
-}
-func (e memEnv) IndexCount(GroupID) int                    { return e.n.net.n }
-func (e memEnv) Threshold(GroupID) int                     { return e.n.net.k }
-func (e memEnv) DecodeAtK(GroupID) bool                    { return false }
-func (e memEnv) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
-func (e memEnv) KnownAt(GroupID) (time.Time, bool)         { return time.Time{}, false }
-func (e memEnv) Expired(GroupID) bool                      { return false }
-func (e memEnv) DropQueuedAsks(GroupID)                    {}
-func (e memEnv) ClosePromises(g GroupID)                   { e.n.promises.CloseGroup(g) }
-func (e memEnv) SendHolding(g GroupID)                     { e.n.sendHolding(g, e.n.scope(g)) }
-func (e memEnv) DropGroup(g GroupID)                       { DropGroup(memDropEnv{}, &e.n.history, &e.n.pace, g) }
-func (e memEnv) StartDecode(GroupID, uint64) (int, bool)   { return 0, false }
-func (e memEnv) JudgeProbe(GroupID)                        {}
-func (e memEnv) SettleByClaims(GroupID) bool               { return false }
-
-// memDropEnv is drop_group's DropGroupEnv for a memNode: its streams are the wire, so nothing waits
-// in a queue to be discarded. A memNode never decodes, so its groups never fail and drop_group never
-// runs.
-type memDropEnv struct{}
-
-func (memDropEnv) DiscardQueued(GroupID) {}
-
-// memChunkEnv is on_chunk's ChunkEnv for a memNode. Level 1 is the bytes the source published,
-// and with the net's gate a chunk is deferred while the node's gate is closed; the deferred copy
-// ties its sender through the core's Ties and is not kept, so no copy waits. Nothing expires or
-// leaves the live window; the net's group is open from the
-// start, and a chunk fills it alone, at its own index. The node keeps no probe, standing ask or
-// rebuilt chunk; its promises, with the net's retry, a chunk's arrival closes. The group machine is
-// the node's, and a forwarding node forwards by the core's Forward.
-type memChunkEnv struct{ n *memNode }
-
-func (e memChunkEnv) Seen(mid string) bool                       { _, ok := e.n.seen[mid]; return ok }
-func (e memChunkEnv) Pending(mid string) bool                    { return e.n.pending.Has(mid) }
-func (e memChunkEnv) Accepted(mid string) bool                   { return e.n.seen[mid] }
-func (e memChunkEnv) Project(c Chunk) []Projection               { return []Projection{{c.Group, c.Index}} }
-func (e memChunkEnv) ProbeAnswer(GroupID, uint32, int)           {}
-func (e memChunkEnv) Expired(GroupID) bool                       { return false }
-func (e memChunkEnv) Live(Chunk) bool                            { return true }
-func (e memChunkEnv) Fault(p int, f Fault)                       { e.n.fault(p, f) }
-func (e memChunkEnv) Opened(g GroupID) bool                      { return g == e.n.net.group }
-func (e memChunkEnv) Received(g GroupID, i uint32) bool          { _, ok := e.n.store[g][i]; return ok }
-func (e memChunkEnv) Rebuilt(GroupID, uint32) bool               { return false }
-func (e memChunkEnv) ServeStanding(GroupID, uint32)              {}
-func (e memChunkEnv) ServeWaitingProbe(GroupID, uint32)          {}
-func (e memChunkEnv) Claim(g GroupID, i uint32) bool             { return e.n.claim(g, i) }
-func (e memChunkEnv) CheckCompletion(g GroupID)                  { e.n.m.CheckCompletion(e.n.env(), g) }
-func (e memChunkEnv) Scope(g GroupID) []int                      { return e.n.scope(g) }
-func (e memChunkEnv) Store(_ GroupID, _ uint32, c Chunk, _ bool) { e.n.keep(c) }
-func (e memChunkEnv) Invalid(g GroupID) bool {
-	s := e.n.m.Lookup(g)
-	return s != nil && s.State == Invalid
-}
-func (e memChunkEnv) MarkSeen(mid string) {
-	if _, ok := e.n.seen[mid]; !ok {
-		e.n.seen[mid] = false
-	}
-}
-func (e memChunkEnv) Verify(c Chunk) Verdict {
-	if e.n.gateClosed {
-		return VerdictDefer
-	}
-	if want, ok := e.n.net.valid[c.Index]; !ok || c.Group != e.n.net.group || !bytes.Equal(c.Data, want) {
-		return VerdictReject
-	}
-	return VerdictAccept
-}
-func (e memChunkEnv) SendHave(to []int, g GroupID, claim bool) {
-	if claim {
-		e.n.net.rule(ruleHolding)
-	} else {
-		e.n.net.rule(ruleAck)
-	}
-	e.n.sendHolding(g, to)
-}
-func (e memChunkEnv) Duty(GroupID) Duty {
-	if e.n.forward {
-		return DutyForward
-	}
-	return DutyNone
-}
-func (e memChunkEnv) Forward(from int, c Chunk, _ []Projection) {
-	n := e.n
-	pushers, rule := n.links, ruleForward
-	if n.net.relations { // the payload's one family and, at M = 1, its one colour
-		pushers, rule = n.rel.OutPushees(c.Group.Type(), 0, 0), ruleForwardRel
-	}
-	push, offer := Forward(n.peers, n.pushed, c.Group, c.Index, from, pushers, n.net.rNode,
-		func(int) bool { return true }, memPushChoice)
-	for _, p := range push {
-		n.net.rule(rule)
-		n.push(p, c)
-	}
-	var one Bits
-	one.Set(c.Index)
-	for _, p := range offer {
-		if b := OfferBits(n.peers, n.pushed, p, c.Group, one, nil); len(b) > 0 {
-			n.net.rule(ruleOffer)
-			n.send(p, Have{Group: c.Group, Bits: b, Offer: true})
-		}
-	}
-	n.remember(c)
-}
-
-// ClosePromises is close_promises: chunk i of g arrived, and what was kept to ask for it goes: its
-// promises, its offers and the last resort's count.
-func (e memChunkEnv) ClosePromises(g GroupID, i uint32) {
-	e.n.promises.Close(g, i)
-	e.n.offers.Close(g, i)
-	e.n.lastResorts.Forget(g, i)
-}
-func (e memChunkEnv) Tie(p int, c Chunk) {
-	e.n.net.rule(ruleTieWait)
-	e.n.ties.Tie(memTieEnv(e), p, c, 0)
-}
-func (e memChunkEnv) Defer(p int, c Chunk) {
-	if !e.n.gateClosed {
-		e.n.net.t.Fatalf("node %d: a chunk from %d deferred, where no gate is closed", e.n.id, p)
-	}
-	e.n.net.rule(ruleDefer)
-	lim := Limits{PendingPerPeer: e.n.net.pendingPerPeer}
-	if _, again := e.n.pending.Defer(memDeferEnv{memTieEnv(e)}, &e.n.ties, p, c, e.n.net.chunkID(c), lim); again {
-		e.n.net.t.Fatalf("node %d: a chunk from %d found its gate open at defer, where level 1 answers at once", e.n.id, p)
-	}
-}
-func (e memChunkEnv) Open(GroupID, Chunk) {
-	e.n.net.t.Fatalf("node %d: a group opened, where the net's is open from the start", e.n.id)
-}
-
-// memTieEnv is tie's TieEnv for a memNode: the group's root is its key, every chunk names slot 0,
-// which stays live, nothing expires, every group is admitted, the net's group has its count from the
-// start, and a tie closes the sender's promise in the core's Promises.
-type memTieEnv struct{ n *memNode }
-
-func (e memTieEnv) Root(c Chunk) [32]byte                     { return c.Group.Key() }
-func (e memTieEnv) Slot(Chunk) uint64                         { return 0 }
-func (e memTieEnv) Expired(GroupID) bool                      { return false }
-func (e memTieEnv) Live(uint64) bool                          { return true }
-func (e memTieEnv) Admitted(int, GroupID) bool                { return true }
-func (e memTieEnv) ClosePromiseOf(g GroupID, i uint32, p int) { e.n.promises.CloseFrom(g, i, p) }
-func (e memTieEnv) IndexCount(GroupID) (uint32, bool)         { return memCount(e.n), true }
-
-// memDeferEnv is defer's DeferEnv for a memNode: a tie's reads, and level 1 the chunk env's.
-type memDeferEnv struct{ memTieEnv }
-
-func (e memDeferEnv) Verify(c Chunk) Verdict { return memChunkEnv(e.memTieEnv).Verify(c) }
-
-// memCount is the net's chunk count as an index count.
-func memCount(n *memNode) uint32 { return uint32(n.net.n) }
-
-// memReleaseEnv is a release's ReleaseEnv for a memNode: nothing expires, the root commits the
-// net's group alone, every link joined the payload, the park and the last resort's count are the
-// core's Promises and LastResorts, and the offer table is the node's. A dropped offer closes the
-// peer's promise; the recovery is the node's retry.
-type memReleaseEnv struct{ n *memNode }
-
-func (e memReleaseEnv) Expired(GroupID) bool                { return false }
-func (e memReleaseEnv) Commits(g GroupID) bool              { return g == e.n.net.group }
-func (e memReleaseEnv) LiftPark(p int, g GroupID)           { e.n.promises.Unpark(p, g) }
-func (e memReleaseEnv) IndexCount(GroupID) (uint32, bool)   { return memCount(e.n), true }
-func (e memReleaseEnv) Joined(int, GroupID) bool            { return true }
-func (e memReleaseEnv) Holds(g GroupID, i uint32) bool      { return e.n.mine.Held(g, i) }
-func (e memReleaseEnv) AddOffer(p int, g GroupID, i uint32) { memOfferEnv(e).AddOffer(p, g, i) }
-func (e memReleaseEnv) Authenticable(GroupID) bool          { return !e.n.gateClosed }
-func (e memReleaseEnv) RetryOffer(g GroupID, i uint32)      { e.n.retry(g, i) }
-func (e memReleaseEnv) ClearAskedParked(g GroupID, i uint32, p int) {
-	e.n.lastResorts.Discard(g, i, p)
-}
-func (e memReleaseEnv) DropOffer(p int, g GroupID, i uint32) {
-	e.n.offers.Drop(p, g, i)
-	e.n.promises.CloseFrom(g, i, p)
-}
-
-// memGateEnv is the gate's opening's GateEnv for a memNode: a release's, a copy resumed through the
-// core's OnValidated with level 1, no ask from before the gate to test, the ledger the chunks offered
-// and not held, in index order, and its retry the core's RetryOffer at once.
-type memGateEnv struct{ memReleaseEnv }
-
-func (e memGateEnv) Resume(w Waiting[int]) {
-	e.n.net.rule(ruleResume)
-	c := memChunkEnv(e.memReleaseEnv)
-	OnValidated(c, &e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
-}
-func (e memGateEnv) DropOutside(GroupID) {}
-func (e memGateEnv) Ledger(g GroupID) []uint32 {
-	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
-}
-func (e memGateEnv) RetryOffer(g GroupID, i uint32) {
-	RetryOffer(memRetryEnv(e.memReleaseEnv), &e.n.asks, g, i, e.n.net.now, memWindow)
-}
-
-// memHoldEnv is on_holding's HoldingEnv for a memNode: no group expires, every group is admitted,
-// a holding lives one heartbeat, and there is no window to release. A chunk is acknowledged at
-// its source only with the net's paced source. No rule here sends a claim of a whole group.
-type memHoldEnv struct{ n *memNode }
-
-func (e memHoldEnv) Expired(GroupID) bool         { return false }
-func (e memHoldEnv) IndexCount(GroupID) int       { return e.n.net.n }
-func (e memHoldEnv) Admitted(int, GroupID) bool   { return true }
-func (e memHoldEnv) Joined(p int, t TypeID) bool  { return e.n.joined(p, t) }
-func (e memHoldEnv) HaveTTL() int                 { return 1 }
-func (e memHoldEnv) Fault(p int, f Fault)         { e.n.fault(p, f) }
-func (e memHoldEnv) Release(int, GroupID, uint32) {}
-func (e memHoldEnv) OriginAcked(g GroupID, i uint32) {
-	o := e.n.origin[g]
-	if o == nil {
-		return
-	}
-	offer, newly := o.Ack(i, e.n.links)
-	if !newly {
-		return
-	}
-	e.n.net.rule(ruleOriginAcked)
-	e.n.sendHolding(g, e.n.scope(g))
-	var b Bits
-	b.Set(i)
-	for _, p := range offer {
-		e.n.send(p, Have{Group: g, Bits: b, Offer: true})
-	}
-}
-func (e memHoldEnv) NoteClaim(p int, _ GroupID) {
-	e.n.net.t.Fatalf("node %d: a claim from %d, which no rule here makes", e.n.id, p)
-}
-
-// memWantEnv is on_want's WantEnv for a memNode: every link's interest is ALL, so no index is
-// outside, every group is admitted, and the net's SERVE_LIMIT holds. No rule here sends a probe.
-type memWantEnv struct{ n *memNode }
-
-func (e memWantEnv) Joined(p int, t TypeID) bool       { return e.n.joined(p, t) }
-func (e memWantEnv) Expired(GroupID) bool              { return false }
-func (e memWantEnv) IndexBound(GroupID) int            { return e.n.net.n }
-func (e memWantEnv) Outside(int, GroupID, uint32) bool { return false }
-func (e memWantEnv) AdmittedGroup(int, GroupID) bool   { return true }
-func (e memWantEnv) ServeLimit(GroupID) int            { return e.n.net.limit }
-func (e memWantEnv) Fault(p int, f Fault)              { e.n.fault(p, f) }
-func (e memWantEnv) Held(g GroupID, i uint32) bool     { _, ok := e.n.store[g][i]; return ok }
-func (e memWantEnv) ProbeOfClaim(p int, _ GroupID, _ uint32) bool {
-	e.n.net.t.Fatalf("node %d: a probe from %d, which no rule here makes", e.n.id, p)
-	return false
-}
-func (e memWantEnv) ServeProbe(p int, _ GroupID, _ uint32) {
-	e.n.net.t.Fatalf("node %d: a probe's answer to %d, which no rule here makes", e.n.id, p)
-}
-
-// memOfferEnv is on_offer's OfferEnv for a memNode: nothing expires or waits for a start delay,
-// every group is admitted and every index wanted; nothing may be pulled while the node's gate is
-// closed, and its ties are the core's Ties. With the net's
-// limits, its IHAVE limits and what they hold back are the core's IHaveLimits and HeldBack.
-// Its offer table is each chunk's offerers in order; with the net's retry, its open asks and parks
-// are the core's Promises, and its last resort is the node's (lastResort). Its draw keeps the
-// candidates' order.
-type memOfferEnv struct{ n *memNode }
-
-func (e memOfferEnv) Expired(GroupID) bool           { return false }
-func (e memOfferEnv) IndexCount(GroupID) int         { return e.n.net.n }
-func (e memOfferEnv) Admitted(int, GroupID) bool     { return true }
-func (e memOfferEnv) Deferred(int, Have) bool        { return false }
-func (e memOfferEnv) Wants(GroupID, uint32) bool     { return true }
-func (e memOfferEnv) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
-func (e memOfferEnv) Gated(GroupID, uint32) bool     { return e.n.gateClosed }
-func (e memOfferEnv) Tied(p int, g GroupID, i uint32) bool {
-	return e.n.ties.Tied(p, g, i)
-}
-func (e memOfferEnv) Parked(p int, g GroupID) bool { return e.n.promises.Parked(p, g, e.n.net.now) }
-func (e memOfferEnv) Outstanding(p int, g GroupID, i uint32) bool {
-	return e.n.promises.Promised(p, g, i)
-}
-func (e memOfferEnv) Intn(n int) int { return n - 1 }
-func (e memOfferEnv) OverLimits(p int) bool {
-	return e.n.net.limits && e.n.ihave.Over(p, e.n.net.maxIHaveMessages, e.n.net.maxIHaveLength)
-}
-func (e memOfferEnv) Asked(p int)                         { e.n.ihave.Ask(p) }
-func (e memOfferEnv) Fault(p int, f Fault)                { e.n.fault(p, f) }
-func (e memOfferEnv) AddOffer(p int, g GroupID, i uint32) { e.n.offers.Add(p, g, i) }
-func (e memOfferEnv) LastResort(g GroupID, i uint32)      { e.n.lastResort(g, i) }
-func (e memOfferEnv) HoldBack(_ int, g GroupID, i uint32) { e.n.holdBack(g, i) }
-
-// memRetryEnv is retry_offer's RetryEnv for a memNode: nothing expires, the ties are the core's
-// Ties, the park is the core's Promises', and a chunk's announcers are the core's Offers', among the
-// node's links, ranked alike (the larger link first beyond the ordered list).
-// The pull stops as the node's machine stops it. It is the last resort's LastResortEnv too, its
-// queue taking every ask; the last resort itself is the node's (lastResort).
-type memRetryEnv struct{ n *memNode }
-
-func (e memRetryEnv) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
-func (e memRetryEnv) Expired(GroupID) bool          { return false }
-func (e memRetryEnv) Announcers(g GroupID, i uint32) []int {
-	return e.n.offers.Announcers(g, i, e.n.links, func(int) uint64 { return 0 })
-}
-func (e memRetryEnv) Parked(p int, g GroupID) bool { return e.n.promises.Parked(p, g, e.n.net.now) }
-func (e memRetryEnv) Tied(p int, g GroupID, i uint32) bool {
-	return e.n.ties.Tied(p, g, i)
-}
-func (e memRetryEnv) Outstanding(p int, g GroupID, i uint32) bool {
-	return e.n.promises.Promised(p, g, i)
-}
-func (e memRetryEnv) StopPull(g GroupID) bool {
-	s := e.n.m.Lookup(g)
-	return s != nil && s.StopPull
-}
-func (e memRetryEnv) RetryLater(g GroupID, i uint32) {
-	e.n.after("retry", memWindow+memRetrySlack, func() { e.n.retry(g, i) })
-}
-func (e memRetryEnv) Ask(p int, g GroupID, i uint32) {
-	var w Bits
-	w.Set(i)
-	e.n.noteAsked(g, i)
-	e.n.want(p, g, w)
-}
-func (e memRetryEnv) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
-func (e memRetryEnv) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
-	e.n.after("last resort", d, func() { e.n.askParked(g, i) })
-}
-func (e memRetryEnv) Enqueue(p int, g GroupID, i uint32) bool {
-	e.Ask(p, g, i)
-	return true
-}
-
-// memGossipEnv is the heartbeat gossip's GossipEnv for a memNode. Its eligible links are those
-// outside the node's relations: with the net's relations, those that push the payload's one family
-// neither to it nor from it; without them, every link of a node that doesn't forward and none of
-// one that does, which pushes to each. Every link is joined, and admitted. Its draw takes the
-// eligible in turn, from where the last draw stopped. Every group is gossiped (the payload's
-// ANNOUNCE_EXTRA is SAMPLE), every link's interest is ALL, and every offer is sent. It is the paced
-// gossip's PaceEnv too: a link stays connected.
-type memGossipEnv struct{ n *memNode }
-
-// memGossipWindows is how many heartbeats' chunks the history keeps: stock gossipsub's 3.
-const memGossipWindows = 3
-
-func (e memGossipEnv) Eligible() []int {
-	n := e.n
-	var related []int
-	switch {
-	case n.net.relations: // the payload's one family and, at M = 1, its one colour
-		related = slices.Concat(n.rel.OutPushees(TypePayload, 0, 0), n.rel.InPushers(TypePayload, 0, 0))
-	case n.forward:
-		related = n.links
-	}
-	var out []int
-	for _, p := range n.links {
-		if n.joined(p, TypePayload) && !slices.Contains(related, p) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-func (e memGossipEnv) Sample(ps []int, k int) []int {
-	var out []int
-	for j := range k {
-		out = append(out, ps[(e.n.draw+j)%len(ps)])
-	}
-	e.n.draw += k
-	return out
-}
-func (e memGossipEnv) Connected(p int) bool        { return slices.Contains(e.n.links, p) }
-func (e memGossipEnv) Gossiped(GroupID) bool       { return true }
-func (e memGossipEnv) Interest(int, GroupID) *Bits { return nil }
-func (e memGossipEnv) Announce(p int, g GroupID, b Bits) {
-	e.n.net.rule(ruleGossip)
-	e.n.send(p, Have{Group: g, Bits: b, Offer: true})
-}
-
-// memRelEnv is the relations' RelationEnv for a memNode: the payload only, its one family, at
-// M = 1, kept as seacast-lite.md's mesh is (SYMMETRIC; §6.1), every link with interest ALL. Its
-// draws take the first candidates, and its queues admit every message.
-type memRelEnv struct{ n *memNode }
-
-var (
-	memDigest    = [4]byte{0xde, 0xad, 0xbe, 0xef}
-	memRelParams = RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
-)
-
-func (n *memNode) relEnv() memRelEnv { return memRelEnv{n} }
-
-func (e memRelEnv) Now() time.Time                       { return time.Unix(0, 0) }
-func (e memRelEnv) RunsType(t TypeID) bool               { return t == TypePayload }
-func (e memRelEnv) RelationParams(TypeID) RelationParams { return memRelParams }
-func (e memRelEnv) OurJoin(t TypeID) Join {
-	d := DutyNone
-	if e.n.forward {
-		d = DutyForward
-	}
-	return Join{ObjectType: t, ForkDigest: memDigest, Interest: InterestAll, Duty: d, Colours: memRelParams.M}
-}
-func (e memRelEnv) Send(p int, m Message, _ bool) bool { e.n.send(p, m); return true }
-func (e memRelEnv) HasRoom(int) bool                   { return true }
-func (e memRelEnv) Wake(int)                           {}
-func (e memRelEnv) FamiliesWithDuty(TypeID) []FamilyID {
-	if e.n.forward {
-		return []FamilyID{0}
-	}
-	return nil
-}
-func (e memRelEnv) WantsFamily(TypeID, FamilyID) bool { return true }
-func (e memRelEnv) Covers(_ int, _ TypeID, j Join, _ FamilyID) bool {
-	return j.Interest == InterestAll
-}
-func (e memRelEnv) FastUplink() bool             { return false }
-func (e memRelEnv) Sample(ps []int, k int) []int { return ps[:k] }
-func (e memRelEnv) Announce(p int, _ TypeID, _ FamilyID, _ Colour) {
-	if len(e.n.mine) > 0 {
-		e.n.net.t.Fatalf("node %d: an announcement to %d, which no rule here makes", e.n.id, p)
-	}
 }
 
 // join opens every link: each end sends its JOIN as it opens the link (§4.1's send_join), so the
 // two cross and neither is answered.
 func (net *memNet) join() {
 	for _, n := range net.nodes {
-		for _, p := range n.links {
-			n.rel.SendJoin(n.relEnv(), p, n.relEnv().OurJoin(TypePayload))
+		nd := n.node()
+		for _, p := range nd.links {
+			nd.joinLink(p)
 		}
+		n.written()
 	}
 	net.deliver()
 }
@@ -1290,7 +721,8 @@ func (net *memNet) heartbeats() int {
 		}
 		moved := false
 		for _, n := range net.nodes {
-			n.rel.MaintainRelations(n.relEnv(), TypePayload)
+			n.node().upkeep(net.now)
+			n.written()
 			moved = net.deliver() || moved
 		}
 		if !moved {
@@ -1304,6 +736,9 @@ func (net *memNet) payload(n int) []Chunk {
 	var k [32]byte
 	k[0] = 0x5e
 	net.group, net.n, net.k = NewGroupID(TypePayload, k, 0), n, n
+	for _, nd := range net.nodes {
+		nd.node().Known(net.now, net.group)
+	}
 	net.valid = map[uint32][]byte{}
 	var chunks []Chunk
 	for i := range uint32(n) {

@@ -1,0 +1,431 @@
+package seacast
+
+import (
+	"cmp"
+	"slices"
+	"time"
+)
+
+// The rules' environments over a Node: each reads the node's state, its config and its host's
+// authorities. What the node keeps no state for yet answers as a node that has none: no group
+// expires and every slot is live, every group is admitted and every index wanted, no type decodes,
+// and no probe or claim of a whole group is made.
+
+func (n *Node[P]) env() nodeEnv[P]       { return nodeEnv[P]{n} }
+func (n *Node[P]) relEnv() nodeRelEnv[P] { return nodeRelEnv[P]{n} }
+
+// nodeEnv is the group machine's Env.
+type nodeEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeEnv[P]) Now() time.Time { return e.n.now }
+func (e nodeEnv[P]) After(d time.Duration, t Timer) {
+	e.n.after(TimerGroup, d, func() { e.n.m.Timer(e.n.env(), t) })
+}
+func (e nodeEnv[P]) Event(g GroupID, ev Event) {
+	e.n.host.Event(NodeEvent{Kind: EventGroup, Group: g, Event: ev})
+}
+func (e nodeEnv[P]) Known(g GroupID) bool { _, ok := e.n.objectType(g); return ok }
+func (e nodeEnv[P]) Holdings() Holdings   { return e.n.mine }
+func (e nodeEnv[P]) Interest(g GroupID) *Bits {
+	var all Bits
+	for i := range e.n.indexCount(g) {
+		all.Set(uint32(i)) // lint:ignore uintcast -- an index below the group's count.
+	}
+	return &all
+}
+func (e nodeEnv[P]) IndexCount(g GroupID) int { return e.n.indexCount(g) }
+func (e nodeEnv[P]) Threshold(g GroupID) int {
+	if t, ok := e.n.objectType(g); ok {
+		return t.Threshold(g)
+	}
+	return 0
+}
+func (e nodeEnv[P]) DecodeAtK(GroupID) bool                    { return false }
+func (e nodeEnv[P]) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
+func (e nodeEnv[P]) KnownAt(GroupID) (time.Time, bool)         { return time.Time{}, false }
+func (e nodeEnv[P]) Expired(GroupID) bool                      { return false }
+func (e nodeEnv[P]) DropQueuedAsks(GroupID)                    {}
+func (e nodeEnv[P]) ClosePromises(g GroupID)                   { e.n.promises.CloseGroup(g) }
+func (e nodeEnv[P]) SendHolding(g GroupID)                     { e.n.sendHolding(g, e.n.scope(g)) }
+func (e nodeEnv[P]) DropGroup(g GroupID) {
+	DropGroup(nodeDropEnv{}, &e.n.history, &e.n.pace, g)
+}
+func (e nodeEnv[P]) StartDecode(GroupID, uint64) (int, bool) { return 0, false }
+func (e nodeEnv[P]) JudgeProbe(GroupID)                      {}
+func (e nodeEnv[P]) SettleByClaims(GroupID) bool             { return false }
+
+// nodeDropEnv is drop_group's DropGroupEnv. No type decodes yet, so no group fails and drop_group
+// never runs: the writer's queues keep what they hold.
+type nodeDropEnv struct{}
+
+func (nodeDropEnv) DiscardQueued(GroupID) {}
+
+// nodeChunkEnv is on_chunk's ChunkEnv. Level 1 is the type's, and a chunk whose gate is closed is
+// deferred in the node's Pending, its sender tied through its Ties. A chunk fills its own group at
+// its own index. A forwarding node forwards by Forward.
+type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeChunkEnv[P]) Seen(mid string) bool                       { return e.n.isSeen(mid) }
+func (e nodeChunkEnv[P]) Pending(mid string) bool                    { return e.n.pending.Has(mid) }
+func (e nodeChunkEnv[P]) Accepted(mid string) bool                   { return e.n.ids[mid] }
+func (e nodeChunkEnv[P]) Project(c Chunk) []Projection               { return []Projection{{c.Group, c.Index}} }
+func (e nodeChunkEnv[P]) ProbeAnswer(GroupID, uint32, P)             {}
+func (e nodeChunkEnv[P]) Expired(GroupID) bool                       { return false }
+func (e nodeChunkEnv[P]) Live(Chunk) bool                            { return true }
+func (e nodeChunkEnv[P]) Fault(p P, f Fault)                         { e.n.fault(p, f) }
+func (e nodeChunkEnv[P]) Opened(g GroupID) bool                      { return e.n.open[g] }
+func (e nodeChunkEnv[P]) Received(g GroupID, i uint32) bool          { _, ok := e.n.chunk(g, i); return ok }
+func (e nodeChunkEnv[P]) Rebuilt(GroupID, uint32) bool               { return false }
+func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32)              {}
+func (e nodeChunkEnv[P]) ServeWaitingProbe(GroupID, uint32)          {}
+func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool             { return e.n.claim(g, i) }
+func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)                  { e.n.m.CheckCompletion(e.n.env(), g) }
+func (e nodeChunkEnv[P]) Scope(g GroupID) []P                        { return e.n.scope(g) }
+func (e nodeChunkEnv[P]) Store(_ GroupID, _ uint32, c Chunk, _ bool) { e.n.keep(c) }
+func (e nodeChunkEnv[P]) MarkSeen(mid string)                        { e.n.markSeen(mid) }
+func (e nodeChunkEnv[P]) Duty(GroupID) Duty                          { return e.n.cfg.Duty }
+func (e nodeChunkEnv[P]) Invalid(g GroupID) bool {
+	s := e.n.m.Lookup(g)
+	return s != nil && s.State == Invalid
+}
+func (e nodeChunkEnv[P]) Verify(c Chunk) Verdict {
+	t, ok := e.n.objectType(c.Group)
+	if !ok {
+		return VerdictReject
+	}
+	return t.Verify(c)
+}
+func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
+	if claim {
+		e.n.count(nrHolding)
+	} else {
+		e.n.count(nrAck)
+	}
+	e.n.sendHolding(g, to)
+}
+
+// Forward pushes c to the peers Forward chooses, among every link or, with the node's relations, its
+// out-pushees, and offers it to the rest, less what OfferBits drops. c joins the gossip's history.
+func (e nodeChunkEnv[P]) Forward(from P, c Chunk, _ []Projection) {
+	n := e.n
+	pushers, rule := n.links, nrForward
+	if n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
+		pushers, rule = n.rel.OutPushees(c.Group.Type(), 0, 0), nrForwardRel
+	}
+	push, offer := Forward(n.peers, n.pushed, c.Group, c.Index, from, pushers, n.cfg.RNode,
+		func(P) bool { return true }, n.draws.PushChoice(c.Group, c.Index))
+	for _, p := range push {
+		n.count(rule)
+		n.push(p, c)
+	}
+	var one Bits
+	one.Set(c.Index)
+	for _, p := range offer {
+		if b := OfferBits(n.peers, n.pushed, p, c.Group, one, nil); len(b) > 0 {
+			n.count(nrOffer)
+			n.send(p, Have{Group: c.Group, Bits: b, Offer: true}, 0)
+		}
+	}
+	n.remember(c)
+}
+
+// ClosePromises is close_promises: chunk i of g arrived, and what was kept to ask for it goes: its
+// promises, its offers and the last resort's count.
+func (e nodeChunkEnv[P]) ClosePromises(g GroupID, i uint32) {
+	e.n.promises.Close(g, i)
+	e.n.offers.Close(g, i)
+	e.n.lastResorts.Forget(g, i)
+}
+func (e nodeChunkEnv[P]) Tie(p P, c Chunk) {
+	e.n.count(nrTieWait)
+	e.n.ties.Tie(nodeTieEnv[P](e), p, c, 0)
+}
+
+// Defer keeps c in the node's Pending within PendingPerPeer reservations per peer, its sender tied.
+// Where level 1 answers otherwise now, the gate opened meanwhile, and c goes on through on_validated.
+func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
+	e.n.count(nrDefer)
+	mid := e.n.host.ChunkID(c)
+	lim := Limits{PendingPerPeer: e.n.cfg.PendingPerPeer}
+	if v, again := e.n.pending.Defer(nodeDeferEnv[P]{nodeTieEnv[P](e)}, &e.n.ties, p, c, mid, lim); again {
+		OnValidated(e, &e.n.asks, p, c, mid, v)
+	}
+}
+
+// Open opens g at its first valid chunk: open_group. The node keeps nothing beyond its group yet.
+func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) { e.n.open[g] = true }
+
+// nodeTieEnv is tie's TieEnv: the group's root is its key, and every chunk names slot 0, which stays
+// live. A tie closes the sender's promise in the node's Promises.
+type nodeTieEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeTieEnv[P]) Root(c Chunk) [32]byte                   { return c.Group.Key() }
+func (e nodeTieEnv[P]) Slot(Chunk) uint64                       { return 0 }
+func (e nodeTieEnv[P]) Expired(GroupID) bool                    { return false }
+func (e nodeTieEnv[P]) Live(uint64) bool                        { return true }
+func (e nodeTieEnv[P]) Admitted(P, GroupID) bool                { return true }
+func (e nodeTieEnv[P]) ClosePromiseOf(g GroupID, i uint32, p P) { e.n.promises.CloseFrom(g, i, p) }
+func (e nodeTieEnv[P]) IndexCount(g GroupID) (uint32, bool) {
+	c := e.n.indexCount(g)
+	return uint32(c), c > 0 // lint:ignore uintcast -- a group's index count.
+}
+
+// nodeDeferEnv is defer's DeferEnv: a tie's reads, and level 1 the type's.
+type nodeDeferEnv[P cmp.Ordered] struct{ nodeTieEnv[P] }
+
+func (e nodeDeferEnv[P]) Verify(c Chunk) Verdict { return nodeChunkEnv[P](e.nodeTieEnv).Verify(c) }
+
+// nodeReleaseEnv is a release's ReleaseEnv for the gate of the root that commits committed. The park
+// and the last resort's count are the node's Promises and LastResorts, and the offer table is its
+// own. A dropped offer closes the peer's promise; the recovery is the node's retry.
+type nodeReleaseEnv[P cmp.Ordered] struct {
+	n         *Node[P]
+	committed GroupID
+}
+
+func (e nodeReleaseEnv[P]) Expired(GroupID) bool    { return false }
+func (e nodeReleaseEnv[P]) Commits(g GroupID) bool  { return g == e.committed }
+func (e nodeReleaseEnv[P]) LiftPark(p P, g GroupID) { e.n.promises.Unpark(p, g) }
+func (e nodeReleaseEnv[P]) IndexCount(g GroupID) (uint32, bool) {
+	return nodeTieEnv[P]{e.n}.IndexCount(g)
+}
+func (e nodeReleaseEnv[P]) Joined(p P, g GroupID) bool        { return e.n.joined(p, g.Type()) }
+func (e nodeReleaseEnv[P]) Holds(g GroupID, i uint32) bool    { return e.n.mine.Held(g, i) }
+func (e nodeReleaseEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.offers.Add(p, g, i) }
+func (e nodeReleaseEnv[P]) Authenticable(g GroupID) bool      { return e.n.authenticable(g) }
+func (e nodeReleaseEnv[P]) RetryOffer(g GroupID, i uint32)    { e.n.retry(g, i) }
+func (e nodeReleaseEnv[P]) ClearAskedParked(g GroupID, i uint32, p P) {
+	e.n.lastResorts.Discard(g, i, p)
+}
+func (e nodeReleaseEnv[P]) DropOffer(p P, g GroupID, i uint32) {
+	e.n.offers.Drop(p, g, i)
+	e.n.promises.CloseFrom(g, i, p)
+}
+
+// nodeGateEnv is the gate's opening's GateEnv: a release's, a copy resumed through on_validated
+// with level 1, no ask from before the gate to test, the ledger the chunks offered and not held, in
+// index order, and its retry RetryOffer at once.
+type nodeGateEnv[P cmp.Ordered] struct{ nodeReleaseEnv[P] }
+
+func (e nodeGateEnv[P]) Resume(w Waiting[P]) {
+	e.n.count(nrResume)
+	c := nodeChunkEnv[P]{e.n}
+	OnValidated(c, &e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
+}
+func (e nodeGateEnv[P]) DropOutside(GroupID) {}
+func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
+	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
+}
+func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
+	RetryOffer(nodeRetryEnv[P]{e.n}, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
+}
+
+// nodeHoldEnv is on_holding's HoldingEnv: a holding lives HaveTTL heartbeats, and there is no window
+// to release. A chunk is acknowledged at its source for a group published with Paced.
+type nodeHoldEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeHoldEnv[P]) Expired(GroupID) bool       { return false }
+func (e nodeHoldEnv[P]) IndexCount(g GroupID) int   { return e.n.indexCount(g) }
+func (e nodeHoldEnv[P]) Admitted(P, GroupID) bool   { return true }
+func (e nodeHoldEnv[P]) Joined(p P, t TypeID) bool  { return e.n.joined(p, t) }
+func (e nodeHoldEnv[P]) HaveTTL() int               { return e.n.cfg.HaveTTL }
+func (e nodeHoldEnv[P]) Fault(p P, f Fault)         { e.n.fault(p, f) }
+func (e nodeHoldEnv[P]) Release(P, GroupID, uint32) {}
+func (e nodeHoldEnv[P]) NoteClaim(P, GroupID)       {}
+func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
+	n := e.n
+	o := n.origin[g]
+	if o == nil {
+		return
+	}
+	offer, newly := o.Ack(i, n.links)
+	if !newly {
+		return
+	}
+	n.count(nrOriginAcked)
+	n.sendHolding(g, n.scope(g))
+	var b Bits
+	b.Set(i)
+	for _, p := range offer {
+		n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+	}
+}
+
+// nodeWantEnv is on_want's WantEnv: every link's interest is ALL, so no index is outside, and
+// SERVE_LIMIT is the config's. No probe is made.
+type nodeWantEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeWantEnv[P]) Joined(p P, t TypeID) bool            { return e.n.joined(p, t) }
+func (e nodeWantEnv[P]) Expired(GroupID) bool                 { return false }
+func (e nodeWantEnv[P]) IndexBound(g GroupID) int             { return e.n.indexCount(g) }
+func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool      { return false }
+func (e nodeWantEnv[P]) AdmittedGroup(P, GroupID) bool        { return true }
+func (e nodeWantEnv[P]) ServeLimit(GroupID) int               { return e.n.cfg.ServeLimit }
+func (e nodeWantEnv[P]) Fault(p P, f Fault)                   { e.n.fault(p, f) }
+func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool        { _, ok := e.n.chunk(g, i); return ok }
+func (e nodeWantEnv[P]) ProbeOfClaim(P, GroupID, uint32) bool { return false }
+func (e nodeWantEnv[P]) ServeProbe(P, GroupID, uint32)        {}
+
+// nodeOfferEnv is on_offer's OfferEnv: nothing waits for a start delay, nothing may be pulled while
+// its gate is closed, and the ties, the promises, the IHAVE limits and what they hold back are the
+// node's. Its draw is the node's.
+type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeOfferEnv[P]) Expired(GroupID) bool               { return false }
+func (e nodeOfferEnv[P]) IndexCount(g GroupID) int           { return e.n.indexCount(g) }
+func (e nodeOfferEnv[P]) Admitted(P, GroupID) bool           { return true }
+func (e nodeOfferEnv[P]) Deferred(P, Have) bool              { return false }
+func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool         { return true }
+func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool     { return e.n.mine.Held(g, i) }
+func (e nodeOfferEnv[P]) Gated(g GroupID, _ uint32) bool     { return !e.n.authenticable(g) }
+func (e nodeOfferEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
+func (e nodeOfferEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
+func (e nodeOfferEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
+	return e.n.promises.Promised(p, g, i)
+}
+func (e nodeOfferEnv[P]) Intn(k int) int { return e.n.draws.OfferDraw(k) }
+func (e nodeOfferEnv[P]) OverLimits(p P) bool {
+	return e.n.cfg.IHaveLimits && e.n.ihave.Over(p, e.n.cfg.MaxIHaveMessages, e.n.cfg.MaxIHaveLength)
+}
+func (e nodeOfferEnv[P]) Asked(p P)                         { e.n.ihave.Ask(p) }
+func (e nodeOfferEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
+func (e nodeOfferEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.offers.Add(p, g, i) }
+func (e nodeOfferEnv[P]) LastResort(g GroupID, i uint32)    { e.n.lastResort(g, i) }
+func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i) }
+
+// nodeRetryEnv is retry_offer's RetryEnv, and the last resort's LastResortEnv: the ties, the park and
+// a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
+// the ordered list). The pull stops as the group machine stops it. Its queue takes every ask.
+type nodeRetryEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
+func (e nodeRetryEnv[P]) Expired(GroupID) bool          { return false }
+func (e nodeRetryEnv[P]) Announcers(g GroupID, i uint32) []P {
+	return e.n.offers.Announcers(g, i, e.n.links, func(P) uint64 { return 0 })
+}
+func (e nodeRetryEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
+func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
+func (e nodeRetryEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
+	return e.n.promises.Promised(p, g, i)
+}
+func (e nodeRetryEnv[P]) StopPull(g GroupID) bool {
+	s := e.n.m.Lookup(g)
+	return s != nil && s.StopPull
+}
+func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
+	e.n.after(TimerRetry, e.n.cfg.Window+e.n.cfg.RetrySlack, func() { e.n.retry(g, i) })
+}
+func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {
+	var w Bits
+	w.Set(i)
+	e.n.want(p, g, w)
+}
+func (e nodeRetryEnv[P]) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
+func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
+	e.n.after(TimerLastResort, d, func() { e.n.askParked(g, i) })
+}
+func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
+	e.Ask(p, g, i)
+	return true
+}
+
+// nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible
+// links are those outside the node's relations: with them, those that push the payload's one family
+// neither to it nor from it; without them, every link of a node that doesn't forward and none of one
+// that does, which pushes to each. Every group is gossiped (the payload's ANNOUNCE_EXTRA is SAMPLE),
+// every link's interest is ALL, and every offer is sent.
+type nodeGossipEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeGossipEnv[P]) Eligible() []P {
+	n := e.n
+	var related []P
+	switch {
+	case n.cfg.Relations: // the payload's one family and, at M = 1, its one colour
+		related = slices.Concat(n.rel.OutPushees(TypePayload, 0, 0), n.rel.InPushers(TypePayload, 0, 0))
+	case n.cfg.Duty == DutyForward:
+		related = n.links
+	}
+	var out []P
+	for _, p := range n.links {
+		if n.joined(p, TypePayload) && !slices.Contains(related, p) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+func (e nodeGossipEnv[P]) Sample(ps []P, k int) []P  { return e.n.draws.GossipSample(ps, k) }
+func (e nodeGossipEnv[P]) Connected(p P) bool        { return slices.Contains(e.n.links, p) }
+func (e nodeGossipEnv[P]) Gossiped(GroupID) bool     { return true }
+func (e nodeGossipEnv[P]) Interest(P, GroupID) *Bits { return nil }
+func (e nodeGossipEnv[P]) Announce(p P, g GroupID, b Bits) {
+	e.n.count(nrGossip)
+	e.n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+}
+
+// nodeRelEnv is the relations' RelationEnv: the types the registry names, the config's relation
+// parameters (one family, 0), every link with interest ALL. A relation's message the writer takes or
+// owes counts as sent.
+type nodeRelEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeRelEnv[P]) Now() time.Time                       { return e.n.now }
+func (e nodeRelEnv[P]) RunsType(t TypeID) bool               { _, ok := e.n.reg.Type(t); return ok }
+func (e nodeRelEnv[P]) RelationParams(TypeID) RelationParams { return e.n.cfg.RelationParams }
+func (e nodeRelEnv[P]) OurJoin(t TypeID) Join {
+	return Join{ObjectType: t, ForkDigest: e.n.cfg.ForkDigest, Interest: InterestAll, Duty: e.n.cfg.Duty,
+		Colours: e.n.cfg.RelationParams.M}
+}
+func (e nodeRelEnv[P]) Send(p P, m Message, _ bool) bool {
+	return e.n.send(p, m, 0).Fate != Discarded
+}
+func (e nodeRelEnv[P]) HasRoom(P) bool { return true }
+func (e nodeRelEnv[P]) Wake(P)         {}
+func (e nodeRelEnv[P]) FamiliesWithDuty(TypeID) []FamilyID {
+	if e.n.cfg.Duty == DutyForward {
+		return []FamilyID{0}
+	}
+	return nil
+}
+func (e nodeRelEnv[P]) WantsFamily(TypeID, FamilyID) bool { return true }
+func (e nodeRelEnv[P]) Covers(_ P, _ TypeID, j Join, _ FamilyID) bool {
+	return j.Interest == InterestAll
+}
+func (e nodeRelEnv[P]) FastUplink() bool         { return false }
+func (e nodeRelEnv[P]) Sample(ps []P, k int) []P { return e.n.draws.RelationSample(ps, k) }
+
+// Announce is join_push's announcement: the node's holding of each group of t it holds, to p, in the
+// groups' order.
+func (e nodeRelEnv[P]) Announce(p P, t TypeID, _ FamilyID, _ Colour) {
+	var gs []GroupID
+	for g := range e.n.mine {
+		if g.Type() == t {
+			gs = append(gs, g)
+		}
+	}
+	slices.Sort(gs)
+	for _, g := range gs {
+		e.n.send(p, e.n.holding(g), 0)
+	}
+}
+
+// nodeSourceEnv is the source's SourceEnv for the group it publishes: its pool is every link, or
+// with the node's relations its out-pushees, or every link when it has none; every link's interest is
+// ALL, its choice the node's draws', and a push noted is recorded as pushed.
+type nodeSourceEnv[P cmp.Ordered] struct {
+	n *Node[P]
+	g GroupID
+}
+
+func (e nodeSourceEnv[P]) Pool(uint32) []P {
+	if e.n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
+		if out := e.n.rel.OutPushees(e.g.Type(), 0, 0); len(out) > 0 {
+			return out
+		}
+	}
+	return e.n.links
+}
+func (e nodeSourceEnv[P]) Interest(P) *Bits              { return nil }
+func (e nodeSourceEnv[P]) Choice(i uint32) PushChoice[P] { return e.n.draws.PushChoice(e.g, i) }
+func (e nodeSourceEnv[P]) NotePush(p P, i uint32) {
+	en, _ := e.n.pushed.Entry(p, e.g)
+	en.Bits.Set(i)
+}

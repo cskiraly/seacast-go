@@ -36,22 +36,24 @@ func (b *Bits) Clear(i uint32) {
 }
 
 // Or folds an encoded bitmap into b and returns the indices that were clear before, in order.
-func (b *Bits) Or(enc []byte) []uint32 {
-	var newly []uint32
-	for len(*b) < len(enc) {
-		*b = append(*b, 0)
+func (b *Bits) Or(enc []byte) []uint32 { return b.orInto(enc, nil) }
+
+// orInto is Or, the indices newly set appended to dst.
+func (b *Bits) orInto(enc []byte, dst []uint32) []uint32 {
+	if len(*b) < len(enc) {
+		*b = append(*b, make([]byte, len(enc)-len(*b))...)
 	}
 	for i, x := range enc {
 		if flipped := x &^ (*b)[i]; flipped != 0 {
 			for bit := uint32(0); bit < 8; bit++ {
 				if flipped&(1<<bit) != 0 {
-					newly = append(newly, uint32(i)*8+bit) // lint:ignore uintcast -- i < MaxHaveBytes.
+					dst = append(dst, uint32(i)*8+bit) // lint:ignore uintcast -- i < MaxHaveBytes.
 				}
 			}
 		}
 		(*b)[i] |= x
 	}
-	return newly
+	return dst
 }
 
 // AndNot is a copy of b with other's indices cleared; a nil other clears nothing.
