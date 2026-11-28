@@ -173,35 +173,58 @@ type gateOpening struct {
 	root          [32]byte
 	commits, gate func(GroupID) bool
 	groups        []GroupID
+	// host says the opening waits for the host's FinishGate, and order is the validator's jobs it
+	// waits for, in the order their copies came (validate.go).
+	host  bool
+	order []uint64
 }
 
 // openGate opens root's gate for the groups gate selects, of which commits says which the root
 // commits: the copies kept for them leave the store in the order they came. Those Frame kept resume
-// level 1 at once; those of the host's pipeline go back to the host, and the rest of the opening
-// waits for FinishGate. Without them it runs now (ReleaseGate).
+// level 1: at once, or on the host's Validator, whose verdicts the rest of the opening waits for.
+// Those of the host's pipeline go back to the host, and the rest of the opening waits for
+// FinishGate too. With nothing to wait for it runs now (ReleaseGate).
 func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, groups []GroupID) GateWork[P] {
 	env := nodeGateEnv[P]{nodeReleaseEnv[P]{n, commits}}
 	var work GateWork[P]
+	var id uint64 // the opening's number, once something waits for it
+	open := func() {
+		if id != 0 {
+			return
+		}
+		n.gateSeq++
+		if n.gates == nil {
+			n.gates = map[uint64]gateOpening{}
+		}
+		id = n.gateSeq
+		n.gates[id] = gateOpening{root: root, commits: commits, gate: gate, groups: groups}
+	}
 	for _, w := range n.pending.Resume(root, gate) {
 		a, ok := n.kept[w.ID]
+		if !ok && n.validator != nil { // a copy Frame kept: its level 1 on the host's Validator
+			open()
+			n.count(nrResume)
+			n.validate(w.Peer, n.ends[w.Peer], w.Chunk, w.ID, id)
+			continue
+		}
 		if !ok {
-			env.Resume(w) // a copy Frame kept: the node's own level 1
+			env.Resume(w) // a copy Frame kept: the node's own level 1, at once
 			continue
 		}
 		delete(n.kept, w.ID) // of a live group: Expire drops the copies of its group
 		n.count(nrReleased)
 		work.Copies = append(work.Copies, KeptCopy[P]{Attempt: a, Chunk: w.Chunk})
 	}
-	if len(work.Copies) == 0 {
+	if len(work.Copies) > 0 {
+		open()
+		o := n.gates[id]
+		o.host = true
+		n.gates[id] = o
+		work.Token = GateToken{id}
+	}
+	if id == 0 {
 		ReleaseGate(env, &n.ties, root, gate, groups)
-		return work
 	}
-	n.gateSeq++
-	if n.gates == nil {
-		n.gates = map[uint64]gateOpening{}
-	}
-	n.gates[n.gateSeq] = gateOpening{root: root, commits: commits, gate: gate, groups: groups}
-	work.Token = GateToken{n.gateSeq}
 	return work
 }
 
@@ -267,11 +290,12 @@ func (n *Node[P]) meetGate(g GroupID) {
 func (n *Node[P]) FinishGate(now time.Time, tok GateToken) {
 	n.now = now
 	o, ok := n.gates[tok.id]
-	if !ok {
+	if !ok || !o.host {
 		return
 	}
-	delete(n.gates, tok.id)
-	ReleaseGate(nodeGateEnv[P]{nodeReleaseEnv[P]{n, o.commits}}, &n.ties, o.root, o.gate, o.groups)
+	o.host = false
+	n.gates[tok.id] = o
+	n.finishGate(tok.id)
 }
 
 // Duplicate is the node's word on a later copy of a seen id, at the host's seen decision. The copy

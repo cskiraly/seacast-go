@@ -92,7 +92,12 @@ type Node[P cmp.Ordered] struct {
 	mesh Mesh[P]
 	// worker runs the decodes, nil where the host runs none.
 	worker DecodeWorker
-	subs   map[P]map[Topic]Join
+	// validator runs level 1, nil where the node runs it at once (validate.go); validating is the
+	// jobs it waits for, by number, and validatingIDs the job of each id being validated.
+	validator     Validator
+	validating    map[uint64]validation[P]
+	validatingIDs map[string]uint64
+	subs          map[P]map[Topic]Join
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
 	// released says whether on_holding, for the holding at hand, released an index (Release): it
@@ -172,6 +177,8 @@ const (
 	nrKept
 	nrTied
 	nrReleased
+	nrValidate
+	nrVerified
 	nrRules
 )
 
@@ -198,6 +205,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
 	n.worker, _ = host.(DecodeWorker)
+	n.validator, _ = host.(Validator)
 	return n
 }
 

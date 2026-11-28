@@ -94,6 +94,12 @@ type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
+// validateStarter is a ChunkEnv that may run level 1 off its goroutine: startValidate takes c, under
+// mid, from p, and true says it did, so that OnChunk goes no further.
+type validateStarter[P comparable] interface {
+	startValidate(p P, c Chunk, mid string) bool
+}
+
 // OnChunk is on_chunk: c, under id mid, from p. A copy of an id seen or waiting goes no further:
 // where a chunk was stored under the id, it answers p's probe and is acknowledged; where a copy
 // waits for its gate, p is tied too. A chunk of an expired group, or whose slot is out of the
@@ -112,6 +118,9 @@ func OnChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid str
 	}
 	if env.Expired(c.Group) || !env.Live(c) {
 		return
+	}
+	if s, ok := env.(validateStarter[P]); ok && s.startValidate(p, c, mid) {
+		return // level 1 off the node's goroutine: the verdict goes on as OnValidated
 	}
 	OnValidated(env, asks, p, c, mid, env.Verify(c))
 }

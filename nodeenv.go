@@ -111,7 +111,7 @@ func (e nodeDropEnv) DiscardQueued(g GroupID) { e.w.discardQueued(g) }
 // each axis where its duty is FORWARD (Forward).
 type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) }
+func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) || e.n.isValidating(mid) }
 func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending.Has(mid) }
 func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid].stored }
 func (e nodeChunkEnv[P]) ProbeAnswer(GroupID, uint32, P)    {}
