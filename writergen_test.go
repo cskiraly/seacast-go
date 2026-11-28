@@ -3,6 +3,7 @@ package seacast
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -12,17 +13,20 @@ import (
 // The writer's queue generations: a queue that splits its own fragments, a queue replaced or
 // detached while its work is under way, and the dispatchers of two generations of one end.
 
-// splitQueue splits a logical entry itself, one item per fragment, as an adapter that keeps the
-// entry's tail while it puts the head. between runs after the first fragment's put.
+// splitQueue splits a logical entry itself, size items per fragment (one when size is 0), as an
+// adapter that keeps the entry's tail while it puts the head: each fragment is a subslice of the
+// entry's items. between runs after the first fragment's put.
 type splitQueue struct {
 	Queue
+	size    int
 	between func()
 }
 
 func (q *splitQueue) PushParts(e Entry, put func(Entry) Admitted) Admitted {
 	var out Admitted
-	for k := range e.Items {
-		a := put(Entry{ID: e.ID, Lane: e.Lane, Items: e.Items[k : k+1]})
+	size := max(q.size, 1)
+	for k := 0; k < len(e.Items); k += size {
+		a := put(Entry{ID: e.ID, Lane: e.Lane, Items: e.Items[k:min(k+size, len(e.Items))]})
 		out.Items = append(out.Items, a.Items...)
 		if k == 0 && q.between != nil {
 			q.between()
@@ -48,21 +52,54 @@ func TestWriterFragmentTail(t *testing.T) {
 	}
 }
 
+// TestWriterFilterLeavesFragment: a pop that drops an item of a fragment leaves the adapter's
+// logical entry as it was: the fragment's items are the entry's, and the adapter still reads them.
+func TestWriterFilterLeavesFragment(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{Cancel: true})
+	sq := &splitQueue{Queue: NewQueue(4, nil), size: 2}
+	e, q := r.end(1, sq)
+	r.w.notePeerHas(e, g, bitsOf(1)) // the peer holds g/1: the pop drops the push
+	items := []EntryItem{pushOf(1, g, 1), askOf(2, g, 3), answer(3, g, 4)}
+	want := describe(Entry{Items: slices.Clone(items)})
+	var first Batch
+	sq.between = func() { first, _ = r.poll(q) }
+	r.w.Enqueue(e, Entry{ID: 1, Items: items})
+	if got := describe(Entry{Items: items}); got != want || describe(first.Entry) != "ask:g/3" {
+		t.Fatalf("the adapter's entry after the pop: %q, want %q; the pop wrote %q", got, want, describe(first.Entry))
+	}
+}
+
 // TestWriterFragmentAfterReplace: a fragment put after its queue was replaced goes to neither
-// queue. It is discarded for want of its queue, and the receipt says so.
+// queue. It is discarded for want of its queue, and each of its items is recovered as a refused
+// one is: the live answer is owed, and the next queue writes it after the first fragment's answer,
+// which the replaced queue's retirement recovered.
 func TestWriterFragmentAfterReplace(t *testing.T) {
 	const g = GroupID("g")
 	r := newWriterRig(t, wideRoom, WriterConfig{})
 	sq := &splitQueue{Queue: NewQueue(4, nil)}
 	e, _ := r.end(1, sq)
 	next := NewQueue(4, nil)
-	sq.between = func() { r.w.attach(e, next) }
+	var q1 QueueRef
+	sq.between = func() { q1 = r.w.attach(e, next) }
 	a := r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{answer(1, g, 1), answer(2, g, 2)}})
 	next.Lock()
 	n := next.Len(LaneNormal) + next.Len(LaneUrgent)
 	next.Unlock()
-	if a.Items[1].Fate != Discarded || a.Items[1].Cause != CauseMissingQueue || n != 0 {
+	if a.Items[1].Fate != Discarded || a.Items[1].Cause != CauseMissingQueue || a.Items[1].Recovery != RecoverOwedAnswer || n != 0 {
 		t.Fatalf("the second fragment after the replacement: %s; the new queue holds %d", receipts(a), n)
+	}
+	var order []string
+	for {
+		b, ok := r.poll(q1)
+		if !ok {
+			break
+		}
+		order = append(order, describe(b.Entry))
+	}
+	// the first answer, retired from the replaced queue, and the second, owed
+	if got := strings.Join(order, " | "); got != "g/1:answer | g/2:answer" {
+		t.Fatalf("the next queue wrote %q", got)
 	}
 }
 

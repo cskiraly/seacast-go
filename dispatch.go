@@ -485,10 +485,25 @@ func (w *Writer) discard(end End, e Entry, out Admitted) Admitted {
 	return out
 }
 
+// stale is a fragment f put after the queue that split it left, under we's lock: it goes to no
+// queue, discarded for want of its queue, and each of its items is recovered as a refused one is
+// (an owed answer, an unpush and its offer, an owed relation, an ask dropped), so the next queue
+// writes what is owed.
+func (w *Writer) stale(we *writerEnd, f Entry, rec []ItemReceipt) Admitted {
+	for j, it := range f.Items {
+		rec[j].Fragment = f.Fragment
+		rec[j].QueueResult = QueueResult{Fate: Discarded, Cause: CauseMissingQueue, Recovery: w.recoverRefused(we, it)}
+	}
+	if w.hooks.discarded != nil {
+		w.hooks.discarded(we.end, f)
+	}
+	return Admitted{Items: rec}
+}
+
 // pushParts is Enqueue through a queue that splits e itself, ref's. Each fragment it puts is
 // numbered in turn and pushed under the peer lock. Once ref is no longer attached, its queue
-// detached or replaced, a fragment is discarded for want of its queue: it never goes to a queue
-// that did not split it.
+// detached or replaced, a fragment is stale: it never goes to a queue that did not split it, and
+// what it carries is recovered.
 func (w *Writer) pushParts(we *writerEnd, ref QueueRef, fp FragmentPusher, e Entry, out Admitted) Admitted {
 	var frag FragmentID
 	put := func(f Entry) Admitted {
@@ -500,8 +515,9 @@ func (w *Writer) pushParts(we *writerEnd, ref QueueRef, fp FragmentPusher, e Ent
 		}
 		we.mu.Lock()
 		if we.ref != ref || we.q == nil {
+			out := w.stale(we, f, rec)
 			we.mu.Unlock()
-			return w.discard(we.end, f, Admitted{Items: rec})
+			return out
 		}
 		w.pushFragment(we, f, nil, rec)
 		reports := w.takeEvicted(we)
@@ -1336,12 +1352,20 @@ func (w *Writer) pick(q Queue, ks []int) int {
 func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 	w.mu.Lock()
 	has := w.peerHas[we.end]
-	kept := e.Items[:0] // in place: the entry left the queue
-	for _, it := range e.Items {
+	// kept is e's items until one is dropped, and from then a copy: the items may be a fragment of a
+	// queue's own entry, which it still reads.
+	kept, copied := e.Items, false
+	drop := func(k int) {
+		if !copied {
+			kept, copied = append(make([]EntryItem, 0, len(e.Items)), e.Items[:k]...), true
+		}
+	}
+	for k, it := range e.Items {
 		if c, ok := it.chunk(); ok {
 			solicited := it.Marks&MarkSolicited != 0
 			exempt := solicited && we.exempt.has(c.Group, c.Index) // our answer to the peer's probe
 			if w.cfg.Cancel && !exempt && has.has(c.Group, c.Index) {
+				drop(k)
 				continue
 			}
 			if exempt {
@@ -1352,6 +1376,7 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 					w.mu.Unlock()
 					w.recoverLate(we, it, w.unpush(we, it.Marks, c.Group, c.Index))
 					w.mu.Lock()
+					drop(k)
 					continue
 				}
 				we.sentTo.set(c.Group, c.Index)
@@ -1359,10 +1384,13 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 		}
 		if a := it.Ask; a != nil && !a.Ask.Stock {
 			if g, i := a.Ask.Cell.Group, a.Ask.Cell.Index; w.expired[g] || w.mine.has(g, i) {
+				drop(k)
 				continue
 			}
 		}
-		kept = append(kept, it)
+		if copied {
+			kept = append(kept, it)
+		}
 	}
 	w.mu.Unlock()
 	e.Items = kept
