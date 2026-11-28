@@ -22,9 +22,23 @@ func (n *Node[P]) claimsIndex(g GroupID, i uint32) bool {
 
 // probeOfClaim is probe_of_claim: p's ask of index i of g, marked a probe, is its probe of our claim
 // while we claim i and no marked ask of g from p was answered yet; a later one is a plain ask (the
-// cap).
+// cap), as is one of another index while p's probe of g is kept (keepProbe).
 func (n *Node[P]) probeOfClaim(p P, g GroupID, i uint32) bool {
+	if j, kept := n.keptProbes[g][p]; kept && j != i {
+		return false
+	}
 	return !n.probeServed[g][p] && n.claimsIndex(g, i)
+}
+
+// probedIn says whether the frame's messages ms hold an ask of index i of g marked a probe: a plain
+// ask of the index in the same frame is that probe, if it would pass as one (on_want's probes).
+func probedIn(ms []Message, g GroupID, i uint32) bool {
+	for _, m := range ms {
+		if w, ok := m.(Want); ok && w.Probe && w.Group == g && w.Bits.Has(i) {
+			return true
+		}
+	}
+	return false
 }
 
 // serveProbe is serve_probe: c answers p's probe of g. The cap for p's marked asks of g is taken,

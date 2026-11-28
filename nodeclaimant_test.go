@@ -154,16 +154,33 @@ func TestNodeClaimantKeptOwed(t *testing.T) {
 }
 
 // TestNodeClaimantKeptCapped: while c's probe of 5 is kept, c's marked ask of 2, which the node
-// holds, is answered as c's probe of the group: the cap is taken, and 5's arrival answers c nothing.
+// holds, is a plain ask (probe_of_claim's probe_waiting clause): answered, without the cap. 5's
+// arrival answers c's kept probe.
 func TestNodeClaimantKeptCapped(t *testing.T) {
 	pr := decoding(t, Config{})
 	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
 	pr.frame("c", Want{Group: pr.g, Bits: holdBits(2), Probe: true})
-	if got := chunksOf(pr.writes("c"), pr.g, 2); got != 1 || pr.rules[nrProbeServed] != 1 {
-		t.Fatalf("c's marked ask of 2: written %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
+	if got := chunksOf(pr.writes("c"), pr.g, 2); got != 1 || pr.rules[nrProbeServed] != 0 {
+		t.Fatalf("c's marked ask of 2: written %d, served %d; want 1 and 0", got, pr.rules[nrProbeServed])
 	}
 	pr.frame("a", rigChunk(pr.g, 5))
-	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 0 || pr.rules[nrProbeServed] != 1 {
-		t.Errorf("5 filled: written to c %d, served %d; want 0 and 1", got, pr.rules[nrProbeServed])
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 || pr.rules[nrProbeServed] != 1 {
+		t.Errorf("5 filled: written to c %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
+	}
+}
+
+// TestNodeClaimantFrameProbe: c's holding names 0 to 3. One frame from c asks for 1 plainly and then
+// marked as a probe: the plain ask is the frame's probe of 1 (on_want's probes), answered once, with
+// no fault.
+func TestNodeClaimantFrameProbe(t *testing.T) {
+	pr := newProbeRig(t, Config{}, 2*time.Second)
+	end := pr.n.ends["c"]
+	pr.frame("c", Have{Group: pr.g, Bits: holdBits(0, 1, 2, 3)})
+	pr.writes("c")
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1)}, Want{Group: pr.g, Bits: holdBits(1), Probe: true})
+	if got := chunksOf(pr.writes("c"), pr.g, 1); got != 1 || pr.faults(end, FaultAskedClaimed) != 0 ||
+		pr.rules[nrProbeServed] != 1 {
+		t.Errorf("c's frame: written %d, faults %d, served %d; want 1, 0, 1", got,
+			pr.faults(end, FaultAskedClaimed), pr.rules[nrProbeServed])
 	}
 }

@@ -360,6 +360,13 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			fr.selectChunk(OfferCandidate{Cell: Projection{Group: h.Group, Index: i}})
 		}
 	}
+	probed := false // the frame holds an ask marked a probe
+	for _, m := range ms {
+		if w, ok := m.(Want); ok && w.Probe {
+			probed = true
+			break
+		}
+	}
 	for _, m := range ms {
 		w, ok := m.(Want)
 		if !ok || !wantGroup(nodeWantEnv[P]{n}, p, w.Group) {
@@ -369,7 +376,8 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			if fr.answered(w.Group, i) {
 				continue // §4.5: an index is answered once a frame
 			}
-			if c, _, ok := fr.serve(w.Group, i, "", w.Probe, true); ok { // and an id once
+			probe := w.Probe || probed && probedIn(ms, w.Group, i)     // (R5) the frame's probe of the index
+			if c, _, ok := fr.serve(w.Group, i, "", probe, true); ok { // and an id once
 				fr.answers = append(fr.answers, c)
 			}
 		}
