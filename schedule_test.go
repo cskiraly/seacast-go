@@ -158,3 +158,41 @@ func TestPublishScheduler(t *testing.T) {
 		t.Fatalf("C's queue refusing everything: recorded as pushed B %v, C %v; want every chunk to B, none to C", b, c)
 	}
 }
+
+// TestPublishSchedulerCells: the node publishes column 3's four cells through a scheduler, to B and
+// to C, whose queue refuses everything. Each cell is recorded as pushed to B under the column and
+// under its row (R4), nothing to C under either, and only B is counted.
+func TestPublishSchedulerCells(t *testing.T) {
+	cfg := Config{Duties: map[TypeID]Duty{TypeColumn: DutyForward, TypeRow: DutyNone}, RNode: 2}
+	r := newNodeRig(t, cfg, nil)
+	r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 1
+	for p, capacity := range map[string]int{"B": 16, "C": 0} {
+		r.refs[p] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, p, ConnUnknown, nil).End(), NewQueue(capacity, nil))
+	}
+	var key [32]byte
+	key[0] = 7
+	gc := NewGroupID(TypeColumn, key, 3)
+	var cells []Chunk
+	for i := range uint32(4) {
+		cells = append(cells, rigCell(gc, i))
+	}
+	res := r.n.Publish(r.now, PublishInput{Shards: cells, Scheduler: &reverseScheduler{}})
+	has := func(p string, x Projection) bool {
+		e := r.n.pushed.Of(p, x.Group)
+		return e != nil && e.Bits.Has(x.Index)
+	}
+	for j := range uint16(4) {
+		i := uint32(j)
+		for _, x := range []Projection{{gc, i}, {NewGroupID(TypeRow, key, j), 3}} {
+			if !has("B", x) {
+				t.Errorf("B's push of chunk %d of %x is not recorded", x.Index, x.Group.Type())
+			}
+			if has("C", x) {
+				t.Errorf("C's refused push of chunk %d of %x is recorded", x.Index, x.Group.Type())
+			}
+		}
+	}
+	if res.PeersAdmitted != 1 {
+		t.Errorf("%d peers admitted, want 1 (B)", res.PeersAdmitted)
+	}
+}
