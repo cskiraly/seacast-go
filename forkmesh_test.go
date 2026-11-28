@@ -1,0 +1,145 @@
+package seacast
+
+import (
+	"maps"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// The host's mesh, replayed from the recorded binding's traces and against the known answers: a host
+// that keeps the relations, as gossipsub's router keeps its mesh, and the subscriptions it commits.
+
+// meshHost is a host that keeps one topic's mesh and its subscribed peers (its own table, which the
+// node is told of through Subscribed). Its source pool is the mesh, or the subscribed peers while the
+// mesh is empty, as gossipsub's fanout; its gossip goes to the subscribed peers outside the mesh.
+type meshHost struct {
+	*nodeRig
+	mesh, subs map[string]bool
+}
+
+func newMeshHost(r *nodeRig) *meshHost {
+	return &meshHost{nodeRig: r, mesh: map[string]bool{}, subs: map[string]bool{}}
+}
+
+func (h *meshHost) Scope(GroupID) []string { return slices.Sorted(maps.Keys(h.mesh)) }
+func (h *meshHost) Pool(q PushQuery) []string {
+	if len(h.mesh) == 0 && q.Source {
+		return slices.Sorted(maps.Keys(h.subs))
+	}
+	return slices.Sorted(maps.Keys(h.mesh))
+}
+func (h *meshHost) Eligible(TypeID) []string {
+	var out []string
+	for _, p := range slices.Sorted(maps.Keys(h.subs)) {
+		if !h.mesh[p] {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// subscribe is p's subscription to the topic t, ALL and FORWARD, in the host's table and reported.
+func (h *meshHost) subscribe(p string, on bool) {
+	if on {
+		h.subs[p] = true
+	} else {
+		delete(h.subs, p)
+	}
+	h.n.Subscribed(h.now, Link{end: h.n.ends[p]}, Subscription{Topic: "t", On: on,
+		Join: Join{ObjectType: TypePayload, Interest: InterestAll, Duty: DutyForward}})
+}
+
+// TestForkTraceIncomingClose: B subscribes to S's topic and is in S's mesh. S's incoming stream from
+// B closes alone: the host clears B's subscriptions and reports it, and B stays in the mesh, with its
+// queue. A publish then sends B the holding, which goes to the mesh (the suppression scope: B may
+// still push to S), and not the chunk, which goes to the peers whose subscription takes it. The
+// recorded binding did the same. In the control B stays subscribed, and the chunk goes to it.
+func TestForkTraceIncomingClose(t *testing.T) {
+	for _, closed := range []bool{true, false} {
+		var h *meshHost
+		cfg := Config{RNode: 2}
+		r := newFTRigWith(t, cfg, func(nr *nodeRig) Host { h = newMeshHost(nr); return h }, nil, "B", 8)
+		h.subscribe("B", true)
+		h.mesh["B"] = true
+		r.n.RelationOpened(r.now, Link{end: r.n.ends["B"]}, RelationKey{Topic: "t"}, OpenJoined)
+		state := func(when string) {
+			_, sub := r.n.subs["B"]["t"]
+			we := r.n.w.ends[r.n.ends["B"]]
+			r.rec.line("%s: B subscribed to t %v, in the mesh %v, queue %v", when, sub, h.mesh["B"], we != nil && we.q != nil)
+		}
+		r.rec.mark("the case: S's incoming stream from B closes alone")
+		state("before")
+		if closed {
+			h.subscribe("B", false)
+		}
+		state("after")
+		r.rec.mark("S publishes chunk 0 of the group")
+		g := rigGroup(1)
+		r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0)}})
+		r.run()
+		state("at the end")
+		if closed {
+			ftCheck(t, "incoming-close", r.rec)
+			continue
+		}
+		if e := r.n.pushed.Of("B", g); e == nil || !e.Bits.Has(0) {
+			t.Errorf("control: B, subscribed and in the mesh, was not pushed chunk 0:\n  %s",
+				strings.Join(r.rec.lines, "\n  "))
+		}
+	}
+}
+
+// TestNodeHostMeshRelation: N links p and q, both subscribed to the topic. The host's mesh opens a
+// relation with p at its heartbeat's GRAFT: N is told once, keeps no relation of its own and writes
+// nothing for it. From then on, a chunk N forwards is pushed to p, and N's holding goes to p, which is
+// in its suppression scope. When the host's mesh drops p, with no word to N, the next chunk goes to p
+// neither as a push nor as a holding: N reads the mesh and mirrors none of it. The answer to a GRAFT
+// and the backoff after a PRUNE are the host's.
+func TestNodeHostMeshRelation(t *testing.T) {
+	var h *meshHost
+	cfg := Config{RNode: 2, Duty: DutyForward}
+	r := newNodeRigWith(t, cfg, func(nr *nodeRig) Host { h = newMeshHost(nr); return h },
+		func() Queue { return NewQueue(16, nil) }, "p", "q")
+	opened := 0
+	r.n.hooks.rule = func(nr nodeRule) {
+		if nr == nrRelationOpened {
+			opened++
+		}
+	}
+	h.subscribe("p", true)
+	h.subscribe("q", true)
+	g := rigGroup(1)
+	r.n.Known(r.now, g)
+	names := map[GroupID]string{g: "g"}
+	deliver := func(i uint32) []string {
+		r.frame("q", rigChunk(g, i))
+		r.drain("q", names)
+		return r.drain("p", names)
+	}
+
+	if w := deliver(0); len(w) != 0 {
+		t.Fatalf("before the relation, written to p: %q, want nothing", w)
+	}
+	h.mesh["p"] = true
+	r.n.RelationOpened(r.now, Link{end: r.n.ends["p"]}, RelationKey{Topic: "t"}, OpenHeartbeat)
+	if w := r.drain("p", names); len(w) != 0 {
+		t.Fatalf("at the open, written to p: %q, want nothing", w)
+	}
+	if opened != 1 {
+		t.Fatalf("the open reported %d times, want once", opened)
+	}
+	if r.n.rel.Joined("p", TypePayload) || len(r.n.rel.InPushers(TypePayload, 0, 0)) > 0 ||
+		len(r.n.rel.OutPushees(TypePayload, 0, 0)) > 0 {
+		t.Fatal("the node keeps a relation of its own on a host mesh")
+	}
+	if w := deliver(1); !slices.Contains(w, "g/1") || !slices.ContainsFunc(w, func(s string) bool {
+		return strings.HasPrefix(s, "have:g")
+	}) {
+		t.Fatalf("in the relation, written to p: %q, want the push of chunk 1 and N's holding", w)
+	}
+	delete(h.mesh, "p")
+	if w := deliver(2); len(w) != 0 {
+		t.Fatalf("after the host's mesh dropped p, written to p: %q, want nothing", w)
+	}
+}

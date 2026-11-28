@@ -329,9 +329,14 @@ func newFTRig(t *testing.T, cfg Config, peer string, capacity int) *ftRig {
 
 // newFTRigRoom is newFTRig with the writer's room, when it is set (newNodeRigRoom).
 func newFTRigRoom(t *testing.T, cfg Config, room Room, peer string, capacity int) *ftRig {
+	return newFTRigWith(t, cfg, nil, room, peer, capacity)
+}
+
+// newFTRigWith is newFTRigRoom whose node's host is host(r), when host is set (newNodeRigWith).
+func newFTRigWith(t *testing.T, cfg Config, host func(r *nodeRig) Host, room Room, peer string, capacity int) *ftRig {
 	rec := newFTRec()
 	q := newFTQueue(rec, capacity)
-	r := &ftRig{nodeRig: newNodeRigRoom(t, cfg, nil, room, func() Queue { return q }, peer), t: t, rec: rec, q: q,
+	r := &ftRig{nodeRig: newNodeRigRoom(t, cfg, host, room, func() Queue { return q }, peer), t: t, rec: rec, q: q,
 		peer: peer, got: map[chunkKey]bool{}}
 	r.n.w.hooks.discarded = func(_ End, e Entry) { rec.line("drop %s", rec.entry(e)) }
 	return r

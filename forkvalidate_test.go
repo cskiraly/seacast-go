@@ -354,10 +354,9 @@ func TestNodeExpireDropsWaits(t *testing.T) {
 	}
 }
 
-// TestNodeLateAttemptAfterExpiry is KA-6's second case: a chunk's attempt began before its group
-// expired, and its delivery comes after, with the group known again by then. Nothing happens: no
-// mark of the id, no fill, no acknowledgement and no forward; the group of the new lifetime is
-// untouched.
+// TestNodeLateAttemptAfterExpiry: a chunk's attempt began before its group expired, and its delivery
+// comes after, with the group known again by then. Nothing happens: no mark of the id, no fill, no
+// acknowledgement and no forward; the group of the new lifetime is untouched.
 func TestNodeLateAttemptAfterExpiry(t *testing.T) {
 	g := rigGroup(1)
 	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p", "q")
