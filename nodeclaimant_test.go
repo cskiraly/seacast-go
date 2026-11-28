@@ -93,10 +93,12 @@ func TestNodeClaimantKeeps(t *testing.T) {
 }
 
 // TestNodeClaimantKeptDecoded: as TestNodeClaimantKeeps, but the decode ends first: the rebuilt 5
-// answers c's kept probe.
+// answers c's kept probe, past the writer's held filter though c's holding names 5.
 func TestNodeClaimantKeptDecoded(t *testing.T) {
 	pr := decoding(t, Config{})
+	pr.n.w.cfg.Cancel = true // the writer's cancel of a chunk the peer holds ([c8])
 	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	pr.frame("c", Have{Group: pr.g, Bits: holdBits(5)})
 	pr.writes("c")
 	pr.finish(0, nil)
 	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 || pr.rules[nrProbeServed] != 1 {
@@ -121,12 +123,12 @@ func TestNodeClaimantKeptLimit(t *testing.T) {
 }
 
 // TestNodeClaimantClose: c's probe of 1 is answered and a's probe of 6 kept. c's link closes: c's
-// entries go and a's stay. The group expires: its entries go.
+// cap goes and a's kept probe stays. a's link closes: its kept probe goes. a links again and the
+// decode ends: no probe of a's is answered.
 func TestNodeClaimantClose(t *testing.T) {
 	pr := decoding(t, Config{})
 	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1), Probe: true})
 	pr.frame("a", Want{Group: pr.g, Bits: holdBits(6), Probe: true})
-	pr.frame("c", Want{Group: pr.g, Bits: holdBits(7), Probe: true}) // the cap: a plain ask, not kept
 	if !pr.n.probeServed[pr.g]["c"] || len(pr.n.keptProbes[pr.g]) != 1 || pr.n.keptProbes[pr.g]["a"] != 6 {
 		t.Fatalf("before the close: served %v, kept %v; want c's and a's 6", pr.n.probeServed, pr.n.keptProbes)
 	}
@@ -134,22 +136,50 @@ func TestNodeClaimantClose(t *testing.T) {
 	if len(pr.n.probeServed) != 0 || pr.n.keptProbes[pr.g]["a"] != 6 {
 		t.Errorf("after c's close: served %v, kept %v; want none, a's 6", pr.n.probeServed, pr.n.keptProbes)
 	}
-	pr.n.Expire(pr.now, pr.g)
+	pr.n.LinkDown(pr.now, Link{end: pr.n.ends["a"]})
 	if len(pr.n.keptProbes) != 0 {
-		t.Errorf("after the expiry: kept %v, want none", pr.n.keptProbes)
+		t.Errorf("after a's close: kept %v, want none", pr.n.keptProbes)
+	}
+	pr.refs["a"] = pr.n.AttachQueue(pr.now, pr.n.LinkUp(pr.now, "a", ConnUnknown, nil).End(), NewQueue(64, nil))
+	pr.finish(0, nil)
+	if pr.rules[nrProbeServed] != 1 {
+		t.Errorf("a linked again, the decode done: served %d, want c's 1", pr.rules[nrProbeServed])
 	}
 }
 
-// TestNodeClaimantKeptOwed: c's queue refuses the answer of its kept probe: the writer owes it.
+// TestNodeClaimantExpiry: c's probe of 1 is answered and a's probe of 6 kept. The group expires: c's
+// cap and a's kept probe go.
+func TestNodeClaimantExpiry(t *testing.T) {
+	pr := decoding(t, Config{})
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1), Probe: true})
+	pr.frame("a", Want{Group: pr.g, Bits: holdBits(6), Probe: true})
+	if !pr.n.probeServed[pr.g]["c"] || pr.n.keptProbes[pr.g]["a"] != 6 {
+		t.Fatalf("before the expiry: served %v, kept %v; want c's and a's 6", pr.n.probeServed, pr.n.keptProbes)
+	}
+	pr.n.Expire(pr.now, pr.g)
+	if len(pr.n.probeServed) != 0 || len(pr.n.keptProbes) != 0 {
+		t.Errorf("after the expiry: served %v, kept %v; want none", pr.n.probeServed, pr.n.keptProbes)
+	}
+}
+
+// TestNodeClaimantKeptOwed: c's queue refuses the answer of its kept probe: the writer owes it, and
+// writes it once the queue takes entries again, past the writer's held filter though c's holding
+// names 5.
 func TestNodeClaimantKeptOwed(t *testing.T) {
 	pr := decoding(t, Config{})
+	pr.n.w.cfg.Cancel = true // the writer's cancel of a chunk the peer holds ([c8])
 	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	pr.frame("c", Have{Group: pr.g, Bits: holdBits(5)})
 	pr.writes("c")
 	pr.refuse["c"] = true
 	pr.frame("a", rigChunk(pr.g, 5))
 	we := pr.n.w.endOfEnd(pr.n.ends["c"])
 	if len(we.owedAnswers) != 1 || chunksOf(we.owedAnswers, pr.g, 5) != 1 {
-		t.Errorf("the refused answer: owed %v, want chunk 5", we.owedAnswers)
+		t.Fatalf("the refused answer: owed %v, want chunk 5", we.owedAnswers)
+	}
+	pr.refuse["c"] = false
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 {
+		t.Errorf("the owed answer, the queue taking entries again: written %d, want 1", got)
 	}
 }
 
@@ -169,18 +199,22 @@ func TestNodeClaimantKeptCapped(t *testing.T) {
 	}
 }
 
-// TestNodeClaimantFrameProbe: c's holding names 0 to 3. One frame from c asks for 1 plainly and then
-// marked as a probe: the plain ask is the frame's probe of 1 (on_want's probes), answered once, with
-// no fault.
+// TestNodeClaimantFrameProbe: c's holding names 0 to 3. One frame from c asks for 1 plainly, then for
+// 2 marked, then for 1 marked. The plain ask of 1 is the frame's probe of 1 (on_want's probes),
+// answered at once, at the first of the two asks, with the cap. The marked ask of 2, past the cap, is
+// a plain ask of a chunk c's holding names: a fault. The marked ask of 1 is passed over: its index
+// was answered.
 func TestNodeClaimantFrameProbe(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	end := pr.n.ends["c"]
 	pr.frame("c", Have{Group: pr.g, Bits: holdBits(0, 1, 2, 3)})
 	pr.writes("c")
-	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1)}, Want{Group: pr.g, Bits: holdBits(1), Probe: true})
-	if got := chunksOf(pr.writes("c"), pr.g, 1); got != 1 || pr.faults(end, FaultAskedClaimed) != 0 ||
-		pr.rules[nrProbeServed] != 1 {
-		t.Errorf("c's frame: written %d, faults %d, served %d; want 1, 0, 1", got,
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1)}, Want{Group: pr.g, Bits: holdBits(2), Probe: true},
+		Want{Group: pr.g, Bits: holdBits(1), Probe: true})
+	items := pr.writes("c")
+	if one, two := chunksOf(items, pr.g, 1), chunksOf(items, pr.g, 2); one != 1 || two != 0 ||
+		pr.faults(end, FaultAskedClaimed) != 1 || pr.rules[nrProbeServed] != 1 {
+		t.Errorf("c's frame: 1 written %d, 2 written %d, faults %d, served %d; want 1, 0, 1, 1", one, two,
 			pr.faults(end, FaultAskedClaimed), pr.rules[nrProbeServed])
 	}
 }
