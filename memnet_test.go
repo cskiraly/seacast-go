@@ -352,6 +352,12 @@ var memRules = [nrRules]memRule{
 }
 
 func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
+	return newMemNetSized(t, n, forward, links, nil)
+}
+
+// newMemNetSized is newMemNet with each link's queue pricing its entries by wireSize for the byte
+// room (nil: every entry at zero, so no copy is ever in flight and no writer has a deadline).
+func newMemNetSized(t testing.TB, n int, forward []bool, links [][2]int, wireSize func(End, Entry) int) *memNet {
 	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
 		now: memNow}
 	for i := range n {
@@ -372,7 +378,7 @@ func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 			n := net.nodes[d[0]]
 			nd := n.node()
 			n.refs[d[1]] = nd.AttachQueue(net.now, nd.LinkUp(net.now, d[1], ConnUnknown, nil).End(),
-				NewQueue(memQueueCap, nil))
+				NewQueue(memQueueCap, wireSize))
 		}
 	}
 	if _, test := t.(*testing.T); test {
@@ -612,12 +618,13 @@ func (net *memNet) armed() int {
 	return k
 }
 
-// fire moves the clock to the earliest deadline and runs what is due then: a writer's room
-// timeouts (its Tick), when due before every timer; else the earliest timer, the first armed of
-// those due at the same instant: the net's own, or the node's, whose Tick runs every timer of that
-// node due then. The old driver ran one timer at a time, and no instant of the 19 tests has one
-// node's two timers with a frame delivered between them, so the counts stay. It says whether
-// anything ran.
+// fire moves the clock to the earliest deadline and runs what is due then: the earliest writer's
+// room timeouts (its Tick; the first node's at one instant), when due before every timer; else the
+// earliest timer, the first armed of those due at the same instant: the net's own, or the node's,
+// whose Tick runs every timer of that node due then. The old driver ran one timer at a time, and no
+// instant of the 19 tests has one node's two timers with a frame delivered between them, so the
+// counts stay. Each node's Deadline must be its earliest timer, and the clock never moves back. It
+// says whether anything ran.
 func (net *memNet) fire() bool {
 	var first *memTimer
 	var owner *memNode
@@ -626,25 +633,41 @@ func (net *memNet) fire() bool {
 		first = &net.timers[nk]
 	}
 	for _, nd := range net.nodes {
-		if k := earliest(nd.own); k >= 0 {
+		k := earliest(nd.own)
+		if at, ok := nd.node().Deadline(); ok != (k >= 0) || ok && !at.Equal(nd.own[k].at) {
+			got, want := "none", "none"
+			if ok {
+				got = fmt.Sprintf("+%v", at.Sub(memNow))
+			}
+			if k >= 0 {
+				want = fmt.Sprintf("+%v", nd.own[k].at.Sub(memNow))
+			}
+			net.t.Fatalf("node %d: Deadline %s, its earliest timer %s", nd.id, got, want)
+		}
+		if k >= 0 {
 			tm := &nd.own[k]
 			if first == nil || tm.at.Before(first.at) || tm.at.Equal(first.at) && tm.seq < first.seq {
 				first, owner = tm, nd
 			}
 		}
 	}
-	for _, nd := range net.nodes { // a writer's room timeout due before every timer: its window's
-		if at, ok := nd.w.Deadline(); ok && (first == nil || at.Before(first.at)) {
-			net.now = at
-			nd.w.Tick(at)
-			nd.written()
-			return true
+	var wr *memNode // the earliest writer's room timeout: its window's
+	var wat time.Time
+	for _, nd := range net.nodes {
+		if at, ok := nd.w.Deadline(); ok && (wr == nil || at.Before(wat)) {
+			wr, wat = nd, at
 		}
+	}
+	if wr != nil && (first == nil || wat.Before(first.at)) {
+		net.advance(wat)
+		wr.w.Tick(wat)
+		wr.written()
+		return true
 	}
 	if first == nil {
 		return false
 	}
-	net.now = first.at
+	net.advance(first.at)
 	if owner != nil {
 		owner.node().Tick(net.now)
 		owner.written()
@@ -656,6 +679,14 @@ func (net *memNet) fire() bool {
 	net.delivered = 0
 	tm.f()
 	return true
+}
+
+// advance moves the clock to at, which is never before it.
+func (net *memNet) advance(at time.Time) {
+	if at.Before(net.now) {
+		net.t.Fatalf("the clock would move back from +%v to +%v", net.now.Sub(memNow), at.Sub(memNow))
+	}
+	net.now = at
 }
 
 // marks are the instants at which one node ran two timers due at that instant with a frame
@@ -2059,6 +2090,58 @@ func TestMemTimerMarks(t *testing.T) {
 	} {
 		if got := (&memNet{fired: c.fired}).marks(); !slices.Equal(got, c.want) {
 			t.Errorf("%s: marks %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestMemNetWriterDeadlinesInOrder: nodes 1 and 0 each push node 2 the group's chunks, node 1 10 ms
+// before node 0, and nobody acknowledges them: the test drops what node 2 writes. Each writer's room
+// times its copy out a second after it was sent. The driver runs those timeouts in the order they
+// fall due, node 1's first, and its clock never moves back. The net's queues price chunks by their
+// bytes here, so the copies are in flight; the other tests' queues price nothing.
+func TestMemNetWriterDeadlinesInOrder(t *testing.T) {
+	chunkBytes := func(_ End, e Entry) int {
+		k := 0
+		for _, it := range e.Items {
+			if c, ok := it.Msg.(Chunk); ok {
+				k += len(c.Data)
+			}
+		}
+		return k
+	}
+	net := newMemNetSized(t, 3, []bool{false, false, false}, [][2]int{{0, 2}, {1, 2}}, chunkBytes)
+	// A scene of the driver's, not a trace of the old one; and node 2 is never heard.
+	net.noTimerBaseline = true
+	net.order = slices.DeleteFunc(net.order, func(d [2]int) bool { return d[0] == 2 })
+	chunks := net.payload(2)
+	net.nodes[1].publish(chunks)
+	net.now = net.now.Add(10 * time.Millisecond)
+	net.nodes[0].publish(chunks)
+	net.deliver()
+	var due []time.Time
+	for _, nd := range net.nodes[:2] {
+		at, ok := nd.w.Deadline()
+		if !ok {
+			t.Fatalf("node %d's writer has no copy in flight", nd.id)
+		}
+		due = append(due, at)
+	}
+	if !due[1].Before(due[0]) {
+		t.Fatalf("node 1's timeout at +%v, node 0's at +%v: want node 1's first", due[1].Sub(memNow), due[0].Sub(memNow))
+	}
+	for turn := 0; turn < 100; turn++ {
+		before := net.now
+		if !net.fire() {
+			break
+		}
+		if net.now.Before(before) {
+			t.Fatalf("turn %d moved the clock back from +%v to +%v", turn, before.Sub(memNow), net.now.Sub(memNow))
+		}
+		net.deliver()
+	}
+	for _, nd := range net.nodes[:2] {
+		if _, ok := nd.w.Deadline(); ok {
+			t.Errorf("node %d's writer still has a timeout", nd.id)
 		}
 	}
 }
