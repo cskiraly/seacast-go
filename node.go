@@ -21,7 +21,7 @@ type Node[P cmp.Ordered] struct {
 	peers  PeerHoldings[P]
 	pushed Pushes[P]
 	// asks are the asks the node has open, served the indices each peer was answered.
-	asks   Asks[P]
+	asks   *Asks[P]
 	served Served[P]
 	// serveTx is the answers of each chunk to each peer against the retransmission limit, whichever
 	// of the host's cache and the store had the copy (§4.5's serve_count).
@@ -30,11 +30,11 @@ type Node[P cmp.Ordered] struct {
 	origin map[GroupID]*Origin[P]
 	// offers is the offer table: each link's offers, and each chunk's offerers in the order they
 	// offered it, until it arrives.
-	offers Offers[P]
+	offers *Offers[P]
 	// promises is the asks written and not answered, and the parks; lastResorts the last
 	// resort's count and timers.
-	promises    Promises[P]
-	lastResorts LastResorts[P]
+	promises    *Promises[P]
+	lastResorts *LastResorts[P]
 	// queued is the node's asks a writer admitted and whose report the node has not taken, by
 	// chunk and peer: the occurrence's item. With the promises it is seacast-lite.md §6.1's
 	// outstanding. It is made with room for more than 8: below that Go allocates its first group at
@@ -43,8 +43,8 @@ type Node[P cmp.Ordered] struct {
 	recs   []ItemReceipt
 	// ihave and heldBack are this heartbeat's IHAVE counts per peer and the asks they held back;
 	// beat says whether the next heartbeat is armed.
-	ihave    IHaveLimits[P]
-	heldBack HeldBack
+	ihave    *IHaveLimits[P]
+	heldBack *HeldBack
 	beat     bool
 	// history is the chunks forwarded or published in the last heartbeats.
 	history GossipHistory
@@ -53,8 +53,8 @@ type Node[P cmp.Ordered] struct {
 	pace    PaceQueue[P]
 	ticking bool
 	// ties is the copies tied to a group whose gate is closed, and pending the copies kept.
-	ties    Ties[P]
-	pending Pending[P]
+	ties    *Ties[P]
+	pending *Pending[P]
 	// m is the group machine; rel the node's relations.
 	m   *Machine[struct{}]
 	rel *Relations[P]
@@ -207,6 +207,8 @@ const (
 // the types reg names.
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
 	n := &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
+		asks: &Asks[P]{}, offers: &Offers[P]{}, promises: &Promises[P]{}, lastResorts: &LastResorts[P]{},
+		ihave: &IHaveLimits[P]{}, heldBack: &HeldBack{}, ties: &Ties[P]{}, pending: &Pending[P]{},
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]idRec{},
 		chunks: map[GroupID]map[uint32]Chunk{}, rebuilt: map[GroupID]*Bits{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
@@ -289,8 +291,8 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	if !ok {
 		return
 	}
-	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
-		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
+	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: n.offers, Asks: n.asks,
+		LastResorts: n.lastResorts, Promises: n.promises, IHave: n.ihave, Ties: n.ties}, p)
 	n.probesClose(p)
 	n.claimantClose(p)
 	n.rel.Close(p)
@@ -1232,7 +1234,7 @@ func (n *Node[P]) promiseDue(g GroupID, i uint32, p P, at time.Time) {
 // retry is the retry's timer: RetryOffer for chunk i of g.
 func (n *Node[P]) retry(g GroupID, i uint32) {
 	n.count(nrRetry)
-	RetryOffer(nodeRetryEnv[P]{n}, &n.asks, g, i, n.now, n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{n}, n.asks, g, i, n.now, n.cfg.Window)
 }
 
 // lastResort is last_resort for chunk i of g, from the retry or an offer: with LastResort, Arm,
@@ -1247,7 +1249,7 @@ func (n *Node[P]) lastResort(g GroupID, i uint32) {
 // askParked is the last resort's timer: AskParked for chunk i of g.
 func (n *Node[P]) askParked(g GroupID, i uint32) {
 	n.count(nrAskParked)
-	n.lastResorts.AskParked(nodeRetryEnv[P]{n}, &n.asks, g, i, n.now, n.cfg.Window, n.cfg.RetrySlack)
+	n.lastResorts.AskParked(nodeRetryEnv[P]{n}, n.asks, g, i, n.now, n.cfg.Window, n.cfg.RetrySlack)
 }
 
 // holdBack keeps the ask of chunk i of g for the node's next heartbeat, armed now if it isn't.
@@ -1282,7 +1284,7 @@ func (n *Node[P]) armBeat() {
 func (n *Node[P]) heartbeat() {
 	n.count(nrHeartbeat)
 	n.beat = false
-	HeartbeatLimits(&n.ihave, &n.heldBack, n.retry)
+	HeartbeatLimits(n.ihave, n.heldBack, n.retry)
 	if n.cfg.Gossip {
 		if n.cfg.PacedGossip {
 			PaceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,

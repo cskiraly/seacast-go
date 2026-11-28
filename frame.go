@@ -164,7 +164,7 @@ func (fr *IncomingFrame[P]) Chunks(cs []Chunk) {
 func (fr *IncomingFrame[P]) chunk(c Chunk) {
 	n := fr.n
 	n.count(nrAccept)
-	OnChunk(nodeChunkEnv[P]{n}, &n.asks, fr.p, c, n.host.ChunkID(c))
+	OnChunk(nodeChunkEnv[P]{n}, n.asks, fr.p, c, n.host.ChunkID(c))
 }
 
 // Relations is the frame's GRAFTs and PRUNEs (§4's on_frame): every GRAFT, then every PRUNE, in the

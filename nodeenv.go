@@ -259,8 +259,8 @@ func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
 	e.n.meetGate(c.Group)
 	mid := e.n.host.ChunkID(c)
 	lim := Limits{PendingPerPeer: e.n.cfg.PendingPerPeer}
-	if v, again := e.n.pending.Defer(nodeDeferEnv[P]{nodeTieEnv[P](e)}, &e.n.ties, p, c, mid, lim); again {
-		OnValidated(e, &e.n.asks, p, c, mid, v)
+	if v, again := e.n.pending.Defer(nodeDeferEnv[P]{nodeTieEnv[P](e)}, e.n.ties, p, c, mid, lim); again {
+		OnValidated(e, e.n.asks, p, c, mid, v)
 	}
 }
 
@@ -279,7 +279,7 @@ func (n *Node[P]) dropBeyond(g GroupID) {
 		return
 	}
 	k := uint32(c) // lint:ignore uintcast -- a group's index count.
-	DropBeyond(nodeBeyondEnv[P]{n}, &n.offers, &n.asks, &n.ties, g, k)
+	DropBeyond(nodeBeyondEnv[P]{n}, n.offers, n.asks, n.ties, g, k)
 	if o := n.origin[g]; o != nil {
 		o.DropBeyond(k)
 	}
@@ -364,14 +364,14 @@ type nodeGateEnv[P cmp.Ordered] struct{ nodeReleaseEnv[P] }
 func (e nodeGateEnv[P]) Resume(w Waiting[P]) {
 	e.n.count(nrResume)
 	c := nodeChunkEnv[P]{e.n}
-	OnValidated(c, &e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
+	OnValidated(c, e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
 }
 func (e nodeGateEnv[P]) DropOutside(GroupID) {}
 func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
 	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
 }
 func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
-	RetryOffer(nodeRetryEnv[P]{e.n}, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{e.n}, e.n.asks, g, i, e.n.now, e.n.cfg.Window)
 }
 
 // nodeHoldEnv is on_holding's HoldingEnv: a holding lives HaveTTL heartbeats, and there is no window
