@@ -18,7 +18,8 @@ type Mesh[P cmp.Ordered] interface {
 	// holding of g goes to. On gossipsub's wires, the mesh of g's topic.
 	Scope(g GroupID) []P
 	// Pool is the peers the node may push chunk q.Index of q.Group to, in the host's order: the
-	// source's source_pool where q.Source, else the push relation's out-pushees.
+	// source's source_pool where q.Source, the repair targets where q.Repair, else the push
+	// relation's out-pushees.
 	Pool(q PushQuery) []P
 	// Eligible is the peers the node's gossip of type t may go to: linked, joined and outside the
 	// relations.
@@ -31,6 +32,8 @@ type PushQuery struct {
 	Group  GroupID
 	Index  uint32
 	Source bool
+	// Repair: the peers the node may push its rebuilt chunks of Group to (push_rebuilt's REPAIR_TO).
+	Repair bool
 }
 
 // Subscription is a subscription the host committed on a link: the peer's subscription to Topic,

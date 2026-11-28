@@ -57,6 +57,9 @@ type Config struct {
 	PendingPerPeer int
 	// HaveTTL is a holding's lifetime in heartbeats (HAVE_TTL).
 	HaveTTL int
+	// PushRebuilt: the chunks a decode rebuilt are pushed to the repair targets (push_rebuilt,
+	// seacast.md §4.6). DropTombstones: a failed decode expires its group as well as dropping it.
+	PushRebuilt, DropTombstones bool
 	// LiveWindow is the live window's width in slots (seacast.md §4.2), with the slots the types give
 	// (Slotted) and the node's current slot (AdvanceSlot); zero: no window.
 	LiveWindow uint64

@@ -239,6 +239,12 @@ func (m *Machine[E]) StartDecode(env Env, g GroupID) {
 	}
 }
 
+// Decoding says whether g waits for decode op's result.
+func (m *Machine[E]) Decoding(g GroupID, op uint64) bool {
+	s := m.groups[g]
+	return s != nil && s.State == Decoding && s.DecodeOp == op
+}
+
 // Decoded takes a decode's result. A result for another decode, for a group no longer DECODING or
 // for an expired group is stale. A failed decode drops the group's traffic and promises and
 // leaves it INVALID, its pull stopped (drop_group). install is true when the binding installs the result's cells and then

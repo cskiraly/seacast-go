@@ -103,8 +103,9 @@ func (n *Node[P]) startDecode(g GroupID, op uint64) (int, bool) {
 // group that expired or left its decode meanwhile, is stale. A failed decode drops the group
 // (drop_group): it is INVALID. A done one stores, as rebuilt and in index order, each chunk the node
 // doesn't hold, and fills each other group the chunk projects into (R4). The group is then COMPLETE, its holding goes
-// out, and the host is handed the object (EventDecoded), also where nothing was left to store. The
-// node pushes no rebuilt chunk yet (push_rebuilt).
+// out, the chunks rebuilt are pushed with PushRebuilt (push_rebuilt), and the host is handed the
+// object (EventDecoded), also where nothing was left to store. With DropTombstones a failed decode
+// expires the group as well, so that its later copies are dropped at admission.
 func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 	n.now = now
 	g := tok.Group.Group
@@ -112,17 +113,23 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 		return // another lifetime of the group
 	}
 	env := n.env()
+	failed := res.Status != DecodeDone && n.m.Decoding(g, tok.Op) && !env.Expired(g)
 	if !n.m.Decoded(env, g, tok.Op, res.Status == DecodeDone) {
+		if failed && n.cfg.DropTombstones {
+			n.Expire(now, g)
+		}
 		return
 	}
 	ce := nodeChunkEnv[P]{n}
 	var none P
 	cells := slices.SortedFunc(slices.Values(res.Cells), func(a, b IndexedChunk) int { return cmp.Compare(a.Index, b.Index) })
+	var rebuilt []IndexedChunk
 	for _, x := range cells {
 		if ce.Received(g, x.Index) || ce.Rebuilt(g, x.Index) {
 			continue
 		}
 		ce.Store(g, x.Index, x.Chunk, false)
+		rebuilt = append(rebuilt, x)
 		n.claim(g, x.Index)
 		ce.ServeStanding(g, x.Index)
 		ce.ServeWaitingProbe(g, x.Index)
@@ -133,6 +140,75 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 		}
 	}
 	n.m.Installed(env, g)
+	n.pushRebuilt(g, rebuilt)
 	n.count(nrDecoded)
 	n.host.Event(NodeEvent{Kind: EventDecoded, Group: g, Payload: res.Payload})
+}
+
+// pushRebuilt is push_rebuilt(g, new) (seacast.md §4.6), with PushRebuilt: the repair targets, in an
+// order drawn, each get the rebuilt chunks they lack within their interest, drawn, up to their
+// shortfall under g's threshold, counting what they hold and what the node pushed them. A target whose
+// holding is complete, or with no interest in g, gets none. A push the queue refuses is owed as an
+// offer, as any push.
+func (n *Node[P]) pushRebuilt(g GroupID, rebuilt []IndexedChunk) {
+	if !n.cfg.PushRebuilt || len(rebuilt) == 0 || n.isExpired(g) {
+		return
+	}
+	n.count(nrRepairGroup)
+	k := n.env().Threshold(g)
+	targets := n.repairTo(g, rebuilt[0].Index)
+	n.shuffle(len(targets), func(a, b int) { targets[a], targets[b] = targets[b], targets[a] })
+	for _, q := range targets {
+		want := n.interest(q, g)
+		if want != nil && want.Count() == 0 {
+			n.count(nrRepairNoInterest)
+			continue
+		}
+		var known Bits
+		if e := n.peers.Of(q, g); e != nil {
+			if e.Complete {
+				continue
+			}
+			known.Or(e.Bits)
+		}
+		if e := n.pushed.Of(q, g); e != nil {
+			known.Or(e.Bits)
+		}
+		short := k - known.Count()
+		if short <= 0 {
+			n.count(nrRepairNotShort)
+			continue
+		}
+		var lacks []IndexedChunk
+		for _, x := range rebuilt {
+			if !known.Has(x.Index) && (want == nil || want.Has(x.Index)) {
+				lacks = append(lacks, x)
+			}
+		}
+		n.shuffle(len(lacks), func(a, b int) { lacks[a], lacks[b] = lacks[b], lacks[a] })
+		for _, x := range lacks[:min(short, len(lacks))] {
+			if n.pushMarked(q, x.Chunk, MarkPush|MarkOweOffer|MarkRepair) {
+				n.count(nrRepairPush) // a refused push is offered, and doesn't count
+			}
+		}
+	}
+}
+
+// repairTo is push_rebuilt's REPAIR_TO for g: the host's pool for repair on a host mesh, the push
+// relation's out-pushees with the node's own relations, else every link.
+func (n *Node[P]) repairTo(g GroupID, i uint32) []P {
+	switch {
+	case n.mesh != nil:
+		return slices.Clone(n.mesh.Pool(PushQuery{Group: g, Index: i, Repair: true}))
+	case n.cfg.Relations:
+		return slices.Clone(n.rel.OutPushees(g.Type(), 0, 0))
+	}
+	return slices.Clone(n.links)
+}
+
+// shuffle draws an order of k places with the offer draw (Fisher-Yates), swap exchanging two.
+func (n *Node[P]) shuffle(k int, swap func(a, b int)) {
+	for i := k - 1; i > 0; i-- {
+		swap(i, n.draws.OfferDraw(i+1))
+	}
 }

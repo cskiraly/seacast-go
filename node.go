@@ -207,6 +207,10 @@ const (
 	nrProbeServed
 	nrSlotRegress
 	nrWindowExpired
+	nrRepairGroup
+	nrRepairPush
+	nrRepairNoInterest
+	nrRepairNotShort
 	nrFuture
 	nrRules
 )
@@ -946,12 +950,15 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 // push sends c to p as a push, recorded as pushed. A push the queue refuses or evicts is owed to p as an offer
 // (seacast.md §5.2's unpush): every push goes to a peer drawn from the relations or the source's
 // pool, the peers unpush owes, as they stand at the send. It says whether the queue took it.
-func (n *Node[P]) push(p P, c Chunk) bool {
+func (n *Node[P]) push(p P, c Chunk) bool { return n.pushMarked(p, c, MarkPush|MarkOweOffer) }
+
+// pushMarked is push with marks: a rebuilt chunk's push carries MarkRepair as well.
+func (n *Node[P]) pushMarked(p P, c Chunk, marks ChunkMarks) bool {
 	pr, cells := n.projector(c)
 	if !cells {
 		e := n.pushRecord(p, c.Group)
 		e.Bits.Set(c.Index)
-		rec := n.send(p, c, MarkPush|MarkOweOffer)
+		rec := n.send(p, c, marks)
 		if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
 			e.Bits.Clear(c.Index) // not queued, and no copy queued: not pushed (§5.2's unpush)
 		}
@@ -962,7 +969,7 @@ func (n *Node[P]) push(p P, c Chunk) bool {
 		e := n.pushRecord(p, x.Group)
 		e.Bits.Set(x.Index)
 	}
-	rec := n.send(p, c, MarkPush|MarkOweOffer)
+	rec := n.send(p, c, marks)
 	n.unpushRefused(p, c, xs, rec)
 	return rec.Fate == Queued
 }
