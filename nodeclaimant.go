@@ -74,37 +74,58 @@ func (n *Node[P]) keepProbe(p P, g GroupID, i uint32) {
 	n.count(nrProbeKept)
 }
 
-// serveKeptProbes is serve_waiting_probe: chunk i of g is stored, received or rebuilt, and each
-// probe kept for it is answered as a probe is, once, with its exemption, unless its asker's probe of
-// g was answered meanwhile, the asker reached SERVE_LIMIT in g, or its link is down. The answer goes
-// through respond: recorded as pushed, and owed by the writer if its queue refuses it.
+// serveKeptProbes is serve_waiting_probe: chunk i of g is stored, received, rebuilt or published,
+// and each probe kept for it is answered as a probe is, once, with its exemption, unless its asker's
+// probe of g was answered meanwhile, the asker reached SERVE_LIMIT in g, or its link is down; while
+// the asker's end has no queue, the probe stays kept (serveKept). The answer goes through respond:
+// recorded as pushed, and owed by the writer if its queue refuses it.
 func (n *Node[P]) serveKeptProbes(g GroupID, i uint32) {
 	kept := n.keptProbes[g]
 	if len(kept) == 0 {
 		return
 	}
 	for _, q := range slices.Sorted(maps.Keys(kept)) {
-		if kept[q] != i {
-			continue
+		if kept[q] == i {
+			n.serveKept(q, g, i)
 		}
-		delete(kept, q)
-		if n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) {
-			continue
-		}
-		if _, up := n.ends[q]; !up {
-			continue
-		}
-		c, ok := n.chunk(g, i)
-		if !ok {
-			continue
-		}
-		n.served.Note(g, q)
-		n.serveProbe(q, g, c)
-		n.respond(q, nil, []Chunk{c})
 	}
+}
+
+// serveKeptOf answers p's kept probes whose cells are stored: p's queue was just attached.
+func (n *Node[P]) serveKeptOf(p P) {
+	if len(n.keptProbes) == 0 {
+		return
+	}
+	for _, g := range slices.Sorted(maps.Keys(n.keptProbes)) {
+		if i, kept := n.keptProbes[g][p]; kept {
+			n.serveKept(p, g, i)
+		}
+	}
+}
+
+// serveKept answers q's probe of index i of g, kept until the cell was stored, if it is. While q's
+// link is up and its end has no queue, the probe stays kept, its cap free: its answer would be
+// dropped, not owed, and the asker would fault an honest claimant. It is answered at the attach.
+func (n *Node[P]) serveKept(q P, g GroupID, i uint32) {
+	c, ok := n.chunk(g, i)
+	if !ok {
+		return
+	}
+	end, up := n.ends[q]
+	if up && !n.w.attached(end) {
+		return
+	}
+	kept := n.keptProbes[g]
+	delete(kept, q)
 	if len(kept) == 0 {
 		delete(n.keptProbes, g)
 	}
+	if !up || n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) {
+		return
+	}
+	n.served.Note(g, q)
+	n.serveProbe(q, g, c)
+	n.respond(q, nil, []Chunk{c})
 }
 
 // claimantClose drops p's answered and kept probes, at its link's close.

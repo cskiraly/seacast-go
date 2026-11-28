@@ -403,8 +403,9 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
 	fr.askID = ""
-	if v == wantProbeMissing {
-		n.keepProbe(p, g, i) // (R5) claimed, not stored: we decode, and answer it when we store it
+	if v == wantProbeMissing || v == wantProbeAnswer && !n.w.attached(fr.end) {
+		n.keepProbe(p, g, i) // (R5) not stored (we decode), or no queue: answered when stored, or at the attach
+		return Chunk{}, "", false
 	}
 	if v != wantAnswer && v != wantProbeAnswer {
 		return Chunk{}, "", false

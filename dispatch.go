@@ -646,6 +646,17 @@ func (w *Writer) pushPartsOne(we *writerEnd, ref QueueRef, fp FragmentPusher, e 
 	return w.pushParts(we, ref, fp, e, out).Items[0]
 }
 
+// attached says whether end has a queue: a send to it now is queued, not dropped.
+func (w *Writer) attached(end End) bool {
+	we := w.endOfEnd(end)
+	if we == nil {
+		return false
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	return we.q != nil
+}
+
 // whole says whether a reply to end goes to Enqueue as one logical entry: its queue splits its own
 // fragments, or there is no queue, so the reply is dropped as one.
 func (w *Writer) whole(end End) bool {

@@ -235,3 +235,63 @@ func TestNodeClaimantExpiredTwin(t *testing.T) {
 			pr.rules[nrProbeServed], we.exempt.has(col7, 0), pr.n.w.probed[col7])
 	}
 }
+
+// TestNodeClaimantKeptDetached: c's probe of 5 is kept while the node decodes, and c's queue is
+// detached, its link up. 5 arrives: its answer has no queue to go to, so the probe stays kept and
+// its cap free. A queue attached, c gets 5 once.
+func TestNodeClaimantKeptDetached(t *testing.T) {
+	pr := decoding(t, Config{})
+	end := pr.n.ends["c"]
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	pr.writes("c")
+	pr.n.DetachQueue(pr.now, pr.refs["c"])
+	pr.frame("a", rigChunk(pr.g, 5))
+	if pr.n.keptProbes[pr.g]["c"] != 5 || pr.n.probeServed[pr.g]["c"] || pr.rules[nrProbeServed] != 0 {
+		t.Fatalf("5 filled, c's queue detached: kept %v, served %v (%d); want c's 5 kept, none served",
+			pr.n.keptProbes, pr.n.probeServed, pr.rules[nrProbeServed])
+	}
+	pr.refs["c"] = pr.n.AttachQueue(pr.now, end, NewQueue(64, nil))
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 || pr.rules[nrProbeServed] != 1 {
+		t.Errorf("c's queue attached: 5 written %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
+	}
+	if _, kept := pr.n.keptProbes[pr.g]["c"]; kept {
+		t.Errorf("c's probe still kept after its answer")
+	}
+}
+
+// TestNodeClaimantDetachedFrame: c's queue is detached, its link up. c's probe of 1, which the node
+// holds, is kept, not answered: the answer has no queue to go to. A queue attached, c gets 1 once.
+func TestNodeClaimantDetachedFrame(t *testing.T) {
+	pr := newProbeRig(t, Config{}, 2*time.Second)
+	end := pr.n.ends["c"]
+	pr.n.DetachQueue(pr.now, pr.refs["c"])
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1), Probe: true})
+	if pr.n.keptProbes[pr.g]["c"] != 1 || pr.rules[nrProbeServed] != 0 {
+		t.Fatalf("c's probe of 1, its queue detached: kept %v, served %d; want c's 1 kept, none served",
+			pr.n.keptProbes, pr.rules[nrProbeServed])
+	}
+	pr.refs["c"] = pr.n.AttachQueue(pr.now, end, NewQueue(64, nil))
+	if got := chunksOf(pr.writes("c"), pr.g, 1); got != 1 || pr.rules[nrProbeServed] != 1 {
+		t.Errorf("c's queue attached: 1 written %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
+	}
+}
+
+// TestNodeClaimantKeptPublished: c's probe of 5 is kept while the node decodes, and c's holding names
+// 5. The node publishes the group's 8 chunks: c's probe is answered as 5 is stored, past the writer's
+// held filter: c gets 5 once.
+func TestNodeClaimantKeptPublished(t *testing.T) {
+	pr := decoding(t, Config{})
+	pr.n.w.cfg.Cancel = true // the writer's cancel of a chunk the peer holds ([c8])
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	pr.frame("c", Have{Group: pr.g, Bits: holdBits(5)})
+	pr.writes("c")
+	var shards []Chunk
+	for i := range uint32(8) {
+		shards = append(shards, rigChunk(pr.g, i))
+	}
+	pr.n.Publish(pr.now, PublishInput{Shards: shards})
+	pr.written()
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 || pr.rules[nrProbeServed] != 1 {
+		t.Errorf("the group published: 5 written to c %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
+	}
+}

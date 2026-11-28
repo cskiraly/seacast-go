@@ -263,12 +263,13 @@ func (n *Node[P]) joinLink(p P) {
 }
 
 // AttachQueue gives end its storage: the writer takes entries for it from q, and what the node owes
-// the peer is queued.
+// the peer is queued, the answers of its kept probes among it.
 func (n *Node[P]) AttachQueue(now time.Time, end End, q Queue) QueueRef {
 	n.now = now
 	ref := n.w.attach(end, q)
 	if p, ok := n.endPeer[end]; ok {
 		n.rel.QueueOwedRelations(n.relEnv(), p)
+		n.serveKeptOf(p)
 	}
 	return ref
 }
@@ -537,6 +538,9 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 	for _, c := range chunks {
 		n.hold(c)
 		n.remember(c)
+	}
+	for _, c := range chunks {
+		n.serveKeptProbes(c.Group, c.Index) // (R5) a probe kept while we decoded: its cell is stored (§4.6)
 	}
 	g := chunks[0].Group
 	n.m.Published(n.env(), g)
