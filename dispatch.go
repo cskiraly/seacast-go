@@ -1,0 +1,864 @@
+package seacast
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Writer is the node's writer side (seacast.md §4.11, seacast-lite.md §7.2): it admits what the node
+// sends to each end's queue, keeps what a full queue refused and owes (relations in order, answers,
+// offers), and hands each end's binding writer the next entry to write, with the room taken for it.
+// It keeps its own copies of the facts its rules read (what each peer holds, what the node holds,
+// which groups expired), which the node updates before the next dependent send.
+//
+// Enqueue runs on the node's goroutine or a binding's producer; Dispatch, Finalize and Done on the
+// end's binding writer. Locks are taken in one order: an end's peer lock, then the queue's own,
+// then the shared facts' lock, then the room's. No wait, write or node call runs under them.
+type Writer struct {
+	room  Room
+	timed TimedRoom
+	now   func() time.Time
+	post  func(End, Report)
+	cfg   WriterConfig
+
+	mu       sync.Mutex // the shared facts and the ends map
+	ends     map[End]*writerEnd
+	peerHas  map[End]map[GroupID]*Bits
+	mine     map[GroupID]*Bits
+	expired  map[GroupID]bool
+	nextItem ItemID
+	popOrder uint64
+	nextRef  uint64
+}
+
+// WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
+// hold before its write [c8]; Rarest chooses the rarest chunk first [c9]; Project drops a push the
+// peer reaches its threshold without [c12], with FanIn and Need (the group's threshold).
+type WriterConfig struct {
+	Cancel, Rarest, Project bool
+	FanIn                   int
+	Need                    func(GroupID) int
+}
+
+// NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
+func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg WriterConfig) *Writer {
+	w := &Writer{room: room, now: now, post: post, cfg: cfg, ends: map[End]*writerEnd{},
+		peerHas: map[End]map[GroupID]*Bits{}, mine: map[GroupID]*Bits{}, expired: map[GroupID]bool{}}
+	if t, ok := room.(TimedRoom); ok {
+		w.timed = t
+	}
+	return w
+}
+
+// writerEnd is one end's writer state. The owed work and the push records belong to the exchange,
+// not to one queue: a queue attached in place of another keeps them.
+type writerEnd struct {
+	mu            sync.Mutex // the peer lock
+	end           End
+	ref           QueueRef
+	q             Queue // nil while no queue is attached
+	owedRelations []EntryItem
+	owedAnswers   []Chunk
+	owed          map[GroupID]*Bits // offers owed
+	pushed        map[GroupID]*Bits
+	sentTo        map[GroupID]*Bits
+	offeredTo     map[GroupID]*Bits
+	joined        map[TypeID]bool // our JOIN admitted to a queue
+	wake          chan struct{}
+	evicted       []Entry // victims to report once the lock is let go
+}
+
+// ErrStaleQueue is Dispatch's answer for a queue no longer attached.
+var ErrStaleQueue = errors.New("seacast: queue no longer attached")
+
+func groupBits(m map[GroupID]*Bits, g GroupID) *Bits {
+	b := m[g]
+	if b == nil {
+		b = &Bits{}
+		m[g] = b
+	}
+	return b
+}
+
+// --- The node's side: ends, queues and facts ---
+
+// open makes end known to the writer.
+func (w *Writer) open(end End) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ends[end] == nil {
+		w.ends[end] = &writerEnd{end: end, owed: map[GroupID]*Bits{}, pushed: map[GroupID]*Bits{},
+			sentTo: map[GroupID]*Bits{}, offeredTo: map[GroupID]*Bits{}, joined: map[TypeID]bool{},
+			wake: make(chan struct{}, 1)}
+		w.peerHas[end] = map[GroupID]*Bits{}
+	}
+}
+
+// attach puts q in place of end's queue, if any, and opens the room for it.
+func (w *Writer) attach(end End, q Queue) QueueRef {
+	w.open(end)
+	w.mu.Lock()
+	we := w.ends[end]
+	w.nextRef++
+	ref := QueueRef{End: end, generation: w.nextRef}
+	w.mu.Unlock()
+	we.mu.Lock()
+	old := we.ref
+	hadOld := we.q != nil
+	we.ref, we.q = ref, q
+	we.mu.Unlock()
+	if hadOld {
+		w.room.Close(old)
+	}
+	w.room.Open(ref, RoomEvents{Wake: we.signal, TimedOut: func(f Flight, at time.Time) {
+		w.post(end, Report{Kind: ReportTimedOut, At: at, Queue: ref, Chunks: []Flight{f}})
+	}})
+	we.signal()
+	return ref
+}
+
+// detach takes ref's queue off its end, if it is still the one attached.
+func (w *Writer) detach(ref QueueRef) {
+	w.mu.Lock()
+	we := w.ends[ref.End]
+	w.mu.Unlock()
+	if we == nil {
+		return
+	}
+	we.mu.Lock()
+	cur := we.ref == ref && we.q != nil
+	if cur {
+		we.q = nil
+	}
+	we.mu.Unlock()
+	if cur {
+		w.room.Close(ref)
+		we.signal()
+	}
+}
+
+// close forgets end: its queue, its owed work and its facts.
+func (w *Writer) close(end End) {
+	w.mu.Lock()
+	we := w.ends[end]
+	delete(w.ends, end)
+	delete(w.peerHas, end)
+	w.mu.Unlock()
+	if we == nil {
+		return
+	}
+	we.mu.Lock()
+	ref, had := we.ref, we.q != nil
+	we.q = nil
+	we.mu.Unlock()
+	if had {
+		w.room.Close(ref)
+	}
+	we.signal()
+}
+
+func (we *writerEnd) signal() {
+	select {
+	case we.wake <- struct{}{}:
+	default:
+	}
+}
+
+// notePeerHas records that the peer at end holds bits of g, and releases their flights' room.
+func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
+	w.mu.Lock()
+	m := w.peerHas[end]
+	if m == nil {
+		w.mu.Unlock()
+		return
+	}
+	newly := groupBits(m, g).Or(bits.Bytes())
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil || len(newly) == 0 {
+		return
+	}
+	we.mu.Lock()
+	ref, attached := we.ref, we.q != nil
+	we.mu.Unlock()
+	if attached {
+		w.room.Release(ref, g, newly, w.now())
+	}
+}
+
+// noteHeld records that the node holds index i of g: a queued ask for it is dropped at dispatch.
+func (w *Writer) noteHeld(g GroupID, i uint32) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	groupBits(w.mine, g).Set(i)
+}
+
+// noteExpired records that g expired: nothing of it is owed or asked from now on.
+func (w *Writer) noteExpired(g GroupID) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.expired[g] = true
+	delete(w.mine, g)
+}
+
+func (w *Writer) live(g GroupID) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return !w.expired[g]
+}
+
+// OfferedTo is what the node has written to end as offers of g (seacast.md §4.5's offered_to).
+func (w *Writer) OfferedTo(end End, g GroupID) Bits {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return nil
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	if b := we.offeredTo[g]; b != nil {
+		return append(Bits(nil), (*b)...)
+	}
+	return nil
+}
+
+// Joined says whether our JOIN for t has been admitted to end's queue (seacast.md §4.1's joined, our
+// side).
+func (w *Writer) Joined(end End, t TypeID) bool {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return false
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	return we.joined[t]
+}
+
+// --- Admission ---
+
+// Enqueue admits e to end's queue: the library's push puts each chunk in an entry of its own, with
+// the entry's other items riding on the first (seacast-lite.md §4.1's respond), and tries every
+// fragment. Each item gets a receipt. What a full queue refuses is recovered as the spec owes it:
+// a live answer is owed, a push unpushed and owed as an offer where its marks say so, a relation
+// owed in order, an offer owed, and an ask dropped, opening no promise. With no queue attached,
+// every item is discarded and nothing is owed: the node keeps what it must send once a queue comes.
+func (w *Writer) Enqueue(end End, e Entry) Admitted {
+	w.mu.Lock()
+	we := w.ends[end]
+	for k := range e.Items {
+		if e.Items[k].ID == 0 {
+			w.nextItem++
+			e.Items[k].ID = w.nextItem | 1<<63 // the writer's own ids, apart from the node's
+		}
+	}
+	w.mu.Unlock()
+	out := Admitted{Items: make([]ItemReceipt, len(e.Items))}
+	for k, it := range e.Items {
+		out.Items[k].Item = it.ID
+	}
+	if we == nil {
+		for k := range out.Items {
+			out.Items[k].QueueResult = QueueResult{Fate: Discarded, Cause: CauseMissingQueue}
+		}
+		return out
+	}
+	we.mu.Lock()
+	if we.q == nil {
+		we.mu.Unlock()
+		for k := range out.Items {
+			out.Items[k].QueueResult = QueueResult{Fate: Discarded, Cause: CauseMissingQueue}
+		}
+		return out
+	}
+	frags, pos := splitEntry(e)
+	for f, frag := range frags {
+		w.pushFragment(we, frag, pos[f], out.Items)
+	}
+	reports := w.takeEvicted(we)
+	we.mu.Unlock()
+	we.signal()
+	for _, r := range reports {
+		w.post(end, r)
+	}
+	return out
+}
+
+// splitEntry is the library's push of a logical entry: one chunk per fragment, the other items on
+// the first; an entry with no chunk is one fragment. pos[f][j] is the place in e.Items of the j-th
+// item of fragment f.
+func splitEntry(e Entry) ([]Entry, [][]int) {
+	var chunks, rest []int
+	for k, it := range e.Items {
+		if _, ok := it.chunk(); ok {
+			chunks = append(chunks, k)
+		} else {
+			rest = append(rest, k)
+		}
+	}
+	if len(chunks) == 0 {
+		chunks = []int{-1}
+	}
+	var frags []Entry
+	var pos [][]int
+	for f, c := range chunks {
+		var idx []int
+		if c >= 0 {
+			idx = append(idx, c)
+		}
+		if f == 0 {
+			idx = append(idx, rest...)
+		}
+		fr := Entry{ID: e.ID, Fragment: FragmentID(f + 1), Lane: e.Lane}
+		for _, k := range idx {
+			fr.Items = append(fr.Items, e.Items[k])
+		}
+		frags = append(frags, fr)
+		pos = append(pos, idx)
+	}
+	return frags, pos
+}
+
+// pushFragment pushes one fragment under we's lock and writes its items' receipts. A relation
+// behind an owed one joins the owed relations without a try (seacast.md §4.1's send_relation).
+func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemReceipt) {
+	if len(we.owedRelations) > 0 {
+		kept := frag.Items[:0:0]
+		var keptPos []int
+		for j, it := range frag.Items {
+			if it.relation() {
+				we.owedRelations = append(we.owedRelations, it)
+				rec[pos[j]].Fragment = frag.Fragment
+				rec[pos[j]].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseBehindOwed, Recovery: RecoverOwedRelation}
+				continue
+			}
+			kept = append(kept, it)
+			keptPos = append(keptPos, pos[j])
+		}
+		frag.Items, pos = kept, keptPos
+		if len(frag.Items) == 0 {
+			return
+		}
+	}
+	we.q.Lock()
+	res := we.q.Push(frag)
+	we.q.Unlock()
+	for _, v := range res.Evicted {
+		w.recoverEvicted(we, v)
+	}
+	for j, it := range frag.Items {
+		rec[pos[j]].Fragment = frag.Fragment
+		if res.Stored {
+			rec[pos[j]].QueueResult = QueueResult{Fate: Queued}
+			w.admitted(we, it)
+			continue
+		}
+		rec[pos[j]].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseFull, Recovery: w.recoverRefused(we, it)}
+	}
+}
+
+// admitted is an item's admission: a push recorded as pushed, withdrawing any offer owed of it,
+// and our JOIN's admitted bit.
+func (w *Writer) admitted(we *writerEnd, it EntryItem) {
+	if c, ok := it.chunk(); ok && it.Marks&MarkPush != 0 {
+		groupBits(we.pushed, c.Group).Set(c.Index)
+		if b := we.owed[c.Group]; b != nil {
+			b.Clear(c.Index)
+		}
+	}
+	if j, ok := it.Msg.(Join); ok {
+		we.joined[j.ObjectType] = true
+	}
+}
+
+// recoverRefused is a refused item's recovery, under we's lock.
+func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
+	switch m := it.Msg.(type) {
+	case Chunk:
+		switch {
+		case it.Marks&MarkSolicited != 0:
+			if !w.live(m.Group) {
+				return RecoverNone
+			}
+			we.owedAnswers = append(we.owedAnswers, m)
+			return RecoverOwedAnswer
+		case it.Marks&MarkPush != 0:
+			return w.unpush(we, it.Marks, m.Group, m.Index)
+		}
+		return RecoverNone
+	case Join, Graft, Prune:
+		we.owedRelations = append(we.owedRelations, it)
+		return RecoverOwedRelation
+	case Have:
+		if m.Offer && w.live(m.Group) {
+			groupBits(we.owed, m.Group).Or(m.Bits.Bytes())
+			return RecoverOwedOffer
+		}
+		return RecoverNone
+	}
+	if it.Ask != nil {
+		return RecoverAskDropped
+	}
+	return RecoverNone
+}
+
+// unpush takes index i of g out of what was pushed to we's peer, and owes it as an offer when the
+// push's marks say the peer is one to offer it to and g is live (seacast.md §5.2's unpush).
+func (w *Writer) unpush(we *writerEnd, marks ChunkMarks, g GroupID, i uint32) Recovery {
+	if b := we.pushed[g]; b != nil {
+		b.Clear(i)
+	}
+	if marks&MarkOweOffer == 0 || !w.live(g) {
+		return RecoverUnpushed
+	}
+	groupBits(we.owed, g).Set(i)
+	return RecoverOwedOffer
+}
+
+// recoverEvicted applies the recovery of a refusal to an entry a queue removed to make room, and
+// keeps it for the eviction report. A relation must never be a victim: the report says so.
+func (w *Writer) recoverEvicted(we *writerEnd, v Entry) {
+	for _, it := range v.Items {
+		if !it.relation() {
+			w.recoverRefused(we, it)
+		}
+	}
+	we.evicted = append(we.evicted, v)
+}
+
+// takeEvicted is the eviction reports to post once we's lock is let go.
+func (w *Writer) takeEvicted(we *writerEnd) []Report {
+	if len(we.evicted) == 0 {
+		return nil
+	}
+	r := Report{Kind: ReportEvicted, At: w.now(), Queue: we.ref, Evicted: we.evicted}
+	for _, v := range we.evicted {
+		r.Entries = append(r.Entries, v.ID)
+		for _, it := range v.Items {
+			if it.Ask != nil {
+				r.EvictedAsks = append(r.EvictedAsks, *it.Ask)
+			}
+			if it.relation() {
+				r.RelationEvicted = true
+			}
+		}
+	}
+	we.evicted = nil
+	return []Report{r}
+}
+
+// --- Dispatch ---
+
+// Batch is one popped entry on its way to the transport.
+type Batch struct {
+	Entry   Entry
+	queue   QueueRef
+	pop     uint64
+	flights []Flight
+}
+
+// WriteMode is Finalize's answer: write the batch's bytes, or nothing.
+type WriteMode uint8
+
+const (
+	WriteBytes WriteMode = iota + 1
+	SkipWrite
+)
+
+// WriteOutcome is the transport's answer for a batch.
+type WriteOutcome uint8
+
+const (
+	WriteOK WriteOutcome = iota + 1
+	WriteFailed
+	WriteAborted
+)
+
+// ReportKind is what a report tells.
+type ReportKind uint8
+
+const (
+	// ReportWritten: a batch was written; its asks' promises start.
+	ReportWritten ReportKind = iota + 1
+	// ReportFailed: a batch's write failed or was aborted; nothing of it is known to have left.
+	ReportFailed
+	// ReportEvicted: a queue removed entries to make room; the writer recovered them.
+	ReportEvicted
+	// ReportTimedOut: a flight's room went back with no holding in time.
+	ReportTimedOut
+)
+
+// Report is the writer's news for the node, which takes it on its own goroutine (Node.Written).
+type Report struct {
+	Kind        ReportKind
+	At          time.Time
+	Queue       QueueRef
+	PopOrder    uint64
+	Entries     []EntryID
+	Evicted     []Entry
+	EvictedAsks []AskItem
+	// RelationEvicted: the queue evicted a JOIN, GRAFT or PRUNE, which it must not.
+	RelationEvicted bool
+	WrittenAsks     []AskItem
+	Chunks          []Flight
+}
+
+// Dispatch is the next entry to write to q's end (seacast.md §4.11's next_to_send): owed relations
+// and an owed answer queued first while there is room, the urgent lane, owed offers on their own
+// when the normal lane is empty, then the normal entry chosen (§4.12) with its room taken, filtered.
+// Owed offers ride on what leaves. It waits for work or room until ctx ends.
+func (w *Writer) Dispatch(ctx context.Context, q QueueRef) (Batch, error) {
+	for {
+		b, state, err := w.next(q)
+		if err != nil || state == dispatchReady {
+			return b, err
+		}
+		we := w.endOf(q)
+		if we == nil {
+			return Batch{}, ErrStaleQueue
+		}
+		select {
+		case <-we.wake:
+		case <-ctx.Done():
+			return Batch{}, ctx.Err()
+		}
+	}
+}
+
+// Poll is Dispatch without the wait, for a driver that runs its writers in turn: ok is false when
+// the writer has nothing to write now or waits for room.
+func (w *Writer) Poll(q QueueRef) (Batch, bool, error) {
+	b, state, err := w.next(q)
+	return b, state == dispatchReady, err
+}
+
+type dispatchState uint8
+
+const (
+	dispatchReady dispatchState = iota + 1
+	dispatchIdle
+	dispatchWait
+)
+
+func (w *Writer) endOf(q QueueRef) *writerEnd {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ends[q.End]
+}
+
+func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
+	we := w.endOf(ref)
+	if we == nil {
+		return Batch{}, 0, ErrStaleQueue
+	}
+	we.mu.Lock()
+	defer func() {
+		reports := w.takeEvicted(we)
+		we.mu.Unlock()
+		for _, r := range reports {
+			w.post(ref.End, r)
+		}
+	}()
+	if we.ref != ref || we.q == nil {
+		return Batch{}, 0, ErrStaleQueue
+	}
+	q := we.q
+	for {
+		w.queueOwed(we)
+		q.Lock()
+		if q.Len(LaneUrgent) > 0 {
+			e := q.Remove(LaneUrgent, 0)
+			q.Unlock()
+			if out, ok := w.finish(we, e, nil); ok {
+				return out, dispatchReady, nil
+			}
+			continue
+		}
+		if q.Len(LaneNormal) == 0 {
+			q.Unlock()
+			if out, ok := w.finish(we, Entry{}, nil); ok {
+				return out, dispatchReady, nil
+			}
+			w.room.Leave(ref)
+			return Batch{}, dispatchIdle, nil
+		}
+		k := w.choose(q)
+		entry := q.At(LaneNormal, k)
+		need := 0
+		if entry.chunkItem() >= 0 {
+			need = q.WireSize(ref.End, entry)
+		}
+		var grant Grant
+		if need > 0 {
+			g, ok := w.room.Take(ref, nil, need)
+			if !ok {
+				q.Unlock()
+				return Batch{}, dispatchWait, nil
+			}
+			grant = g
+		}
+		q.Remove(LaneNormal, k)
+		q.Unlock()
+		out := w.filter(we, entry)
+		var flights []Flight
+		if c := out.chunkItem(); c >= 0 {
+			ch, _ := out.Items[c].chunk()
+			flights = []Flight{{Item: out.Items[c].ID, Group: ch.Group, Index: ch.Index, Bytes: need, Marks: out.Items[c].Marks}}
+		}
+		if need > 0 {
+			w.room.Settle(ref, grant, flights, w.now())
+		}
+		if len(out.Items) == 0 {
+			continue // nothing was left of the entry: start again from the urgent lane
+		}
+		if b, ok := w.finish(we, out, flights); ok {
+			return b, dispatchReady, nil
+		}
+	}
+}
+
+// queueOwed is queue_owed_relations and the owed answer of next_to_send, under we's lock: owed
+// relations in order while the queue takes them, a JOIN on the urgent lane, then one owed answer.
+func (w *Writer) queueOwed(we *writerEnd) {
+	for len(we.owedRelations) > 0 {
+		it := we.owedRelations[0]
+		lane := LaneNormal
+		if _, ok := it.Msg.(Join); ok {
+			lane = LaneUrgent
+		}
+		we.q.Lock()
+		res := we.q.Push(Entry{Lane: lane, Items: []EntryItem{it}})
+		we.q.Unlock()
+		for _, v := range res.Evicted {
+			w.recoverEvicted(we, v)
+		}
+		if !res.Stored {
+			break
+		}
+		we.owedRelations = we.owedRelations[1:]
+		w.admitted(we, it)
+	}
+	for len(we.owedAnswers) > 0 {
+		c := we.owedAnswers[0]
+		if !w.live(c.Group) {
+			we.owedAnswers = we.owedAnswers[1:]
+			continue
+		}
+		we.q.Lock()
+		res := we.q.Push(Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: c, Marks: MarkSolicited}}})
+		we.q.Unlock()
+		for _, v := range res.Evicted {
+			w.recoverEvicted(we, v)
+		}
+		if res.Stored {
+			we.owedAnswers = we.owedAnswers[1:]
+		}
+		break
+	}
+}
+
+// choose is seacast.md §4.12's choice among the normal lane: a control-only head goes at once; a
+// source's own chunks first, the rarest with card 9; then the rarest up to the first control-only
+// entry, or the head. Under the queue's lock.
+func (w *Writer) choose(q Queue) int {
+	n := q.Len(LaneNormal)
+	if q.At(LaneNormal, 0).chunkItem() < 0 {
+		return 0
+	}
+	var own []int
+	for k := range n {
+		e := q.At(LaneNormal, k)
+		if c := e.chunkItem(); c >= 0 && e.Items[c].Marks&MarkOwn != 0 && e.Items[c].Marks&MarkSolicited == 0 {
+			own = append(own, k)
+		}
+	}
+	if len(own) > 0 {
+		return w.pick(q, own)
+	}
+	if !w.cfg.Rarest {
+		return 0
+	}
+	var ks []int
+	for k := range n {
+		if q.At(LaneNormal, k).chunkItem() < 0 {
+			break
+		}
+		ks = append(ks, k)
+	}
+	return w.pick(q, ks)
+}
+
+// pick is the rarest of the entries ks, the earliest on a tie; without card 9 the earliest.
+func (w *Writer) pick(q Queue, ks []int) int {
+	if !w.cfg.Rarest {
+		return ks[0]
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	best, bestK := -1, ks[0]
+	for _, k := range ks {
+		e := q.At(LaneNormal, k)
+		c, _ := e.Items[e.chunkItem()].chunk()
+		h := 0
+		for _, m := range w.peerHas {
+			if b := m[c.Group]; b != nil && b.Has(c.Index) {
+				h++
+			}
+		}
+		if best < 0 || h < best {
+			best, bestK = h, k
+		}
+	}
+	return bestK
+}
+
+// filter is filter_entry, under we's lock: a chunk the peer came to hold is dropped [c8], a push the
+// peer reaches its threshold without is unpushed [c12], and an ask for a chunk the node holds, or of
+// a group past its lifetime, is dropped. Control rides on and survives.
+func (w *Writer) filter(we *writerEnd, e Entry) Entry {
+	out := Entry{ID: e.ID, Fragment: e.Fragment, Lane: e.Lane}
+	w.mu.Lock()
+	has := w.peerHas[we.end]
+	for _, it := range e.Items {
+		if c, ok := it.chunk(); ok {
+			solicited := it.Marks&MarkSolicited != 0
+			if w.cfg.Cancel && has[c.Group] != nil && has[c.Group].Has(c.Index) {
+				continue
+			}
+			if w.cfg.Project && !solicited && w.projected(we, has, c.Group) {
+				w.mu.Unlock()
+				w.unpush(we, it.Marks, c.Group, c.Index)
+				w.mu.Lock()
+				continue
+			}
+			groupBits(we.sentTo, c.Group).Set(c.Index)
+		}
+		if a := it.Ask; a != nil {
+			if w.expired[a.Group] || (w.mine[a.Group] != nil && w.mine[a.Group].Has(a.Index)) {
+				continue
+			}
+		}
+		out.Items = append(out.Items, it)
+	}
+	w.mu.Unlock()
+	return out
+}
+
+// projected is [c12], under w.mu: the peer reaches g's threshold with what it holds and what is on
+// its way, FAN_IN copies counted for each sent and not held.
+func (w *Writer) projected(we *writerEnd, has map[GroupID]*Bits, g GroupID) bool {
+	if w.cfg.Need == nil {
+		return false
+	}
+	var h, s Bits
+	if b := has[g]; b != nil {
+		h = *b
+	}
+	if b := we.sentTo[g]; b != nil {
+		s = *b
+	}
+	return Projected(h, s, w.cfg.Need(g), w.cfg.FanIn)
+}
+
+// finish adds the owed offers to e (with_owed), records the offers that leave (noted), and makes the
+// batch; ok is false when nothing is left to write. Under we's lock.
+func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) {
+	gs := make([]GroupID, 0, len(we.owed))
+	for g := range we.owed {
+		gs = append(gs, g)
+	}
+	slices.Sort(gs)
+	var carried GroupID
+	var carriedIdx uint32
+	hasChunk := false
+	if c := e.chunkItem(); c >= 0 {
+		ch, _ := e.Items[c].chunk()
+		carried, carriedIdx, hasChunk = ch.Group, ch.Index, true
+	}
+	w.mu.Lock()
+	has := w.peerHas[we.end]
+	for _, g := range gs {
+		var pushed, held Bits
+		if b := we.pushed[g]; b != nil {
+			pushed = *b
+		}
+		if b := has[g]; b != nil {
+			held = *b
+		}
+		var carry []uint32
+		if hasChunk && carried == g {
+			carry = []uint32{carriedIdx}
+		}
+		b := OwedOffer(*we.owed[g], pushed, held, carry)
+		delete(we.owed, g)
+		if b.Count() > 0 {
+			e.Items = append(e.Items, EntryItem{Msg: Have{Group: g, Bits: b, Offer: true}})
+		}
+	}
+	if len(e.Items) == 0 {
+		w.mu.Unlock()
+		return Batch{}, false
+	}
+	w.popOrder++
+	pop := w.popOrder
+	w.mu.Unlock()
+	for _, it := range e.Items {
+		if h, ok := it.Msg.(Have); ok && h.Offer {
+			groupBits(we.offeredTo, h.Group).Or(h.Bits.Bytes())
+		}
+	}
+	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights}, true
+}
+
+// Finalize is the batch as it is written, just before encoding: SkipWrite when nothing is left.
+func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
+	if len(b.Entry.Items) == 0 {
+		return b, SkipWrite
+	}
+	w.room.Writing(q, true)
+	return b, WriteBytes
+}
+
+// Done is the transport's outcome for b: the room's pending write clears, and the report goes to
+// the node. A batch that was not written opens no promise.
+func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
+	w.room.Writing(q, false)
+	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entries: []EntryID{b.Entry.ID}, Chunks: b.flights}
+	if outcome != WriteOK {
+		r.Kind = ReportFailed
+	} else {
+		for _, it := range b.Entry.Items {
+			if it.Ask != nil {
+				r.WrittenAsks = append(r.WrittenAsks, *it.Ask)
+			}
+		}
+	}
+	w.post(q.End, r)
+}
+
+// Wake makes q's writer try again.
+func (w *Writer) Wake(q QueueRef) {
+	if we := w.endOf(q); we != nil {
+		we.signal()
+	}
+}
+
+// Deadline is the room's earliest timeout, when the room runs on the writer's clock.
+func (w *Writer) Deadline() (time.Time, bool) {
+	if w.timed == nil {
+		return time.Time{}, false
+	}
+	return w.timed.Deadline()
+}
+
+// Tick runs the room's timeouts due by now.
+func (w *Writer) Tick(now time.Time) {
+	if w.timed != nil {
+		w.timed.Tick(now)
+	}
+}

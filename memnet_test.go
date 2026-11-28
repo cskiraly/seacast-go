@@ -65,45 +65,16 @@ const (
 )
 
 type memNode struct {
+	// Node is the core's state of the node, which the rules here change until they move into it.
+	*Node[int]
 	id      int
 	forward bool
 	links   []int
-	mine    Holdings
-	peers   PeerHoldings[int]
-	pushed  Pushes[int]
 	asked   map[GroupID]*Bits // every index the node asked, by either rule, for the tests
-	asks    Asks[int]
 	store   map[GroupID]map[uint32]Chunk
 	seen    map[string]bool // the seen cache by chunk id: true where a chunk was stored under the id
-	served  Served[int]
-	origin  map[GroupID]*Origin[int] // the groups the node publishes, with the net's paced source
-	// offers is the core's offer table: each link's offers, and each chunk's offerers in the order
-	// they offered it, until it arrives.
-	offers Offers[int]
-	// promises is, with the net's retry, the asks written and not answered, and the parks.
-	promises Promises[int]
-	// lastResorts is, with the net's lastResort, the last resort's count and timers.
-	lastResorts LastResorts[int]
-	// ihave and heldBack are, with the net's IHAVE limits, this heartbeat's counts per peer and the
-	// asks they held back; beat says whether the next heartbeat is armed.
-	ihave    IHaveLimits[int]
-	heldBack HeldBack
-	beat     bool
-	// history is, with the net's gossip, the chunks forwarded or published in the last heartbeats,
-	// and draw where the gossip's next draw starts among the eligible links.
-	history GossipHistory
-	draw    int
-	// pace is, with the net's paced gossip, the jobs the heartbeats queued, and ticking says whether
-	// the next tick is armed.
-	pace    PaceQueue[int]
-	ticking bool
-	// ties is the core's Ties, and pending its deferred store; gateClosed, with the net's gate, says
-	// the group's gate is closed.
-	ties       Ties[int]
-	pending    Pending[int]
+	// gateClosed, with the net's gate, says the group's gate is closed.
 	gateClosed bool
-	m          *Machine[struct{}]
-	rel        *Relations[int]
 	net        *memNet
 	events     []Event
 	faults     []memFault // what the node's score would be told, in order
@@ -200,11 +171,8 @@ func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
 		now: memNow}
 	for i := range n {
-		net.nodes = append(net.nodes, &memNode{id: i, forward: forward[i], mine: Holdings{}, peers: PeerHoldings[int]{},
-			pushed: Pushes[int]{}, asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{},
-			served: Served[int]{}, origin: map[GroupID]*Origin[int]{},
-			m: NewMachine[struct{}](), rel: NewRelations[int](),
-			net: net})
+		net.nodes = append(net.nodes, &memNode{Node: newNode[int](), id: i, forward: forward[i],
+			asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{}, net: net})
 	}
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
