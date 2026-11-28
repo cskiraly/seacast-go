@@ -71,11 +71,13 @@ func TestOnHoldingIgnored(t *testing.T) {
 // returns, the entry it leaves, and what it asks of the node.
 //  1. {1, 3}: both new, each released and acknowledged.
 //  2. {3, 4} with claim_all, the entry aged to 1 meanwhile and the link not joined: 4 new; 4
-//     released and acknowledged, then 3 released again (a copy written since); claim_all set; no
-//     note_claim; the lifetime back to HAVE_TTL.
-//  3. {5} with complete, the link now joined: 5 new; claim_all kept; complete set; no note_claim,
-//     as this holding claims nothing.
-//  4. {1} with claim_all: nothing new; note_claim once; 1 released, nothing acknowledged.
+//     released and acknowledged, then 3 released again (a copy written since); no note_claim, and
+//     claim_all not set: a claim on a link that has not joined counts as a plain holding (seacast.md
+//     §4.6); the lifetime back to HAVE_TTL.
+//  3. {5} with complete, the link now joined: 5 new; still no claim_all, as this holding claims
+//     nothing; complete set; no note_claim.
+//  4. {1} with claim_all: nothing new; claim_all set; note_claim once; 1 released, nothing
+//     acknowledged.
 //  5. empty, no flag: nothing new and no call; both flags kept.
 func TestOnHolding(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{2}, 0)
@@ -90,8 +92,8 @@ func TestOnHolding(t *testing.T) {
 		claimAll, complete bool
 	}{
 		{Have{Bits: holdBits(1, 3)}, false, []uint32{1, 3}, []uint32{1, 3}, []uint32{1, 3}, 0, []uint32{1, 3}, false, false},
-		{Have{Bits: holdBits(3, 4), ClaimAll: true}, false, []uint32{4}, []uint32{4, 3}, []uint32{4}, 0, []uint32{1, 3, 4}, true, false},
-		{Have{Bits: holdBits(5), Complete: true}, true, []uint32{5}, []uint32{5}, []uint32{5}, 0, []uint32{1, 3, 4, 5}, true, true},
+		{Have{Bits: holdBits(3, 4), ClaimAll: true}, false, []uint32{4}, []uint32{4, 3}, []uint32{4}, 0, []uint32{1, 3, 4}, false, false},
+		{Have{Bits: holdBits(5), Complete: true}, true, []uint32{5}, []uint32{5}, []uint32{5}, 0, []uint32{1, 3, 4, 5}, false, true},
 		{Have{Bits: holdBits(1), ClaimAll: true}, true, nil, []uint32{1}, nil, 1, []uint32{1, 3, 4, 5}, true, true},
 		{Have{}, true, nil, nil, nil, 0, []uint32{1, 3, 4, 5}, true, true},
 	} {

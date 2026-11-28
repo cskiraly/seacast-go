@@ -7,7 +7,7 @@ import (
 
 // The probe at the node that asks, at the edges of its scene: a write reported late, a copy of the
 // probed cell under another form or another copy's validation, the claimant's throttled copy, asks
-// beside the probe, the group expired meanwhile.
+// beside the probe, the group published or expired meanwhile.
 
 // plainAsks is the asks among items that are not probes, of index i of g.
 func plainAsks(items []EntryItem, g GroupID, i uint32) int {
@@ -271,5 +271,28 @@ func TestNodeProbeThrottledAnswer(t *testing.T) {
 	if pr.parked("a") || pr.penalties(end) != 0 || pr.rules[nrVerdictPassed] != 1 || pr.decodes() != 1 {
 		t.Errorf("after a's throttled copy: parked %v, penalties %d, passed %d, decodes %d; want false, 0, 1, 1",
 			pr.parked("a"), pr.penalties(end), pr.rules[nrVerdictPassed], pr.decodes())
+	}
+}
+
+// TestNodeProbePublished: B publishes the group while the probe written to a waits. The duty stays
+// armed, as publish leaves it: at its time a gets its verdict (a fault: no copy came), the group is
+// whole, nothing is decoded, and the probed index's waits go.
+func TestNodeProbePublished(t *testing.T) {
+	pr := newProbeRig(t, Config{}, 2*time.Second)
+	pr.claim("a")
+	pr.writes("a")
+	end := pr.n.ends["a"]
+	var shards []Chunk
+	for i := range uint32(8) {
+		shards = append(shards, rigChunk(pr.g, i))
+	}
+	pr.n.Publish(pr.now, PublishInput{Shards: shards})
+	pr.written()
+	pr.at(2500 * time.Millisecond)
+	we := pr.n.w.endOfEnd(end)
+	if pr.penalties(end) != 1 || pr.decodes() != 0 || pr.n.probes[pr.g] == nil || !pr.n.probes[pr.g].verdict ||
+		we.waits.has(pr.g, 7) {
+		t.Errorf("after the publish and the duty: penalties %d, decodes %d, probe %+v, writer's wait %v; "+
+			"want 1, 0, judged, no wait", pr.penalties(end), pr.decodes(), pr.n.probes[pr.g], we.waits.has(pr.g, 7))
 	}
 }

@@ -63,8 +63,9 @@ func (h PeerHoldings[P]) OnHolding(env HoldingEnv[P], p P, m Have) []uint32 {
 	if e := h.Of(p, g); e != nil {
 		before = slices.Clone(e.Bits)
 	}
-	newly := h.Absorb(p, g, m.Bits, m.ClaimAll, m.Complete, env.HaveTTL())
-	if m.ClaimAll && env.Joined(p, g.Type()) {
+	claim := m.ClaimAll && env.Joined(p, g.Type()) // on a link that has not joined, a plain holding
+	newly := h.Absorb(p, g, m.Bits, claim, m.Complete, env.HaveTTL())
+	if claim {
 		env.NoteClaim(p, g)
 	}
 	for _, i := range newly {

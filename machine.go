@@ -181,11 +181,12 @@ func (m *Machine[E]) CheckCompletion(env Env, g GroupID) {
 }
 
 // Published is publish's completion (seacast.md §5.1): the source holds every chunk of g from the
-// start, so g is COMPLETE and its pull stopped at once, with no decode and no later duty. Its asks
-// and promises go, as at check_completion.
+// start, so g is COMPLETE and its pull stopped at once, with no decode. Its asks and promises go, as
+// at check_completion. A later duty armed before stays, as publish leaves reconsider_at (seacast.md
+// §4.7): it gives a probe still waiting its verdict, and then finds the group whole.
 func (m *Machine[E]) Published(env Env, g GroupID) {
 	s := m.Group(g)
-	s.State, s.StopPull, s.ReconsiderAt = Complete, true, time.Time{}
+	s.State, s.StopPull = Complete, true
 	env.Event(g, EvCompleted)
 	env.DropQueuedAsks(g)
 	env.ClosePromises(g)
