@@ -1,0 +1,97 @@
+package seacast
+
+import (
+	"strings"
+	"testing"
+)
+
+// The node's frame against seacast.md §4's on_frame: the relations' handlers in its order and behind
+// §4.1's joined, and a holding that reaches the writer only as on_holding accepts it.
+
+func relRigCfg() Config {
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	return Config{Duty: DutyForward, RelationParams: params, ForkDigest: [4]byte{1, 2, 3, 4}}
+}
+
+func theirJoin(cfg Config) Join {
+	return Join{ObjectType: TypePayload, ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward, Colours: 1}
+}
+
+// owedRelations describes the relations the writer owes p, in order.
+func (r *nodeRig) owedRelations(p string) string {
+	var parts []string
+	for _, it := range r.n.w.ends[r.n.ends[p]].owedRelations {
+		parts = append(parts, describe(Entry{Items: []EntryItem{it}}))
+	}
+	return strings.Join(parts, " ")
+}
+
+// TestNodeGraftWhileJoinOwed: a GRAFT that comes while our JOIN is owed finds the link unjoined
+// (§4.1's joined: ours queued, not owed). It opens nothing and owes no answer.
+func TestNodeGraftWhileJoinOwed(t *testing.T) {
+	q := NewQueue(1, nil)
+	q.Push(Entry{ID: 100, Lane: LaneNormal, Items: []EntryItem{filler(100)}})
+	cfg := relRigCfg()
+	r := newNodeRig(t, cfg, func() Queue { return q }, "p")
+	r.n.cfg.Relations = true // the link came up before the node ran its relations: its JOIN is an answer
+	r.frame("p", theirJoin(cfg))
+	if got := r.owedRelations("p"); got != "join" {
+		t.Fatalf("owed %q, want our JOIN", got)
+	}
+	r.frame("p", Graft{ObjectType: TypePayload, Direction: DirectionBoth})
+	if got := r.owedRelations("p"); got != "join" || r.n.rel.lookup("p", TypePayload).pushIn.has(0, 0) {
+		t.Fatalf("after a GRAFT on the unjoined link: owed %q, relation held %v; want our JOIN alone, none",
+			got, r.n.rel.lookup("p", TypePayload).pushIn.has(0, 0))
+	}
+}
+
+// TestNodePruneThenGraft: a frame with a PRUNE and then a GRAFT of the same relation runs the
+// GRAFT first and the PRUNE after it (§4's on_frame), so the relation ends closed.
+func TestNodePruneThenGraft(t *testing.T) {
+	cfg := relRigCfg()
+	cfg.Relations = true
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(16, nil) }, "p")
+	r.frame("p", theirJoin(cfg))
+	if !r.n.joined("p", TypePayload) {
+		t.Fatal("not joined")
+	}
+	r.frame("p", Prune{ObjectType: TypePayload, Direction: DirectionBoth}, Graft{ObjectType: TypePayload, Direction: DirectionBoth})
+	if r.n.rel.lookup("p", TypePayload).pushIn.has(0, 0) {
+		t.Fatal("the relation is open after a frame's PRUNE")
+	}
+}
+
+// TestNodeHoldingToWriter: an invalid holding reaches the writer not at all, and a holding of an
+// index the peer held already releases the room of a copy written to it since (§4.3's on_holding,
+// without cancel).
+func TestNodeHoldingToWriter(t *testing.T) {
+	g := rigGroup(1)
+	t.Run("invalid", func(t *testing.T) {
+		r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p")
+		r.n.Known(r.now, g)
+		r.frame("p", Have{Group: g, Bits: bitsOf(9)}) // the group has 8 indices
+		if len(r.events) == 0 || r.n.w.peerHas[r.n.ends["p"]].has(g, 9) {
+			t.Fatalf("events %v; the writer counts index 9 as p's: %v", r.events, r.n.w.peerHas[r.n.ends["p"]].has(g, 9))
+		}
+	})
+	t.Run("again", func(t *testing.T) {
+		price := func(End, Entry) int { return 500 }
+		r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, price) }, "p")
+		r.n.Known(r.now, g)
+		r.frame("p", Have{Group: g, Bits: bitsOf(1)})
+		r.n.push("p", rigChunk(g, 1))
+		b, ok := r.pop("p")
+		if !ok || !strings.HasSuffix(describe(b.Entry), "/1") {
+			t.Fatalf("the push's pop %q %v", describe(b.Entry), ok)
+		}
+		r.done("p", b)
+		room := r.n.w.room.(*byteRoom)
+		if len(room.flights) != 1 {
+			t.Fatalf("flights %d after the write, want 1", len(room.flights))
+		}
+		r.frame("p", Have{Group: g, Bits: bitsOf(1)})
+		if len(room.flights) != 0 {
+			t.Fatalf("flights %d after p's holding names the copy's index again, want 0", len(room.flights))
+		}
+	})
+}

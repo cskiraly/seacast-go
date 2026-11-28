@@ -91,8 +91,10 @@ func (b Bits) Trim() Bits {
 }
 
 // Indices lists the indices set, in order.
-func (b Bits) Indices() []uint32 {
-	var out []uint32
+func (b Bits) Indices() []uint32 { return b.appendIndices(nil) }
+
+// appendIndices is Indices appended to out.
+func (b Bits) appendIndices(out []uint32) []uint32 {
 	for n, x := range b {
 		for x != 0 {
 			k := bits.TrailingZeros8(x)

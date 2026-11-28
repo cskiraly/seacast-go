@@ -78,6 +78,9 @@ type Node[P cmp.Ordered] struct {
 	pullPolicy  RequestPolicy
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
+	// released says whether on_holding, for the holding at hand, released an index (Release): it
+	// accepted the holding, which then goes to the writer.
+	released bool
 	// open is the groups known: open from the start (Known).
 	open map[GroupID]bool
 	// now is the time of the event the node is in.
@@ -287,19 +290,26 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			}
 		}
 	}
+	// §4's on_frame: every GRAFT, then every PRUNE, each on a joined link (§4.1's joined, which
+	// counts our JOIN only once the writer queued it).
 	for _, m := range ms {
-		switch m := m.(type) {
-		case Graft:
-			n.rel.OnGraft(n.relEnv(), p, m)
-		case Prune:
-			n.rel.OnPrune(n.relEnv(), p, m)
+		if gr, ok := m.(Graft); ok && n.joined(p, gr.ObjectType) {
+			n.rel.OnGraft(n.relEnv(), p, gr)
+		}
+	}
+	for _, m := range ms {
+		if pr, ok := m.(Prune); ok && n.joined(p, pr.ObjectType) {
+			n.rel.OnPrune(n.relEnv(), p, pr)
 		}
 	}
 	for _, m := range ms {
 		if h, ok := m.(Have); ok && !h.Offer {
 			n.count(nrPeerHas)
+			n.released = false
 			n.peers.OnHolding(nodeHoldEnv[P]{n}, p, h)
-			n.w.notePeerHas(end, h.Group, h.Bits)
+			if n.released { // accepted: valid, admitted, of a live group
+				n.w.notePeerHas(end, h.Group, h.Bits)
+			}
 		}
 	}
 }

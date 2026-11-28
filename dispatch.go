@@ -121,6 +121,18 @@ func (m groupSet) or(g GroupID, enc []byte, dst []uint32) []uint32 {
 
 func (m groupSet) has(g GroupID, i uint32) bool { return m[g].Has(i) }
 
+// union folds enc into g's bitmap.
+func (m groupSet) union(g GroupID, enc []byte) {
+	b := m[g]
+	if len(b) < len(enc) {
+		b = append(b, make([]byte, len(enc)-len(b))...)
+	}
+	for i, x := range enc {
+		b[i] |= x
+	}
+	m[g] = b
+}
+
 // --- The node's side: ends, queues and facts ---
 
 // open makes end known to the writer.
@@ -257,7 +269,9 @@ func (we *writerEnd) signal() {
 	}
 }
 
-// notePeerHas records that the peer at end holds bits of g, and releases their flights' room.
+// notePeerHas records that the peer at end holds bits of g, a holding on_holding accepted, and
+// releases the room of every index's flight: a bit the peer held already too, for a copy written
+// to it since (seacast.md §4.3's on_holding, window_release). The node's goroutine calls it.
 func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 	w.mu.Lock()
 	m := w.peerHas[end]
@@ -265,18 +279,19 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 		w.mu.Unlock()
 		return
 	}
-	newly := m.or(g, bits.Bytes(), w.newly[:0])
-	w.newly = newly[:0]
+	m.union(g, bits.Bytes())
+	idx := bits.appendIndices(w.newly[:0])
+	w.newly = idx[:0]
 	we := w.ends[end]
 	w.mu.Unlock()
-	if we == nil || len(newly) == 0 {
+	if we == nil || len(idx) == 0 {
 		return
 	}
 	we.mu.Lock()
 	ref, attached := we.ref, we.q != nil
 	we.mu.Unlock()
 	if attached {
-		w.room.Release(ref, g, newly, w.now())
+		w.room.Release(ref, g, idx, w.now())
 	}
 }
 

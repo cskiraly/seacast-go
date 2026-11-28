@@ -230,7 +230,7 @@ func (e nodeHoldEnv[P]) Admitted(P, GroupID) bool   { return true }
 func (e nodeHoldEnv[P]) Joined(p P, t TypeID) bool  { return e.n.joined(p, t) }
 func (e nodeHoldEnv[P]) HaveTTL() int               { return e.n.cfg.HaveTTL }
 func (e nodeHoldEnv[P]) Fault(p P, f Fault)         { e.n.fault(p, f) }
-func (e nodeHoldEnv[P]) Release(P, GroupID, uint32) {}
+func (e nodeHoldEnv[P]) Release(P, GroupID, uint32) { e.n.released = true }
 func (e nodeHoldEnv[P]) NoteClaim(P, GroupID)       {}
 func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	n := e.n
