@@ -260,6 +260,72 @@ func TestNodeThrottledAnswerAskedAgain(t *testing.T) {
 	}
 }
 
+// TestNodeThrottledBeforeWriteReport: B answers S's ask of chunk 1 before S takes the ask's write
+// report, and S's validation throttles the copy. The report then opens no promise, so B is not
+// parked when the promise would fall due.
+func TestNodeThrottledBeforeWriteReport(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	cfg.ParkTTL = 10 * time.Second
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	b, ok := r.pop("B")
+	if !ok || describe(b.Entry) != "ask:"+string(g)+"/1" {
+		t.Fatalf("the batch for B: %v %q, want the ask", ok, describe(b.Entry))
+	}
+	b, mode := r.n.w.Finalize(r.refs["B"], b)
+	if mode == WriteBytes {
+		r.n.w.Done(r.refs["B"], b, WriteOK, r.now)
+	}
+	c := rigChunk(g, 1)
+	adm, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
+	if adm != AdmitContinue {
+		t.Fatalf("B's copy admitted %v, want the host's pipeline to go on", adm)
+	}
+	r.n.Validated(r.now, a, c, ObservedThrottled)
+	r.written() // the ask's write report, taken after the verdict
+	if r.n.promises.Promised("B", g, 1) {
+		t.Fatal("the ask's write report opened B's promise after S's validation throttled B's answer")
+	}
+	r.advance(2 * cfg.Promise)
+	if r.n.promises.Parked("B", g, r.now) {
+		t.Fatal("B is parked for an answer S's validation throttled")
+	}
+}
+
+// TestNodeThrottledOldConnection: B's copy of chunk 1 is still in S's validation when B's
+// connection closes. B reconnects, offers chunk 1 again and is asked for it. The throttle verdict on
+// the old connection's copy then comes: it leaves the new ask's promise open.
+func TestNodeThrottledOldConnection(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	r.drain("B", nil)
+	c := rigChunk(g, 1)
+	adm, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
+	if adm != AdmitContinue {
+		t.Fatalf("B's copy admitted %v, want the host's pipeline to go on", adm)
+	}
+	r.n.LinkDown(r.now, Link{end: r.n.ends["B"]})
+	r.written()
+	r.refs["B"] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, "B", ConnUnknown, nil).End(), NewQueue(8, nil))
+	r.advance(cfg.Window)
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if got := r.drain("B", nil); !slices.Equal(got, []string{"ask:" + string(g) + "/1"}) {
+		t.Fatalf("written to B on its new connection: %q, want the ask", got)
+	}
+	if !r.n.promises.Promised("B", g, 1) {
+		t.Fatal("the new ask opened no promise")
+	}
+	r.n.Validated(r.now, a, c, ObservedThrottled)
+	if !r.n.promises.Promised("B", g, 1) {
+		t.Fatal("a throttle verdict on the old connection's copy closed the new connection's promise")
+	}
+}
+
 // TestNodeExpireUnpushes: a push of a group that expires while it is queued is no longer the node's
 // push to the peer, in the node's record or the writer's (seacast-lite.md §8.1).
 func TestNodeExpireUnpushes(t *testing.T) {

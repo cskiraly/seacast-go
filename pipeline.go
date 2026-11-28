@@ -261,9 +261,11 @@ func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 // Validated observes the host's verdict v on a's copy c. A reject marks the id, so that its later
 // copies are never acknowledged, after its group's expiry or its sender's going too; the sender's
 // penalty is the host's. An ignore is counted. A throttled copy marks nothing, and its sender's
-// promise of the chunk closes without a charge: the sender answered. The chunk stays missing, and
-// the retry an ask of it armed may ask the sender again. An accept waits for PreDeliver and
-// Delivered.
+// promise of the chunk closes without a charge: the sender answered. So does an ask of it still
+// queued to the sender, whose write report comes later and opens no promise. The chunk stays
+// missing, and the retry an ask of it armed may ask the sender again. A throttled copy of a
+// connection since gone closes nothing: the sender's promises went with it, and those it has now
+// are of its new connection. An accept waits for PreDeliver and Delivered.
 func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerdict) {
 	n.now = now
 	switch v {
@@ -273,8 +275,12 @@ func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerd
 	case ObservedIgnore:
 		n.count(nrIgnored)
 	case ObservedThrottled:
-		n.promises.CloseFrom(c.Group, c.Index, a.Peer)
 		n.count(nrThrottled)
+		if end, up := n.ends[a.Peer]; !up || end != a.End {
+			return
+		}
+		n.promises.CloseFrom(c.Group, c.Index, a.Peer)
+		delete(n.queued, askKey[P]{chunkKey{c.Group, c.Index}, a.Peer})
 	}
 }
 
