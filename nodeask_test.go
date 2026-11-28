@@ -169,3 +169,44 @@ func TestNodeLastResortFullQueue(t *testing.T) {
 		t.Fatal("an ask the full queue refused counted as queued")
 	}
 }
+
+// TestNodeQueuedAskDroppedUnwritten: an ask that leaves without a write and without an eviction
+// leaves the node's record of it too: a settled probe taken out at the write, and the asks of a
+// group whose promises close. Neither is outstanding after.
+func TestNodeQueuedAskDroppedUnwritten(t *testing.T) {
+	g := rigGroup(1)
+	t.Run("settled probe", func(t *testing.T) {
+		r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B")
+		r.n.Known(r.now, g)
+		a := indexAsk(r.n.item(), g, 0)
+		a.Ask.Flags.Probe = true
+		r.n.respond("B", []AskItem{a}, nil)
+		if !r.n.outstanding("B", g, 0) {
+			t.Fatal("the probe, queued, is not outstanding")
+		}
+		r.n.w.settleProbe(r.n.ends["B"], g, 0)
+		b, ok := r.pop("B")
+		if !ok {
+			t.Fatal("the probe's pop")
+		}
+		if _, mode := r.n.w.Finalize(r.refs["B"], b); mode != SkipWrite {
+			t.Fatalf("the settled probe's write: mode %v", mode)
+		}
+		r.written()
+		if r.n.outstanding("B", g, 0) {
+			t.Fatal("a settled probe taken out at the write is still outstanding")
+		}
+	})
+	t.Run("group closed", func(t *testing.T) {
+		r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B")
+		r.n.Known(r.now, g)
+		r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+		if !r.n.outstanding("B", g, 0) {
+			t.Fatal("the ask, queued, is not outstanding")
+		}
+		nodeEnv[string]{r.n}.ClosePromises(g)
+		if r.n.outstanding("B", g, 0) {
+			t.Fatal("an ask of a group whose promises closed is still outstanding")
+		}
+	})
+}

@@ -45,9 +45,13 @@ func (e nodeEnv[P]) DecodeLater(GroupID) (time.Duration, bool) { return 0, false
 func (e nodeEnv[P]) KnownAt(GroupID) (time.Time, bool)         { return time.Time{}, false }
 func (e nodeEnv[P]) Expired(GroupID) bool                      { return false }
 func (e nodeEnv[P]) DropQueuedAsks(GroupID)                    {}
-func (e nodeEnv[P]) ClosePromises(g GroupID)                   { e.n.promises.CloseGroup(g) }
-func (e nodeEnv[P]) SendHolding(g GroupID)                     { e.n.sendHolding(g, e.n.scope(g)) }
+func (e nodeEnv[P]) ClosePromises(g GroupID) {
+	e.n.promises.CloseGroup(g)
+	e.n.forgetQueued(g)
+}
+func (e nodeEnv[P]) SendHolding(g GroupID) { e.n.sendHolding(g, e.n.scope(g)) }
 func (e nodeEnv[P]) DropGroup(g GroupID) {
+	e.n.forgetQueued(g) // the writer discards them unwritten
 	DropGroup(nodeDropEnv{e.n.w}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(GroupID, uint64) (int, bool) { return 0, false }

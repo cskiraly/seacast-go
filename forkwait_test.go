@@ -376,11 +376,12 @@ func TestWriterDiscardQueued(t *testing.T) {
 }
 
 // TestForkTraceAskReissued is an ask reissued and the old report: S asks B for an offered chunk;
-// the ask is written and its report held. B doesn't answer, so the retry asks again when the window
-// closes (200ms): no promise is open, as the first report hasn't come. The new ask is queued behind
-// a held write (a filler), and the old report is then given to the node with the new ask still
-// queued: it opens the promise. Then the writer runs, and the new ask's report opens none, as the
-// promise is open.
+// the ask is written and its report held. B doesn't answer, and the window closes (200ms). The
+// recorded binding asked again: no promise was open, as the first report hadn't come. Here the
+// first ask is outstanding from its write until its report is taken (seacast-lite.md §6.1's
+// outstanding), so the retry asks nobody: B is the chunk's only announcer. The old report then
+// opens the promise, timed from the write, and the writer runs the filler alone. An ask reissued
+// before an old report, after its first was evicted, is TestNodeAskReissuedBeforeReport's.
 func TestForkTraceAskReissued(t *testing.T) {
 	g := rigGroup(1)
 	r := newFTRig(t, Config{AskOnOffer: true, Retry: true, Window: 200 * time.Millisecond,
@@ -426,7 +427,13 @@ func TestForkTraceAskReissued(t *testing.T) {
 	r.advance(100 * time.Millisecond) // the filler's write ends 300ms after the first ask
 	r.run()
 	promises("after the new ask's write")
-	ftCheck(t, "ask-reissued", r.rec)
+	const outstanding = "an ask written is outstanding until the node takes its report (seacast-lite.md §6.1: no " +
+		"second ask of a peer while one is outstanding); the recorded binding opened the promise only at the " +
+		"report's pickup, and asked again while the report was held"
+	ftCheck(t, "ask-reissued", r.rec,
+		ftDiff{At: 4, Why: outstanding},
+		ftDiff{At: 5, With: []string{"occupancy 0 of 8"}, Why: outstanding},
+		ftDiff{At: 8, Why: outstanding})
 }
 
 // TestWriterHoldsOneGrant is a writer handed a grant while it holds one: the second goes back, and

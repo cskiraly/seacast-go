@@ -922,7 +922,8 @@ type ReportKind uint8
 const (
 	// ReportWritten: a batch was written; its asks' promises start.
 	ReportWritten ReportKind = iota + 1
-	// ReportFailed: a batch's write failed or was aborted; nothing of it is known to have left.
+	// ReportFailed: a batch's write failed or was aborted, or Finalize took our settled probes out
+	// of it (Written: those probes); nothing of it is known to have left.
 	ReportFailed
 	// ReportEvicted: a queue removed entries to make room; the writer recovered them.
 	ReportEvicted
@@ -1426,7 +1427,12 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 // Finalize is the batch as it is written, just before encoding and after any delay: our probes
 // settled since the pop are taken out, and SkipWrite says nothing is left, with no write to report.
 func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
-	b.Entry.Items = w.dropSettled(q, b.Entry.Items)
+	var dropped []EntryItem
+	b.Entry.Items, dropped = w.dropSettled(q, b.Entry.Items)
+	if len(dropped) > 0 { // not written: the node's record of them goes
+		w.post(q.End, Report{Kind: ReportFailed, At: w.now(), Queue: q, PopOrder: b.pop, Entry: b.Entry.ID,
+			Written: dropped})
+	}
 	if len(b.Entry.Items) == 0 {
 		return b, SkipWrite
 	}
@@ -1435,27 +1441,34 @@ func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 }
 
 // dropSettled is items without our probes settled since they were asked (seacast.md §4.6's
-// probe_settled), a copy when it drops one; the other asks and items stay.
-func (w *Writer) dropSettled(q QueueRef, items []EntryItem) []EntryItem {
+// probe_settled), a copy when it drops one, and the probes dropped; the other asks and items stay.
+func (w *Writer) dropSettled(q QueueRef, items []EntryItem) (kept, dropped []EntryItem) {
 	if !slices.ContainsFunc(items, isProbe) {
-		return items
+		return items, nil
 	}
 	we := w.endOf(q)
 	if we == nil {
-		return items
+		return items, nil
 	}
 	we.mu.Lock()
 	defer we.mu.Unlock()
 	if len(we.settled) == 0 {
-		return items
+		return items, nil
 	}
 	settled := func(it EntryItem) bool {
 		return isProbe(it) && we.settled.has(it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index)
 	}
 	if !slices.ContainsFunc(items, settled) {
-		return items
+		return items, nil
 	}
-	return slices.DeleteFunc(slices.Clone(items), settled)
+	for _, it := range items {
+		if settled(it) {
+			dropped = append(dropped, it)
+		} else {
+			kept = append(kept, it)
+		}
+	}
+	return kept, dropped
 }
 
 func isProbe(it EntryItem) bool { return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Flags.Probe }

@@ -576,6 +576,15 @@ func (n *Node[P]) noteQueued(p P, items []EntryItem, rec []ItemReceipt) {
 	}
 }
 
+// forgetQueued takes the node's records of its queued asks of g: their writes open no promise.
+func (n *Node[P]) forgetQueued(g GroupID) {
+	for k := range n.queued {
+		if k.k.g == g {
+			delete(n.queued, k)
+		}
+	}
+}
+
 // unqueue takes the node's record of ask a to p, if it is a's occurrence, and says so.
 func (n *Node[P]) unqueue(p P, a AskItem) bool {
 	k := askKeyOf(p, a)
