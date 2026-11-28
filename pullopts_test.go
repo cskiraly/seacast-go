@@ -244,6 +244,76 @@ func TestHeldBackRetriedCounted(t *testing.T) {
 	}
 }
 
+// TestOutstandingCounted: B offers chunk 0 and is asked, the ask still queued. B's second offer of
+// it is passed over, counted once as an ask outstanding; past the window the retry finds the ask
+// still outstanding at the chunk's only announcer and is deferred, counted once.
+func TestOutstandingCounted(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	rules := map[nodeRule]int{}
+	r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	if rules[nrAskOutstanding] != 0 || r.queued("B") != "ask:"+string(g)+"/0" {
+		t.Fatalf("at the first offer: outstanding %d, queued %q; want 0 and the ask", rules[nrAskOutstanding], r.queued("B"))
+	}
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	if rules[nrAskOutstanding] != 1 {
+		t.Fatalf("at the second offer: outstanding %d, want 1", rules[nrAskOutstanding])
+	}
+	r.retryAfterWindow(g, 0)
+	if rules[nrRetryDeferred] != 1 || r.queued("B") != "ask:"+string(g)+"/0" {
+		t.Errorf("after the window: retries deferred %d, queued %q; want 1 and the one ask", rules[nrRetryDeferred], r.queued("B"))
+	}
+}
+
+// TestOfferDroppedCounted is drop_offer's counts. At the sweep, B's offer of chunk 0 goes with its
+// ask still queued (one ask dropped) or with its ask written (one promise closed). A tie's drop of B's
+// offer closes B's open promise, counted alike.
+func TestOfferDroppedCounted(t *testing.T) {
+	g := rigGroup(1)
+	for _, c := range []struct {
+		name            string
+		write, tie      bool
+		dropped, closed int
+	}{
+		{"sweep, ask queued", false, false, 1, 0},
+		{"sweep, ask written", true, false, 0, 1},
+		{"tie's drop, ask written", true, true, 0, 1},
+	} {
+		cfg := askRigCfg()
+		cfg.HostHeartbeat, cfg.OfferTTL, cfg.Window = true, 30*time.Second, time.Minute
+		r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B")
+		r.n.Known(r.now, g)
+		r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+		if c.write {
+			b, ok := r.pop("B")
+			if !ok {
+				t.Fatalf("%s: no ask to write", c.name)
+			}
+			r.done("B", b)
+			if !r.n.promises.Promised("B", g, 0) {
+				t.Fatalf("%s: the written ask opened no promise", c.name)
+			}
+		}
+		rules := map[nodeRule]int{}
+		r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+		if c.tie {
+			nodeReleaseEnv[string]{n: r.n}.DropOffer("B", g, 0)
+		} else {
+			r.now = r.now.Add(30 * time.Second)
+			r.n.Heartbeat(r.now, BeatSweep)
+		}
+		if rules[nrAskDroppedWithOffer] != c.dropped || rules[nrPromiseClosedWithOffer] != c.closed {
+			t.Errorf("%s: asks dropped %d, promises closed %d; want %d and %d", c.name,
+				rules[nrAskDroppedWithOffer], rules[nrPromiseClosedWithOffer], c.dropped, c.closed)
+		}
+		if r.n.promises.Promised("B", g, 0) || r.queued("B") != "" {
+			t.Errorf("%s: after the drop promised %v, queued %q", c.name, r.n.promises.Promised("B", g, 0), r.queued("B"))
+		}
+	}
+}
+
 // TestStopPullDeclinedCounted: the node holds chunk 0 of g, whose pull then stops; B's offer of chunk
 // 1 is declined by stop_pull, counted once, and not asked.
 func TestStopPullDeclinedCounted(t *testing.T) {

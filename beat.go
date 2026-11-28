@@ -107,10 +107,12 @@ func (n *Node[P]) dropAgedOffer(p P, g GroupID, i uint32) bool {
 		if end, ok := n.ends[p]; ok {
 			n.w.dropTiedAsks(end, g, i)
 		}
+		n.count(nrAskDroppedWithOffer)
 		open = true
 	}
 	if n.promises.Promised(p, g, i) {
 		n.promises.CloseFrom(g, i, p)
+		n.count(nrPromiseClosedWithOffer)
 		open = true
 	}
 	return open

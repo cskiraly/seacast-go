@@ -234,6 +234,10 @@ const (
 	nrAnswerOwed
 	nrOwedSent
 	nrExpiredDiscard
+	nrAskOutstanding
+	nrRetryDeferred
+	nrPromiseClosedWithOffer
+	nrAskDroppedWithOffer
 	nrRules
 )
 

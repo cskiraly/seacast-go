@@ -104,4 +104,11 @@ var counterNames = [nrRules]string{
 	nrAnswerOwed:     "AnswerOwed",
 	nrOwedSent:       "OwedSent",
 	nrExpiredDiscard: "ExpiredDiscard",
+	// An offered index passed over because an ask of it to the offering peer is outstanding, and a
+	// retry deferred because every announcer it could ask had an ask outstanding.
+	nrAskOutstanding: "AskOutstanding",
+	nrRetryDeferred:  "RetryDeferred",
+	// drop_offer's: a promise closed with the offer that drew it, and a queued ask dropped with it.
+	nrPromiseClosedWithOffer: "PromiseClosedWithOffer",
+	nrAskDroppedWithOffer:    "AskDroppedWithOffer",
 }

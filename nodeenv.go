@@ -384,6 +384,9 @@ func (e nodeReleaseEnv[P]) ClearAskedParked(g GroupID, i uint32, p P) {
 }
 func (e nodeReleaseEnv[P]) DropOffer(p P, g GroupID, i uint32) {
 	e.n.offers.Drop(p, g, i)
+	if e.n.promises.Promised(p, g, i) {
+		e.n.count(nrPromiseClosedWithOffer)
+	}
 	e.n.promises.CloseFrom(g, i, p)
 }
 
@@ -492,7 +495,11 @@ func (e nodeOfferEnv[P]) Gated(g GroupID, i uint32) bool {
 func (e nodeOfferEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
 func (e nodeOfferEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeOfferEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
-	return e.n.outstanding(p, g, i)
+	if e.n.outstanding(p, g, i) {
+		e.n.count(nrAskOutstanding) // OfferCandidates passes the index over
+		return true
+	}
+	return false
 }
 func (e nodeOfferEnv[P]) Intn(k int) int { return e.n.draws.OfferDraw(k) }
 func (e nodeOfferEnv[P]) OverLimits(p P) bool {
@@ -537,6 +544,7 @@ func (n *Node[P]) stopPull(g GroupID) bool {
 	return s != nil && s.StopPull
 }
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
+	e.n.count(nrRetryDeferred)
 	n, tok := e.n, e.n.groupToken(g)
 	n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retryIn(tok, i) })
 }
