@@ -484,12 +484,11 @@ func TestNodeSourceDuplicateNoEmptyHolding(t *testing.T) {
 	}
 }
 
-// TestNodeSourceAckedAtTimeout: a paced source pushes its chunk 0 to B, and no holding comes back.
-// At the room's timeout the chunk counts as acknowledged, and the source's holding names it. When
-// B's link closes first, its flight's room goes back with no timeout, and the chunk is not
-// acknowledged: a chunk whose pushes all went with their connections is the spec's open case of a
-// chunk never acknowledged.
-func TestNodeSourceAckedAtTimeout(t *testing.T) {
+// TestNodeSourceAckedAtTimeoutOrClose: a paced source pushes its chunk 0 to B, and no holding comes
+// back. At the room's timeout the chunk counts as acknowledged, and the source's holding names it.
+// When B's link closes first, the flight counts the same at the close: the close counts as its
+// timeout.
+func TestNodeSourceAckedAtTimeoutOrClose(t *testing.T) {
 	for _, closed := range []bool{false, true} {
 		g := rigGroup(1)
 		sized := func() Queue { return NewQueue(8, func(End, Entry) int { return 100 }) } // a chunk takes room
@@ -500,25 +499,25 @@ func TestNodeSourceAckedAtTimeout(t *testing.T) {
 		}
 		if closed {
 			r.n.LinkDown(r.now, Link{end: r.n.ends["B"]})
+		} else {
+			r.now = r.now.Add(2 * time.Second)
+			r.n.w.room.(TimedRoom).Tick(r.now)
 		}
-		r.now = r.now.Add(2 * time.Second)
-		r.n.w.room.(TimedRoom).Tick(r.now)
 		r.written()
-		if got := r.n.origin[g].Acked().Has(0); got == closed {
-			t.Errorf("closed %v: the source's chunk 0 acknowledged %v, want %v", closed, got, !closed)
+		if !r.n.origin[g].Acked().Has(0) {
+			t.Errorf("closed %v: the source's chunk 0 is not acknowledged", closed)
 		}
 	}
 }
 
 // ftTimedHose is the recorded binding's hose of one frame and its window timeout, as the core's
 // byte room of one chunk's bytes, counted as the hose counts: chunks in flight against a limit of
-// one, and slots taken. A close gives its queue's slots back. Each timeout the room posts is
-// recorded, and the report it makes waits for the rig's written, as the recorded binding's post
-// waited for its router.
+// one, and slots taken. Each timeout the room posts is recorded, and the report it makes waits for
+// the rig's written, as the recorded binding's post waited for its router.
 type ftTimedHose struct {
 	TimedRoom
 	rec    *ftRec
-	out    map[QueueRef]map[chunkKey]bool
+	out    map[chunkKey]bool
 	taken  int
 	posted int
 	push   time.Time
@@ -526,22 +525,17 @@ type ftTimedHose struct {
 
 func newFTTimedHose(rec *ftRec, chunk Chunk, timeout time.Duration, now func() time.Time) *ftTimedHose {
 	return &ftTimedHose{TimedRoom: NewByteRoom(ftSize([]EntryItem{{Msg: chunk}}), timeout, now, nil), rec: rec,
-		out: map[QueueRef]map[chunkKey]bool{}}
+		out: map[chunkKey]bool{}}
 }
 
 func (h *ftTimedHose) note() string {
-	n := 0
-	for _, out := range h.out {
-		n += len(out)
-	}
-	return fmt.Sprintf("hose %d of 1 in flight, 0 waiting, %d slots taken", n, h.taken)
+	return fmt.Sprintf("hose %d of 1 in flight, 0 waiting, %d slots taken", len(h.out), h.taken)
 }
 
 func (h *ftTimedHose) Open(q QueueRef, ev RoomEvents) {
-	h.out[q] = map[chunkKey]bool{}
 	timedOut := ev.TimedOut
 	ev.TimedOut = func(f Flight, at time.Time) {
-		delete(h.out[q], chunkKey{f.Group, f.Index})
+		delete(h.out, chunkKey{f.Group, f.Index})
 		h.posted++
 		h.rec.line("the window's timeout posts for chunk %d", f.Index)
 		h.rec.line("the post taken %v after the push", at.Sub(h.push))
@@ -560,8 +554,8 @@ func (h *ftTimedHose) Take(q QueueRef, held Grant, need int) (Grant, bool) {
 
 func (h *ftTimedHose) Settle(q QueueRef, g Grant, sent []Flight, at time.Time) {
 	for _, f := range sent {
-		if f.Bytes > 0 && h.out[q] != nil {
-			h.out[q][chunkKey{f.Group, f.Index}] = true
+		if f.Bytes > 0 {
+			h.out[chunkKey{f.Group, f.Index}] = true
 		}
 	}
 	h.TimedRoom.Settle(q, g, sent, at)
@@ -569,28 +563,28 @@ func (h *ftTimedHose) Settle(q QueueRef, g Grant, sent []Flight, at time.Time) {
 
 func (h *ftTimedHose) Release(q QueueRef, g GroupID, indices []uint32, at time.Time) {
 	for _, i := range indices {
-		delete(h.out[q], chunkKey{g, i})
+		delete(h.out, chunkKey{g, i})
 	}
 	h.TimedRoom.Release(q, g, indices, at)
-}
-
-func (h *ftTimedHose) Close(q QueueRef) {
-	delete(h.out, q)
-	h.TimedRoom.Close(q)
 }
 
 // TestForkTraceOriginTimeout: S publishes chunk 0 as its source, with a hose of one frame and a
 // 500 ms window timeout, and pushes it to B, whose validation holds it: no holding comes back. In
 // one scene the timeout posts, B disconnects, and then the post reaches S: the chunk counts as
-// acknowledged. In the other B disconnects first: the close gives the slot back and nothing posts,
-// so the chunk is never acknowledged.
+// acknowledged. In the other B disconnects first, and the close ends the flight. The recorded
+// binding freed the slot at the close and posted nothing, so the chunk was never acknowledged; here
+// the close posts the flight's timeout at once, and the chunk counts as acknowledged.
 func TestForkTraceOriginTimeout(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		closeFirst bool
+		diffs      []ftDiff
 	}{
-		{"origin-close-before-timeout", true},
-		{"origin-timeout-post-then-close", false},
+		{"origin-close-before-timeout", true, []ftDiff{
+			{At: 8, With: []string{"the window's timeout posts for chunk 0", "the post taken 0s after the push"},
+				Insert: true, Why: closeTimesOut},
+			{At: 11, With: []string{"at the end: origin-acked 1"}, Why: closeTimesOut}}},
+		{"origin-timeout-post-then-close", false, nil},
 	} {
 		name, closeFirst := c.name, c.closeFirst
 		t.Run(name, func(t *testing.T) {
@@ -635,10 +629,16 @@ func TestForkTraceOriginTimeout(t *testing.T) {
 				r.rec.line("the post delivered to S's router")
 			}
 			r.rec.line("at the end: origin-acked %d", acked())
-			ftCheck(t, name, r.rec)
+			ftCheck(t, name, r.rec, c.diffs...)
 		})
 	}
 }
+
+// closeTimesOut is why a flight closed before its timeout counts as acknowledged: the room's Close
+// posts the timeout of each flight still out: the close counts as the flight's timeout. The
+// recorded binding freed the slot at the close and posted nothing, so a chunk whose only copy went
+// to a peer that left was never acknowledged at the source, nor offered to the pool's other peers.
+const closeTimesOut = "a close times its flights out at once"
 
 // TestForkTraceLocalBatchAbort: S builds a local batch of chunks 0 and 1 of its group on seg/col/1,
 // and its validator rejects chunk 1, so the batch is never published. The local validation of

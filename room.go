@@ -1,6 +1,7 @@
 package seacast
 
 import (
+	"cmp"
 	"context"
 	"slices"
 	"sync"
@@ -34,7 +35,9 @@ type Room interface {
 	Writing(q QueueRef, pending bool)
 	// Release is the peer holding chunks of group, from anyone: their flights end.
 	Release(q QueueRef, group GroupID, indices []uint32, at time.Time)
-	// Close ends the queue's use of the room: its waiters leave and its flights' room goes back.
+	// Close ends the queue's use of the room: its waiters leave and its flights' room goes back. Each
+	// flight still out times out at once (TimedOut): the close counts as its timeout, which a source
+	// counts as the chunk's acknowledgement.
 	Close(q QueueRef)
 }
 
@@ -50,7 +53,7 @@ type TimedRoom interface {
 type Grant any
 
 // RoomEvents are an end's callbacks: Wake makes its writer try again; TimedOut tells of a flight
-// whose room went back with no holding in time.
+// whose room went back with no holding in time, at its timeout or at its end's Close.
 type RoomEvents struct {
 	Wake     func()
 	TimedOut func(Flight, time.Time)
@@ -209,9 +212,21 @@ func (r *byteRoom) Close(q QueueRef) {
 	before, had := r.deadline()
 	r.at = r.now()
 	r.w.Close(roomEnv{r}, k)
+	var out []windowKey[uint64]
 	for key := range r.flights {
 		if key.p == k {
-			delete(r.flights, key)
+			out = append(out, key)
+		}
+	}
+	slices.SortFunc(out, func(a, b windowKey[uint64]) int {
+		return cmp.Or(cmp.Compare(a.g, b.g), cmp.Compare(a.i, b.i))
+	})
+	en := r.ends[k]
+	for _, key := range out {
+		f := r.flights[key]
+		delete(r.flights, key)
+		if en != nil && en.events.TimedOut != nil {
+			en.events.TimedOut(f, r.at)
 		}
 	}
 	delete(r.keys, q)

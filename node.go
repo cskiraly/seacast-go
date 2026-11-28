@@ -610,7 +610,10 @@ func (n *Node[P]) upkeep(now time.Time) {
 // relation is reported to the host.
 func (n *Node[P]) Written(now time.Time, end End, r Report) {
 	n.now = now
-	// seacast.md's window_timeout: origin_acked, though the link closed since. A flight of a group
+	// seacast.md's window_timeout: origin_acked, also when the link closed since. The room's Close
+	// times the closed queue's flights out at once, so a chunk whose copies all went with their
+	// connections is acknowledged at the first close (seacast.md §4.7's open case of a chunk never
+	// acknowledged, which an implementation may close this way). A flight of a group
 	// that expired since finds no origin, and Publish starts none after the expiry: the tombstone
 	// stands for the flight's group token.
 	if r.Kind == ReportTimedOut {
