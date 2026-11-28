@@ -154,13 +154,21 @@ func (h meshDecodeHost) Decode(tok Token, job DecodeJob) { h.d.Decode(tok, job) 
 // newCellProbeRig is the probe's scene on a row of the rig's cells, whose type decodes later, on a
 // host's mesh where a and c subscribe to the row and column types: a sends the row-form cells 0 to 3
 // of row 0, which completes at K with its duty armed, and fills columns 0 to 3 at index 0.
-func newCellProbeRig(t *testing.T) *probeRig {
+func newCellProbeRig(t *testing.T) *probeRig { return newCellProbeRigHost(t, nil) }
+
+// newCellProbeRigHost is newCellProbeRig with the host that wrap makes of the rig's, when wrap is
+// set.
+func newCellProbeRigHost(t *testing.T, wrap func(meshDecodeHost) Host) *probeRig {
 	pr := &probeRig{rules: map[nodeRule]int{}, refuse: map[string]bool{}}
 	cfg := Config{Retry: true, Promise: 400 * time.Millisecond, ParkTTL: time.Minute, DeferWindow: time.Second}
 	newNodeRigWith(t, cfg, func(r *nodeRig) Host {
 		r.types, r.cells, r.count, r.threshold, r.later = []TypeID{TypeRow, TypeColumn}, true, 8, 4, 2*time.Second
 		pr.decodeHost = &decodeHost{nodeRig: r}
-		return meshDecodeHost{newMeshHost(r), pr.decodeHost}
+		h := meshDecodeHost{newMeshHost(r), pr.decodeHost}
+		if wrap != nil {
+			return wrap(h)
+		}
+		return h
 	}, func() Queue { return NewQueue(64, nil) }, "a", "c")
 	pr.n.hooks.rule = func(nr nodeRule) { pr.rules[nr]++ }
 	for _, p := range []string{"a", "c"} {

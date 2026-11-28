@@ -361,25 +361,24 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			fr.selectChunk(OfferCandidate{Cell: Projection{Group: h.Group, Index: i}})
 		}
 	}
-	probed := false // the frame holds an ask marked a probe
-	for _, m := range ms {
-		if w, ok := m.(Want); ok && w.Probe {
-			probed = true
-			break
-		}
-	}
+	scanned, probed := false, false // the frame holds an ask marked a probe, looked for at its first WANT
 	for _, m := range ms {
 		w, ok := m.(Want)
 		if !ok || !wantGroup(nodeWantEnv[P]{n}, p, w.Group) {
 			continue
 		}
+		if !scanned {
+			scanned, probed = true, anyProbe(ms)
+		}
 		for _, i := range w.Bits.Indices() {
-			if fr.answered(w.Group, i) {
-				continue // §4.5: an index is answered once a frame
+			k := chunkKey{w.Group, i}
+			if slices.Contains(fr.taken, k) {
+				continue // §4.5: an index is answered once a frame, the index asked
 			}
-			probe := w.Probe || probed && probedIn(ms, w.Group, i)     // (R5) the frame's probe of the index
-			if c, _, ok := fr.serve(w.Group, i, "", probe, true); ok { // and an id once
+			probe := w.Probe || probed && probedIn(ms, w.Group, i)        // (R5) the frame's probe of the index
+			if c, _, _, ok := fr.serve(w.Group, i, "", probe, true); ok { // and an id once
 				fr.answers = append(fr.answers, c)
+				fr.taken = append(fr.taken, k)
 			}
 		}
 	}

@@ -295,3 +295,92 @@ func TestNodeClaimantKeptPublished(t *testing.T) {
 		t.Errorf("the group published: 5 written to c %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
 	}
 }
+
+// TestNodeClaimantTwinWant: on a row of cells, the node holds cell 1 of row 0, stored in its row
+// form, which is also index 0 of column 1. An index is answered once a frame, the index asked.
+//   - c's holding names column 1's index 0. One frame from c asks for it plainly and then marked: the
+//     plain ask is the frame's probe, answered once, in the cell's row form; the marked ask of the
+//     same index is passed over, with no fault.
+//   - c's holding names row 0's index 1. One frame from c asks for column 1's index 0 plainly, then
+//     for row 0's index 1 marked: the marked ask, of another index, is c's probe, and takes its
+//     exemption on the answer already chosen, which passes the writer's held filter.
+func TestNodeClaimantTwinWant(t *testing.T) {
+	col1 := NewGroupID(TypeColumn, [32]byte{3}, 1)
+	row0 := NewGroupID(TypeRow, [32]byte{3}, 0)
+	for _, tc := range []struct {
+		name string
+		have Have
+		asks []Message
+	}{
+		{"by its column", Have{Group: col1, Bits: holdBits(0)},
+			[]Message{Want{Group: col1, Bits: holdBits(0)}, Want{Group: col1, Bits: holdBits(0), Probe: true}}},
+		{"through its row", Have{Group: row0, Bits: holdBits(1)},
+			[]Message{Want{Group: col1, Bits: holdBits(0)}, Want{Group: row0, Bits: holdBits(1), Probe: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := newCellProbeRig(t)
+			pr.n.w.cfg.Cancel = true // the writer's cancel of a chunk the peer holds ([c8])
+			end := pr.n.ends["c"]
+			pr.frame("c", tc.have)
+			pr.writes("c")
+			pr.frame("c", tc.asks...)
+			items := pr.writes("c")
+			if got := chunksOf(items, row0, 1) + chunksOf(items, col1, 0); got != 1 ||
+				pr.faults(end, FaultAskedClaimed) != 0 || pr.rules[nrProbeServed] != 1 {
+				t.Errorf("c's frame: the cell written %d, faults %d, served %d; want 1, 0, 1", got,
+					pr.faults(end, FaultAskedClaimed), pr.rules[nrProbeServed])
+			}
+		})
+	}
+}
+
+// orientedStore is a host's store that keeps each group's copy of a cell in that group's
+// orientation, as a store of rows and columns apart would: a row's cell put under its column is kept
+// as the column's copy, which has the same id.
+type orientedStore struct {
+	meshDecodeHost
+	m map[chunkKey]Chunk
+}
+
+func (s *orientedStore) Put(g GroupID, i uint32, c Chunk) {
+	c.Group, c.Index = g, i
+	s.m[chunkKey{g, i}] = c
+}
+
+func (s *orientedStore) Get(g GroupID, i uint32) (Chunk, bool) {
+	c, ok := s.m[chunkKey{g, i}]
+	return c, ok
+}
+
+func (s *orientedStore) Drop(g GroupID) {
+	for k := range s.m {
+		if k.g == g {
+			delete(s.m, k)
+		}
+	}
+}
+
+// TestNodeClaimantTwinAsks: on the staged path, with a host's store that keeps a cell in each group's
+// orientation, c asks plainly for row 0's index 1 and then marked for column 1's index 0: the cell's
+// two copies, one id. The reply keeps the first, and the probe's cap and exemption go with it. c's
+// holding of the row's cell comes before the write: the kept answer passes the writer's held filter,
+// and no exemption is left for the column's copy.
+func TestNodeClaimantTwinAsks(t *testing.T) {
+	pr := newCellProbeRigHost(t, func(h meshDecodeHost) Host { return &orientedStore{h, map[chunkKey]Chunk{}} })
+	pr.n.w.cfg.Cancel = true // the writer's cancel of a chunk the peer holds ([c8])
+	col1 := NewGroupID(TypeColumn, [32]byte{3}, 1)
+	end := pr.n.ends["c"]
+	fr := pr.n.Begin(pr.now, end)
+	fr.Asks([]WireAsk{{ByIndex: true, Cell: Projection{Group: pr.g, Index: 1}},
+		{ByIndex: true, Cell: Projection{Group: col1, Index: 0}, Flags: WantFlags{Probe: true}}})
+	fr.End(HostParts{})
+	pr.written()
+	pr.frame("c", Have{Group: pr.g, Bits: holdBits(1)})
+	items := pr.writes("c")
+	we := pr.n.w.endOfEnd(end)
+	if row, col := chunksOf(items, pr.g, 1), chunksOf(items, col1, 0); row != 1 || col != 0 ||
+		pr.rules[nrProbeServed] != 1 || we.exempt.has(col1, 0) {
+		t.Errorf("c's asks: the row's copy written %d, the column's %d, served %d, the column's exemption %v; "+
+			"want 1, 0, 1, none", row, col, pr.rules[nrProbeServed], we.exempt.has(col1, 0))
+	}
+}

@@ -30,6 +30,16 @@ func (n *Node[P]) probeOfClaim(p P, g GroupID, i uint32) bool {
 	return !n.probeServed[g][p] && n.claimsIndex(g, i)
 }
 
+// anyProbe says whether the frame's messages ms hold an ask marked a probe.
+func anyProbe(ms []Message) bool {
+	for _, m := range ms {
+		if w, ok := m.(Want); ok && w.Probe {
+			return true
+		}
+	}
+	return false
+}
+
 // probedIn says whether the frame's messages ms hold an ask of index i of g marked a probe: a plain
 // ask of the index in the same frame is that probe, if it would pass as one (on_want's probes).
 func probedIn(ms []Message, g GroupID, i uint32) bool {

@@ -88,15 +88,18 @@ type IncomingFrame[P cmp.Ordered] struct {
 	// framed says whether the frame was counted against the offer-bearing frames.
 	framed bool
 	// asks and answers are the reply's, in abuf and cbuf while they fit; keys are what the staged
-	// path's answers answered, in kbuf while they fit.
+	// path's answers answered, one for each answer, in kbuf while they fit; taken is the indices
+	// asked that Frame's answers answered, in tbuf while they fit.
 	asks    []AskItem
 	answers []Chunk
 	keys    []answerKey
+	taken   []chunkKey
 	// askID is the id of the ask serve tests, while it tests it: Held's.
 	askID string
 	abuf  [8]AskItem
 	cbuf  [8]Chunk
 	kbuf  [8]answerKey
+	tbuf  [8]chunkKey
 }
 
 // answerKey is what one answer of the staged path answered: an id asked, or an index asked by index.
@@ -104,9 +107,6 @@ type answerKey struct {
 	id   string
 	cell chunkKey
 }
-
-// took says whether the frame answered k.
-func (fr *IncomingFrame[P]) took(k answerKey) bool { return slices.Contains(fr.keys, k) }
 
 // Begin opens a frame from the peer at end. The frame before it must have ended.
 func (n *Node[P]) Begin(now time.Time, end End) *IncomingFrame[P] {
@@ -117,7 +117,7 @@ func (n *Node[P]) Begin(now time.Time, end End) *IncomingFrame[P] {
 	n.now = now
 	p, ok := n.endPeer[end]
 	fr.n, fr.end, fr.p, fr.live, fr.open, fr.framed = n, end, p, ok, true, false
-	fr.asks, fr.answers, fr.keys = fr.abuf[:0], fr.cbuf[:0], fr.kbuf[:0]
+	fr.asks, fr.answers, fr.keys, fr.taken = fr.abuf[:0], fr.cbuf[:0], fr.kbuf[:0], fr.tbuf[:0]
 	return fr
 }
 
@@ -337,7 +337,9 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 // stock ask is the host's, which serves it and hands its answer to End. Each occurrence is served
 // and counted; the reply keeps one answer per id its copy was found under, as Prysm's answer map
 // does: an id asked twice, or asked by its index and by itself, is answered once, and two ids of one
-// cell are answered both. A copy from the store stands for its id by its id cell (idCell).
+// cell are answered both. A copy from the store stands for its id by its id cell (idCell). A probe's
+// cap and exemption go with the answer the reply keeps, which can be the copy of an earlier ask: a
+// cell's twin, fetched through the cell's other group, has the same id.
 func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 	fr.check()
 	if !fr.live {
@@ -347,7 +349,7 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 		if a.Stock {
 			continue
 		}
-		c, id, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
+		c, id, probed, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
 		if !ok {
 			continue
 		}
@@ -356,21 +358,16 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 			g, i, _ := idCell(c.Group, c.Index)
 			k = answerKey{cell: chunkKey{g, i}}
 		}
-		if !fr.took(k) {
+		j := slices.Index(fr.keys, k)
+		if j < 0 {
+			j = len(fr.answers)
 			fr.keys = append(fr.keys, k)
 			fr.answers = append(fr.answers, c)
 		}
-	}
-}
-
-// answered says whether the frame's reply answers a copy whose own cell is index i of g.
-func (fr *IncomingFrame[P]) answered(g GroupID, i uint32) bool {
-	for _, a := range fr.answers {
-		if a.Group == g && a.Index == i {
-			return true
+		if probed {
+			fr.n.serveProbe(fr.p, a.Cell.Group, fr.answers[j]) // (R5) on the answer kept
 		}
 	}
-	return false
 }
 
 // answerOfID is the frame's answer of a copy of c's id, if it has one: one whose id cell is c's
@@ -393,33 +390,35 @@ func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 // spec profile), a copy the frame answered already is not answered again and not counted
 // (seacast.md §4.5: an id once a frame). The copy's id cell stands for its id: the store holds one
 // chunk a cell, and a chunk's id is its id cell's and its content's (ChunkID), so a row's copy of a
-// cell and its column's twin are one id, which the frame need not hash.
-func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (Chunk, string, bool) {
+// cell and its column's twin are one id, which the frame need not hash. probed says that the answer
+// is a probe's (R5): with once, serve takes the probe's cap and exemption on it; without, the caller
+// does, on the answer it keeps.
+func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (c Chunk, cid string, probed, ok bool) {
 	n, p := fr.n, fr.p
 	env := nodeWantEnv[P]{n}
 	if !wantGroup(env, p, g) {
-		return Chunk{}, "", false
+		return Chunk{}, "", false, false
 	}
 	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
 	fr.askID = ""
 	if v == wantProbeMissing || v == wantProbeAnswer && !n.w.attached(fr.end) {
 		n.keepProbe(p, g, i) // (R5) not stored (we decode), or no queue: answered when stored, or at the attach
-		return Chunk{}, "", false
+		return Chunk{}, "", false, false
 	}
 	if v != wantAnswer && v != wantProbeAnswer {
-		return Chunk{}, "", false
+		return Chunk{}, "", false, false
 	}
 	c, cid, count, fromStore, ok := n.fetch(fr.end, g, i, id)
 	if !ok {
-		return Chunk{}, "", false
+		return Chunk{}, "", false, false
 	}
 	if once {
 		if a, ok := fr.answerOfID(c); ok {
 			if v == wantProbeAnswer {
 				n.serveProbe(p, g, a) // (R5) the probe's exemption, on the answer already chosen
 			}
-			return Chunk{}, "", false
+			return Chunk{}, "", false, false
 		}
 	}
 	if n.cfg.Retransmissions > 0 {
@@ -431,21 +430,22 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 			t = n.wireTopics.WireTopic(c)
 		}
 		if !n.servePolicy.AllowServe(fr.end, t) {
-			return Chunk{}, "", false
+			return Chunk{}, "", false, false
 		}
 	}
 	if n.cfg.Retransmissions > 0 && count > n.cfg.Retransmissions {
-		return Chunk{}, "", false
+		return Chunk{}, "", false, false
 	}
 	if fromStore {
 		n.count(nrServeStore)
 	}
 	n.served.Note(g, p)
-	if v == wantProbeAnswer {
+	probed = v == wantProbeAnswer
+	if probed && once {
 		n.serveProbe(p, g, c)
 	}
 	n.count(nrServe)
-	return c, cid, true
+	return c, cid, probed, true
 }
 
 // serveCount counts an ask of chunk i of g by p that found a copy, and returns its count.
