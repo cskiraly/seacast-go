@@ -5,6 +5,55 @@ import (
 	"testing"
 )
 
+// TestWriterStockDataNotABarrier: a binding's data entry (MarkData, a stock publish) at the head is
+// not control-only (seacast.md §4.12): a source's own chunk behind it goes first, and so does the
+// rarest chunk, the scan passing over the data entry, which is no candidate. A control-only entry
+// still stops the scan, and the head goes then.
+func TestWriterStockDataNotABarrier(t *testing.T) {
+	const g = GroupID("g")
+	stock := func(id int) Entry {
+		return Entry{ID: EntryID(id), Items: []EntryItem{{ID: ItemID(id), Wire: "stock publish", Marks: MarkData}}}
+	}
+	own := EntryItem{ID: 3, Msg: chunkOf(g, 5), Marks: MarkPush | MarkOweOffer | MarkOwn}
+	for _, c := range []struct {
+		name    string
+		cfg     WriterConfig
+		entries []Entry
+		want    string
+	}{
+		{"own behind stock", WriterConfig{}, []Entry{stock(1), {ID: 3, Items: []EntryItem{own}}}, "g/5 | stock"},
+		{"rarest past stock", WriterConfig{Rarest: true},
+			[]Entry{stock(1), {ID: 2, Items: []EntryItem{pushOf(2, g, 1)}}, {ID: 4, Items: []EntryItem{pushOf(4, g, 2)}}},
+			"g/2 | g/1 | stock"},
+		{"stopped at control", WriterConfig{Rarest: true},
+			[]Entry{stock(1), {ID: 5, Items: []EntryItem{{ID: 5, Msg: Graft{}}}}, {ID: 4, Items: []EntryItem{pushOf(4, g, 2)}}},
+			"stock | graft | g/2"},
+	} {
+		r := newWriterRig(t, wideRoom, c.cfg)
+		e, q := r.end(1, NewQueue(8, nil))
+		other, _ := r.end(2, NewQueue(4, nil))
+		r.w.notePeerHas(other, g, bitsOf(1)) // g/1 has a holder, g/2 none: g/2 is the rarer
+		for _, en := range c.entries {
+			r.w.Enqueue(e, en)
+		}
+		var order []string
+		for {
+			b, ok := r.poll(q)
+			if !ok {
+				break
+			}
+			d := describe(b.Entry)
+			if d == "" {
+				d = "stock"
+			}
+			order = append(order, d)
+		}
+		if got := strings.Join(order, " | "); got != c.want {
+			t.Errorf("%s: written %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
 // TestWriterRelationsKeepOrder: §4.12's choice moves a chunk ahead of entries before it, a
 // source's own or the rarest, but never a relation ahead of an earlier one, whatever entries carry
 // them (seacast.md §4.1: the queue keeps control in its order).

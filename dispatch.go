@@ -1615,12 +1615,13 @@ func (w *Writer) queueOwed(we *writerEnd) {
 
 // choose is seacast.md §4.12's choice among the normal lane: a control-only head goes at once; a
 // source's own chunks first, the rarest with card 9; then the rarest up to the first control-only
-// entry, or the head. An entry that carries a relation beside its chunk is a candidate only if no
-// earlier entry carries one: the relations keep their order (§4.1). A replayed answer behind
-// replayLead is no candidate. Under the queue's lock.
+// entry, or the head. A binding's data entry (MarkData, a stock publish) is not control-only: the
+// scans pass over it, and it is no candidate. An entry that carries a relation beside its chunk is
+// a candidate only if no earlier entry carries one: the relations keep their order (§4.1). A
+// replayed answer behind replayLead is no candidate. Under the queue's lock.
 func (w *Writer) choose(q Queue) int {
 	n := q.Len(LaneNormal)
-	if q.At(LaneNormal, 0).chunkItem() < 0 {
+	if !q.At(LaneNormal, 0).data() {
 		return 0
 	}
 	firstRel := n // the first entry that carries a relation
@@ -1650,12 +1651,18 @@ func (w *Writer) choose(q Queue) int {
 	lead := replayLead(q)
 	for k := range n {
 		e := q.At(LaneNormal, k)
-		if e.chunkItem() < 0 {
+		if !e.data() {
 			break
+		}
+		if e.chunkItem() < 0 {
+			continue
 		}
 		if movable(k, e) && !(e.replay() && k >= lead) {
 			ks = append(ks, k)
 		}
+	}
+	if len(ks) == 0 {
+		return 0
 	}
 	return w.pick(q, ks)
 }
