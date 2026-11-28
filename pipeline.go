@@ -148,6 +148,19 @@ func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 	return AdmitTiedOnly
 }
 
+// dropStaleWaits is drop_stale_waits: the kept copies and ties of expired groups, or of slots out
+// of the live window, go. The host hears of each copy of its pipeline that goes (EventKeptDropped).
+func (n *Node[P]) dropStaleWaits() {
+	never := func(GroupID) bool { return false }
+	for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, n.pending, n.ties) {
+		if _, ok := n.kept[w.ID]; !ok {
+			continue
+		}
+		delete(n.kept, w.ID)
+		n.host.Event(NodeEvent{Kind: EventKeptDropped, Group: w.Chunk.Group, ID: w.ID})
+	}
+}
+
 // countTie counts p's tie for c's chunk where it is new: p was not tied for it before (tied).
 func (n *Node[P]) countTie(p P, c Chunk, tied bool) {
 	if !tied && n.ties.Tied(p, c.Group, c.Index) {
@@ -410,10 +423,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	}
 	n.expired[g] = true
 	n.lives[g]++
-	never := func(GroupID) bool { return false }
-	for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, n.pending, n.ties) {
-		delete(n.kept, w.ID)
-	}
+	n.dropStaleWaits()
 	n.w.noteExpired(g)
 	n.forgetQueued(g)
 	for _, gs := range n.pushed {

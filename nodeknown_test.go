@@ -246,3 +246,53 @@ func TestNodeExpireKeepsIDStoredElsewhere(t *testing.T) {
 		t.Errorf("written to q for its copy: %q, want the holding", w)
 	}
 }
+
+// TestNodeKeptDroppedEvent: a copy of the host's pipeline kept at a shut gate, and gone with its
+// group's expiry, is reported to the host under its id, once; a copy the opening hands back is not,
+// nor one a frame brought, which the node kept for its own level 1.
+func TestNodeKeptDroppedEvent(t *testing.T) {
+	cfg := askRigCfg()
+	cfg.PendingPerPeer = 4
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p")
+	r.gateShut = true
+	g, h := rigGroup(1), rigGroup(2)
+	r.n.Known(r.now, g)
+	r.n.Known(r.now, h)
+	c0, d0 := rigChunk(g, 0), rigChunk(h, 0)
+	for _, c := range []Chunk{c0, d0} {
+		if adm, _ := r.n.Admit(r.now, r.n.ends["p"], c, r.ChunkID(c)); adm != AdmitKept {
+			t.Fatalf("chunk %v with its gate shut: %v, want kept", c.Group, adm)
+		}
+	}
+	c1 := rigChunk(g, 1)
+	r.frame("p", c1)
+	if !r.n.pending.Has(r.ChunkID(c1)) {
+		t.Fatal("chunk 1 of the frame with its gate shut: not kept")
+	}
+	dropped := func() []string {
+		var ids []string
+		for _, e := range r.events {
+			if e.Kind == EventKeptDropped {
+				ids = append(ids, e.ID)
+			}
+		}
+		return ids
+	}
+	r.n.Expire(r.now, g)
+	if got := dropped(); len(got) != 1 || got[0] != r.ChunkID(c0) {
+		t.Fatalf("kept copies dropped at g's expiry: %q, want %q", got, r.ChunkID(c0))
+	}
+	r.n.Expire(r.now, g)
+	r.n.Heartbeat(r.now, BeatLimits)
+	if got := dropped(); len(got) != 1 {
+		t.Fatalf("kept copies dropped after a second expiry and a heartbeat: %q, want one", got)
+	}
+	r.gateShut = false
+	if work := r.n.GroupKnown(r.now, h); len(work.Copies) != 1 {
+		t.Fatalf("h's opening hands back %d copies, want 1", len(work.Copies))
+	}
+	r.n.Expire(r.now, h)
+	if got := dropped(); len(got) != 1 {
+		t.Errorf("kept copies dropped after h's opening and expiry: %q, want only g's", got)
+	}
+}

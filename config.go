@@ -132,6 +132,10 @@ const (
 	EventRelationEvicted
 	// EventDecoded is Group decoded (deliver): Payload is the object its chunks make.
 	EventDecoded
+	// EventKeptDropped is a copy of the host's pipeline that Admit kept (AdmitKept), under ID, gone
+	// without its gate's opening: its group expired, or its slot left the live window. The host
+	// forgets what it kept with it.
+	EventKeptDropped
 )
 
 // NodeEvent is one notification from the node.
@@ -143,6 +147,8 @@ type NodeEvent struct {
 	Fault Fault
 	// Payload is EventDecoded's object.
 	Payload any
+	// ID is EventKeptDropped's copy's id.
+	ID string
 }
 
 // Registry is the object types the node runs.

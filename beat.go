@@ -33,10 +33,7 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	case BeatLimits:
 		n.count(nrHeartbeat)
 		HeartbeatLimits(n.ihave, n.heldBack, n.retry)
-		never := func(GroupID) bool { return false }
-		for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, n.pending, n.ties) {
-			delete(n.kept, w.ID)
-		}
+		n.dropStaleWaits()
 	case BeatAge:
 		n.age()
 	case BeatSweep:
