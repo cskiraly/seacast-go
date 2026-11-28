@@ -32,7 +32,9 @@ type ftRec struct {
 	gnames   map[GroupID]string // G1, G2, … in order of first sight, with detail
 	detail   bool
 	askRoles bool
-	topic    func(Chunk) Topic
+	// wire4 renders a holding as the recorded binding's v4 wire names it (have4).
+	wire4 bool
+	topic func(Chunk) Topic
 }
 
 func newFTRec() *ftRec {
@@ -140,7 +142,11 @@ func (r *ftRec) have(h Have) string {
 		for k, i := range ix {
 			s[k] = fmt.Sprint(i)
 		}
-		return fmt.Sprintf("%s:[have:%s{%s}]", kind, r.gname(h.Group), strings.Join(s, " "))
+		tag := "have"
+		if r.wire4 {
+			tag = "have4"
+		}
+		return fmt.Sprintf("%s:[%s:%s{%s}]", kind, tag, r.gname(h.Group), strings.Join(s, " "))
 	}
 	return kind + ":1" // one bitmap message on the recorded wire
 }
