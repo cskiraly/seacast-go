@@ -21,8 +21,8 @@ import (
 // roles handed out a, b, … at first sight; an offer ihave:1 and a holding idontwant:1 (one bitmap
 // message each),
 // the asks of an entry iwant:<count>, a GRAFT graft:1, a PRUNE prune:1 and a JOIN sub:+t. With
-// detail, offers and asks show their content (ihave:[have:G1{1 2}], iwant:[want:G1/0] or a stock
-// ask's iwant:["id"]), and the named groups their names (ihave:["filler"]); with askRoles an ask
+// detail, offers and asks show their content (ihave:[have:G1{1 2}], iwant:[want:G1/0], a probe's
+// iwant:[probe:G1/0] or a stock ask's iwant:["id"]), and the named groups their names (ihave:["filler"]); with askRoles an ask
 // names its chunk's role (want:G1/a); with topic a chunk its wire topic (msg:a@seg/col/1). A host
 // control (ftCtl) renders as itself.
 type ftRec struct {
@@ -113,10 +113,14 @@ func (r *ftRec) ask(a WireAsk) string {
 		return fmt.Sprintf("%q", a.WireID)
 	}
 	g, i := a.Cell.Group, a.Cell.Index
-	if r.askRoles {
-		return fmt.Sprintf("want:%s/%s", r.gname(g), r.roleOf(chunkKey{g, i}))
+	kind := "want"
+	if a.Flags.Probe {
+		kind = "probe"
 	}
-	return fmt.Sprintf("want:%s/%d", r.gname(g), i)
+	if r.askRoles {
+		return fmt.Sprintf("%s:%s/%s", kind, r.gname(g), r.roleOf(chunkKey{g, i}))
+	}
+	return fmt.Sprintf("%s:%s/%d", kind, r.gname(g), i)
 }
 
 func (r *ftRec) have(h Have) string {
