@@ -31,6 +31,12 @@ type Node[P cmp.Ordered] struct {
 	// resort's count and timers.
 	promises    Promises[P]
 	lastResorts LastResorts[P]
+	// queued is the node's asks a writer admitted and whose report the node has not taken, by
+	// chunk and peer: the occurrence's item. With the promises it is seacast-lite.md §6.1's
+	// outstanding. It is made with room for more than 8: below that Go allocates its first group at
+	// the first insert, in a frame. recs is the receipts of the node's last enqueue of asks.
+	queued map[askKey[P]]ItemID
+	recs   []ItemReceipt
 	// ihave and heldBack are this heartbeat's IHAVE counts per peer and the asks they held back;
 	// beat says whether the next heartbeat is armed.
 	ihave    IHaveLimits[P]
@@ -136,7 +142,8 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n := &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]bool{},
-		chunks: map[GroupID]map[uint32]Chunk{}, draws: randDraws[P]{}, open: map[GroupID]bool{}}
+		chunks: map[GroupID]map[uint32]Chunk{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
+		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8)}
 	if s, ok := host.(SeenCache); ok {
 		n.seen = s
 	}
@@ -217,6 +224,11 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
 		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
 	n.rel.Close(p)
+	for k := range n.queued {
+		if k.p == p {
+			delete(n.queued, k)
+		}
+	}
 	n.links = slices.DeleteFunc(n.links, func(q P) bool { return q == p })
 	delete(n.ends, p)
 	delete(n.endPeer, l.end)
@@ -346,7 +358,9 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 		ctl[1+k] = EntryItem{ID: held[k].Item, Ask: &held[k]}
 	}
 	if len(held) > 0 && len(answers) == 0 {
-		n.w.enqueueEntry(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: ctl[1:]})
+		rec := n.receipts(len(held))
+		n.w.enqueueEntry(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: ctl[1:]}, rec)
+		n.noteQueued(p, ctl[1:], rec)
 	}
 	for k, c := range answers {
 		e, _ := n.pushed.Entry(p, c.Group)
@@ -354,7 +368,9 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 		it := EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited}
 		if k == 0 && len(held) > 0 {
 			ctl[0] = it
-			n.w.enqueueEntry(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: ctl})
+			rec := n.receipts(len(ctl))
+			n.w.enqueueEntry(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: ctl}, rec)
+			n.noteQueued(p, ctl, rec)
 		} else {
 			n.w.enqueueOne(end, n.entry(), LaneNormal, it)
 		}
@@ -385,7 +401,8 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, ex
 	for _, w := range extra.Controls {
 		items = append(items, EntryItem{ID: n.item(), Wire: w})
 	}
-	n.w.Enqueue(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
+	a := n.w.Enqueue(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
+	n.noteQueued(p, items, a.Items)
 	if n.hooks.sent != nil {
 		n.hooks.sent(p, held)
 	}
@@ -393,9 +410,11 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, ex
 }
 
 // want asks p for chunk i of g: the retry's ask, an entry of its own.
-func (n *Node[P]) want(p P, g GroupID, i uint32) {
+func (n *Node[P]) want(p P, g GroupID, i uint32) bool {
 	asks := [1]AskItem{indexAsk(n.item(), g, i)}
 	n.respond(p, asks[:], nil)
+	id, ok := n.queued[askKeyOf(p, asks[0])]
+	return ok && id == asks[0].Item
 }
 
 // armRetries arms, with Retry, each of the node's asks' retry for when its window has closed.
@@ -496,27 +515,102 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 		return
 	}
 	switch r.Kind {
-	case ReportWritten:
-		// A report from a queue no longer the end's opens no promise: the stream it was written to
-		// was replaced, and the ask may never have reached the peer.
-		if !n.cfg.Retry || !n.w.isCurrent(r.Queue) {
-			return
-		}
+	case ReportWritten, ReportFailed:
+		// Each ask of the batch is queued no longer. A written one opens its promise if the node
+		// still kept it queued: not if its chunk came meanwhile (close_promises). A report from a
+		// queue no longer the end's opens none: the stream it was written to was replaced, and the
+		// ask may never have reached the peer.
+		open := r.Kind == ReportWritten && n.cfg.Retry && n.w.isCurrent(r.Queue)
 		at := r.At
 		r.WrittenAsks(func(a AskItem) {
 			if a.Ask.Stock {
 				return // the host's, whose promise is its own
+			}
+			if !n.unqueue(p, a) || !open {
+				return
 			}
 			g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
 			if n.promises.Open(g, i, p, at) {
 				n.after(TimerPromise, max(0, n.cfg.Promise-now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 			}
 		})
-	case ReportEvicted:
+	case ReportEvicted, ReportRetired:
 		if r.RelationEvicted {
 			n.host.Event(NodeEvent{Kind: EventRelationEvicted, End: end})
 		}
+		for _, a := range r.EvictedAsks {
+			if !a.Ask.Stock {
+				n.unqueue(p, a)
+				n.w.forgetDropped(end, a.Item)
+			}
+		}
+		n.unpushedLate(p, end, r.Unpushed)
+	case ReportUnpushed:
+		n.unpushedLate(p, end, r.Unpushed)
 	}
+}
+
+// askKey is an ask of chunk k from p.
+type askKey[P cmp.Ordered] struct {
+	k chunkKey
+	p P
+}
+
+func askKeyOf[P cmp.Ordered](p P, a AskItem) askKey[P] {
+	return askKey[P]{chunkKey{a.Ask.Cell.Group, a.Ask.Cell.Index}, p}
+}
+
+// noteQueued keeps the asks among items that the writer queued, by their receipts rec.
+func (n *Node[P]) noteQueued(p P, items []EntryItem, rec []ItemReceipt) {
+	for k, it := range items {
+		if a := it.Ask; a != nil && !a.Ask.Stock && rec[k].Fate == Queued {
+			n.queued[askKeyOf(p, *a)] = it.ID
+		}
+	}
+}
+
+// unqueue takes the node's record of ask a to p, if it is a's occurrence, and says so.
+func (n *Node[P]) unqueue(p P, a AskItem) bool {
+	k := askKeyOf(p, a)
+	if id, ok := n.queued[k]; ok && id == a.Item {
+		delete(n.queued, k)
+		return true
+	}
+	return false
+}
+
+// outstanding is seacast-lite.md §6.1's outstanding: an ask of chunk i of g to p is promised, or
+// queued: admitted, its report not taken, and not evicted or retired since (a removal the node
+// sees at once, before its report).
+func (n *Node[P]) outstanding(p P, g GroupID, i uint32) bool {
+	if n.promises.Promised(p, g, i) {
+		return true
+	}
+	id, ok := n.queued[askKey[P]{chunkKey{g, i}, p}]
+	return ok && !n.w.askDropped(n.ends[p], id)
+}
+
+// unpushedLate applies the writer's unpushes after admission to the node's record: chunk by chunk,
+// no longer pushed to p, unless a later push of it counts now.
+func (n *Node[P]) unpushedLate(p P, end End, us []Projection) {
+	for _, u := range us {
+		if n.w.pushedTo(end, u.Group, u.Index) {
+			continue
+		}
+		if e := n.pushed.Of(p, u.Group); e != nil {
+			e.Bits.Clear(u.Index)
+		}
+	}
+}
+
+// receipts is n.recs at length k, cleared.
+func (n *Node[P]) receipts(k int) []ItemReceipt {
+	if cap(n.recs) < k {
+		n.recs = make([]ItemReceipt, k)
+	}
+	n.recs = n.recs[:k]
+	clear(n.recs)
+	return n.recs
 }
 
 // --- The node's sends ---
@@ -584,7 +678,10 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 func (n *Node[P]) push(p P, c Chunk) {
 	e, _ := n.pushed.Entry(p, c.Group)
 	e.Bits.Set(c.Index)
-	n.send(p, c, MarkPush|MarkOweOffer)
+	rec := n.send(p, c, MarkPush|MarkOweOffer)
+	if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
+		e.Bits.Clear(c.Index) // not queued, and no copy queued: not pushed (§5.2's unpush)
+	}
 }
 
 // --- The node's state ---

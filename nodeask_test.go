@@ -1,0 +1,171 @@
+package seacast
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+// The node's asks and pushes between their admission and their report: an ask is outstanding while
+// it is queued or promised (seacast-lite.md §6.1's outstanding), its promise opens at its write only
+// while the chunk is still missing, and a push that leaves the queue unwritten is no longer recorded
+// as pushed (seacast.md §5.2's unpush), unless a later push of the chunk is queued.
+
+func askRigCfg() Config {
+	return Config{AskOnOffer: true, Retry: true, Window: 200 * time.Millisecond, RetrySlack: 50 * time.Millisecond,
+		Promise: time.Second}
+}
+
+// queued describes the entries queued to p, without popping them.
+func (r *nodeRig) queued(p string) string {
+	q := r.n.w.ends[r.n.ends[p]].q
+	q.Lock()
+	defer q.Unlock()
+	var parts []string
+	for _, l := range [...]Lane{LaneUrgent, LaneNormal} {
+		for k := range q.Len(l) {
+			parts = append(parts, describe(q.At(l, k)))
+		}
+	}
+	return strings.Join(parts, " | ")
+}
+
+// retryAfterWindow runs the retry's timer for chunk i of g once the window and its slack have passed.
+func (r *nodeRig) retryAfterWindow(g GroupID, i uint32) {
+	r.now = r.now.Add(r.n.cfg.Window + r.n.cfg.RetrySlack + time.Millisecond)
+	r.n.now = r.now
+	r.n.retry(g, i)
+}
+
+func (r *nodeRig) promiseTimers() int {
+	n := 0
+	for _, k := range r.timers {
+		if k == TimerPromise {
+			n++
+		}
+	}
+	return n
+}
+
+// TestNodeLateWriteReport: the chunk arrives between the ask's write and the node's taking of its
+// report. The report opens no promise: nothing is owed by the peer any more.
+func TestNodeLateWriteReport(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	b, ok := r.pop("B")
+	if !ok || describe(b.Entry) != "ask:"+string(g)+"/0" {
+		t.Fatalf("the ask's pop %q %v", describe(b.Entry), ok)
+	}
+	b, _ = r.n.w.Finalize(r.refs["B"], b)
+	r.n.w.Done(r.refs["B"], b, WriteOK, r.now) // the report waits
+	r.n.Frame(r.now, r.n.ends["B"], Frame{rigChunk(g, 0)})
+	r.written()
+	if r.n.promises.Promised("B", g, 0) || r.promiseTimers() != 0 {
+		t.Fatalf("a promise opened for a chunk held: promised %v, timers %d",
+			r.n.promises.Promised("B", g, 0), r.promiseTimers())
+	}
+}
+
+// TestNodeQueuedAskOutstanding: past the window and its slack, the retry finds the first ask still
+// queued, outstanding, and asks nobody: the peer is the chunk's only announcer.
+func TestNodeQueuedAskOutstanding(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	r.retryAfterWindow(g, 0)
+	if got := r.queued("B"); got != "ask:"+string(g)+"/0" {
+		t.Fatalf("queued to B: %q, want the one ask", got)
+	}
+}
+
+// TestNodeAskReissuedBeforeReport: an ask the queue evicts is no longer outstanding at once, before
+// the node takes the eviction report. The retry reissues it, and the report, taken later, leaves the
+// new ask alone: its write opens its promise.
+func TestNodeAskReissuedBeforeReport(t *testing.T) {
+	g := rigGroup(1)
+	q := newEvictQueue(1)
+	r := newNodeRig(t, askRigCfg(), func() Queue { return q }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	r.n.send("B", Have{Group: g}, 0) // an urgent holding: the queue evicts the ask
+	if r.reports[len(r.reports)-1].r.Kind != ReportEvicted {
+		t.Fatalf("reports %+v, want an eviction", r.reports)
+	}
+	if _, ok := r.pop("B"); !ok { // the holding goes, and a place frees
+		t.Fatal("the holding's pop")
+	}
+	r.retryAfterWindow(g, 0) // the eviction report still waits
+	if got := r.queued("B"); got != "ask:"+string(g)+"/0" {
+		t.Fatalf("queued to B: %q, want the ask again", got)
+	}
+	r.written()
+	b, ok := r.pop("B")
+	if !ok {
+		t.Fatal("the new ask's pop")
+	}
+	r.done("B", b)
+	if !r.n.promises.Promised("B", g, 0) {
+		t.Fatal("the new ask's write opened no promise")
+	}
+}
+
+// TestNodePushNotQueued: a push the queue refuses, or evicts later, is no longer the node's push to
+// the peer; a later push of the chunk, admitted before the node takes the eviction report, is.
+func TestNodePushNotQueued(t *testing.T) {
+	g := rigGroup(1)
+	pushed := func(r *nodeRig) bool {
+		e := r.n.pushed.Of("p", g)
+		return e != nil && e.Bits.Has(1)
+	}
+	t.Run("refused", func(t *testing.T) {
+		q := NewQueue(1, nil)
+		q.Push(Entry{ID: 100, Lane: LaneNormal, Items: []EntryItem{filler(100)}})
+		r := newNodeRig(t, Config{}, func() Queue { return q }, "p")
+		r.n.Known(r.now, g)
+		r.n.push("p", rigChunk(g, 1))
+		if pushed(r) {
+			t.Fatal("a refused push recorded as pushed")
+		}
+	})
+	t.Run("evicted", func(t *testing.T) {
+		r := newNodeRig(t, Config{}, func() Queue { return newEvictQueue(1) }, "p")
+		r.n.Known(r.now, g)
+		r.n.push("p", rigChunk(g, 1))
+		r.n.send("p", Have{Group: g}, 0) // evicts the push
+		r.written()
+		if pushed(r) {
+			t.Fatal("an evicted push recorded as pushed after its report")
+		}
+	})
+	t.Run("pushed again", func(t *testing.T) {
+		r := newNodeRig(t, Config{}, func() Queue { return newEvictQueue(1) }, "p")
+		r.n.Known(r.now, g)
+		r.n.push("p", rigChunk(g, 1))
+		r.n.send("p", Have{Group: g}, 0) // evicts the push; its report waits
+		if _, ok := r.pop("p"); !ok {
+			t.Fatal("the holding's pop")
+		}
+		r.n.push("p", rigChunk(g, 1))
+		r.written()
+		if !pushed(r) {
+			t.Fatal("the push admitted after the eviction is not recorded as pushed")
+		}
+	})
+}
+
+// TestNodeLastResortFullQueue: the last resort's ask that a full queue refuses is not counted as
+// made.
+func TestNodeLastResortFullQueue(t *testing.T) {
+	g := rigGroup(1)
+	q := NewQueue(1, nil)
+	q.Push(Entry{ID: 100, Lane: LaneNormal, Items: []EntryItem{filler(100)}})
+	r := newNodeRig(t, askRigCfg(), func() Queue { return q }, "B")
+	r.n.Known(r.now, g)
+	env := nodeRetryEnv[string]{r.n}
+	if env.Enqueue("B", g, 0) {
+		t.Fatal("an ask the full queue refused counted as queued")
+	}
+}

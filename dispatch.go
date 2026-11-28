@@ -90,6 +90,11 @@ type writerEnd struct {
 	joined        map[TypeID]bool // our JOIN admitted to a queue
 	wake          chan struct{}
 	evicted       []Entry // victims to report once the lock is let go
+	// unpushed is the pushes unpushed after their admission, by eviction or projection, to report
+	// once the lock is let go; droppedAsks is the asks evicted or retired whose report the node has
+	// not taken (askDropped).
+	unpushed    []Projection
+	droppedAsks map[ItemID]struct{}
 }
 
 // ErrStaleQueue is Dispatch's answer for a queue no longer attached.
@@ -232,13 +237,14 @@ func (w *Writer) retire(we *writerEnd, ref QueueRef, q Queue) []Report {
 				rels = append(rels, it)
 				continue
 			}
-			w.recoverRefused(we, it)
+			w.recoverLate(we, it, w.recoverRefused(we, it))
 			if it.Ask != nil {
 				r.EvictedAsks = append(r.EvictedAsks, *it.Ask)
 			}
 		}
 	}
 	we.owedRelations = append(rels, we.owedRelations...)
+	r.Unpushed, we.unpushed = we.unpushed, nil
 	return []Report{r}
 }
 
@@ -527,10 +533,13 @@ func (w *Writer) enqueueOne(end End, id EntryID, lane Lane, it EntryItem) ItemRe
 	return rec[0]
 }
 
-// enqueueEntry is Enqueue of e, which carries at most one chunk, without the receipts: the node's
-// asks, whose promises open at their write, alone or riding on an answer, whose refusal the writer
-// recovers.
-func (w *Writer) enqueueEntry(end End, e Entry) {
+// enqueueEntry is Enqueue of e, which carries at most one chunk, with its receipts written to rec
+// (one per item, the caller's): the node's asks, whose promises open at their write, alone or
+// riding on an answer, whose refusal the writer recovers.
+func (w *Writer) enqueueEntry(end End, e Entry, rec []ItemReceipt) {
+	for k := range rec {
+		rec[k] = ItemReceipt{Item: e.Items[k].ID, QueueResult: QueueResult{Fate: Discarded, Cause: CauseMissingQueue}}
+	}
 	w.mu.Lock()
 	we := w.ends[end]
 	w.mu.Unlock()
@@ -538,12 +547,6 @@ func (w *Writer) enqueueEntry(end End, e Entry) {
 		w.discardEntry(end, e)
 		return
 	}
-	var buf [8]ItemReceipt
-	rec := buf[:0]
-	if len(e.Items) > len(buf) {
-		rec = make([]ItemReceipt, 0, len(e.Items))
-	}
-	rec = rec[:len(e.Items)]
 	we.mu.Lock()
 	if we.q == nil {
 		we.mu.Unlock()
@@ -553,7 +556,8 @@ func (w *Writer) enqueueEntry(end End, e Entry) {
 	if fp, ok := we.q.(FragmentPusher); ok {
 		ref := we.ref
 		we.mu.Unlock()
-		w.pushPartsOne(we, ref, fp, e)
+		got := w.pushParts(we, ref, fp, e, Admitted{Items: rec})
+		copy(rec, got.Items)
 		return
 	}
 	e.Fragment = 1
@@ -729,18 +733,81 @@ func (w *Writer) unpush(we *writerEnd, marks ChunkMarks, g GroupID, i uint32) Re
 func (w *Writer) recoverEvicted(we *writerEnd, v Entry) {
 	for _, it := range v.Items {
 		if !it.relation() {
-			w.recoverRefused(we, it)
+			w.recoverLate(we, it, w.recoverRefused(we, it))
 		}
 	}
 	we.evicted = append(we.evicted, v)
 }
 
+// recoverLate notes, for the node, the effects of recovering it after its admission: a push
+// unpushed, and an ask dropped, which no longer counts as queued from now on (askDropped). Under
+// we's lock.
+func (w *Writer) recoverLate(we *writerEnd, it EntryItem, r Recovery) {
+	if c, ok := it.chunk(); ok && (r == RecoverUnpushed || r == RecoverOwedOffer) {
+		we.unpushed = append(we.unpushed, Projection{Group: c.Group, Index: c.Index})
+	}
+	if it.Ask != nil && !it.Ask.Ask.Stock {
+		if we.droppedAsks == nil {
+			we.droppedAsks = map[ItemID]struct{}{}
+		}
+		we.droppedAsks[it.ID] = struct{}{}
+	}
+}
+
+// askDropped says whether end's ask item id was evicted or retired, its report not yet taken: a
+// pending removal the node's outstanding asks see at once.
+func (w *Writer) askDropped(end End, id ItemID) bool {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return true
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	_, in := we.droppedAsks[id]
+	return in
+}
+
+// forgetDropped is the node's taking of the report that named ask item id as dropped.
+func (w *Writer) forgetDropped(end End, id ItemID) {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return
+	}
+	we.mu.Lock()
+	delete(we.droppedAsks, id)
+	we.mu.Unlock()
+}
+
+// pushedTo says whether chunk i of g counts as pushed to end's peer now: a push of it admitted and
+// not unpushed since.
+func (w *Writer) pushedTo(end End, g GroupID, i uint32) bool {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return false
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	return we.pushed.has(g, i)
+}
+
 // takeEvicted is the eviction reports to post once we's lock is let go.
 func (w *Writer) takeEvicted(we *writerEnd) []Report {
 	if len(we.evicted) == 0 {
-		return nil
+		if len(we.unpushed) == 0 {
+			return nil
+		}
+		r := Report{Kind: ReportUnpushed, At: w.now(), Queue: we.ref, Unpushed: we.unpushed}
+		we.unpushed = nil
+		return []Report{r}
 	}
-	r := Report{Kind: ReportEvicted, At: w.now(), Queue: we.ref, Evicted: we.evicted}
+	r := Report{Kind: ReportEvicted, At: w.now(), Queue: we.ref, Evicted: we.evicted, Unpushed: we.unpushed}
+	we.unpushed = nil
 	for _, v := range we.evicted {
 		r.Entries = append(r.Entries, v.ID)
 		for _, it := range v.Items {
@@ -797,6 +864,8 @@ const (
 	ReportTimedOut
 	// ReportRetired: a queue detached or replaced still held entries; the writer recovered them.
 	ReportRetired
+	// ReportUnpushed: pushes were unpushed at their pop (projection, [c12]).
+	ReportUnpushed
 )
 
 // Report is the writer's news for the node, which takes it on its own goroutine (Node.Written).
@@ -811,8 +880,12 @@ type Report struct {
 	EvictedAsks []AskItem
 	// RelationEvicted: the queue evicted a JOIN, GRAFT or PRUNE, which it must not.
 	RelationEvicted bool
-	// Written is the items the transport took (ReportWritten), as the batch carried them: its asks
-	// open their promises. The binding leaves the batch as it is after Done.
+	// Unpushed is the pushes unpushed after their admission (eviction, retirement, projection): the
+	// node's record of them goes, unless a later push of the chunk counts now (Writer's pushed).
+	Unpushed []Projection
+	// Written is the batch's items as it carried them: taken by the transport (ReportWritten), its
+	// asks opening their promises, or not (ReportFailed). The binding leaves the batch as it is
+	// after Done.
 	Written []EntryItem
 	Chunks  []Flight
 }
@@ -1091,7 +1164,7 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 			if w.cfg.Project {
 				if !solicited && w.projected(we, has, c.Group) {
 					w.mu.Unlock()
-					w.unpush(we, it.Marks, c.Group, c.Index)
+					w.recoverLate(we, it, w.unpush(we, it.Marks, c.Group, c.Index))
 					w.mu.Lock()
 					continue
 				}
@@ -1178,11 +1251,10 @@ func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 // the node. A batch that was not written opens no promise.
 func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	w.room.Writing(q, false)
-	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entry: b.Entry.ID, Chunks: b.flights}
+	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entry: b.Entry.ID, Chunks: b.flights,
+		Written: b.Entry.Items}
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
-	} else {
-		r.Written = b.Entry.Items
 	}
 	w.post(q.End, r)
 }

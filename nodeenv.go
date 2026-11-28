@@ -135,6 +135,11 @@ func (e nodeChunkEnv[P]) ClosePromises(g GroupID, i uint32) {
 	e.n.promises.Close(g, i)
 	e.n.offers.Close(g, i)
 	e.n.lastResorts.Forget(g, i)
+	if len(e.n.queued) > 0 { // and the asks still queued: their write opens no promise
+		for _, p := range e.n.links {
+			delete(e.n.queued, askKey[P]{chunkKey{g, i}, p})
+		}
+	}
 }
 func (e nodeChunkEnv[P]) Tie(p P, c Chunk) {
 	e.n.count(nrTieWait)
@@ -281,7 +286,7 @@ func (e nodeOfferEnv[P]) Gated(g GroupID, _ uint32) bool     { return !e.n.authe
 func (e nodeOfferEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
 func (e nodeOfferEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeOfferEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
-	return e.n.promises.Promised(p, g, i)
+	return e.n.outstanding(p, g, i)
 }
 func (e nodeOfferEnv[P]) Intn(k int) int { return e.n.draws.OfferDraw(k) }
 func (e nodeOfferEnv[P]) OverLimits(p P) bool {
@@ -295,7 +300,8 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 
 // nodeRetryEnv is retry_offer's RetryEnv, and the last resort's LastResortEnv: the ties, the park and
 // a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
-// the ordered list). The pull stops as the group machine stops it. Its queue takes every ask.
+// the ordered list). The pull stops as the group machine stops it. An ask counts as made only if the
+// writer queued it.
 type nodeRetryEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
@@ -306,7 +312,7 @@ func (e nodeRetryEnv[P]) Announcers(g GroupID, i uint32) []P {
 func (e nodeRetryEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
 func (e nodeRetryEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
-	return e.n.promises.Promised(p, g, i)
+	return e.n.outstanding(p, g, i)
 }
 func (e nodeRetryEnv[P]) StopPull(g GroupID) bool {
 	s := e.n.m.Lookup(g)
@@ -321,8 +327,7 @@ func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
 	e.n.after(TimerLastResort, d, func() { e.n.askParked(g, i) })
 }
 func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
-	e.Ask(p, g, i)
-	return true
+	return e.n.want(p, g, i)
 }
 
 // nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible
