@@ -136,6 +136,9 @@ const (
 	// without its gate's opening: its group expired, or its slot left the live window. The host
 	// forgets what it kept with it.
 	EventKeptDropped
+	// EventExpired is Group expired (Expire), by the host's word, its holding's age or the live
+	// window: what the host keeps of the group's asks goes with it.
+	EventExpired
 )
 
 // NodeEvent is one notification from the node.

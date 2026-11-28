@@ -429,7 +429,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	for _, gs := range n.pushed {
 		delete(gs, g) // its pushes queued go unwritten
 	}
-	DropGroup(nodeDropEnv{n.w}, &n.history, &n.pace, g)
+	DropGroup(nodeDropEnv{w: n.w, expiry: true}, &n.history, &n.pace, g)
 	n.offers.ForgetGroup(g)
 	for p, byGroup := range n.lastOffer {
 		delete(byGroup, g)
@@ -455,6 +455,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.met, g)
 	n.endValidations(g)
 	n.forgetProbe(g)
+	n.host.Event(NodeEvent{Kind: EventExpired, Group: g})
 }
 
 // forgetIDs drops the node's record of g's ids at g's expiry (seacast-lite.md §8.1: own chunks and

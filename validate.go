@@ -236,7 +236,7 @@ func (n *Node[P]) releaseDues(c Chunk) {
 		}
 		delete(n.heldDues, k)
 		for _, d := range ds {
-			n.promises.Due(x.Group, x.Index, d.p, d.at, d.due, n.cfg.ParkTTL)
+			n.due(x.Group, x.Index, d.p, d.at, d.due)
 		}
 	}
 }

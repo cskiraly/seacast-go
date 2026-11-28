@@ -22,14 +22,15 @@ type PeerState[P cmp.Ordered] struct {
 
 // PeerGone is p's connection closing: what p told the node of its holdings and what the node pushed
 // it, p's offers, tries and places in the last resort's counts, its open promises (its parks kept),
-// its IHAVE counts for the heartbeat, and its ties and slots.
-func PeerGone[P cmp.Ordered](s PeerState[P], p P) {
+// its IHAVE counts for the heartbeat, and its ties and slots. It returns how many promises it closed.
+func PeerGone[P cmp.Ordered](s PeerState[P], p P) int {
 	s.Holdings.Forget(p)
 	s.Pushes.Forget(p)
 	s.Offers.Forget(p)
 	s.Asks.ForgetPeer(p)
 	s.LastResorts.ForgetPeer(p)
-	s.Promises.ForgetPeer(p)
+	closed := s.Promises.ForgetPeer(p)
 	s.IHave.Forget(p)
 	s.Ties.Forget(p)
+	return closed
 }

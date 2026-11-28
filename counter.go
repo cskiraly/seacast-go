@@ -79,4 +79,29 @@ var counterNames = [nrRules]string{
 	nrFuture:           "Future",
 	nrHeldBackRetried:  "HeldBackRetried",
 	nrStopPullDeclined: "StopPullDeclined",
+	// The promises and the park: a promise opened at an ask's write, one broken at its due, and the
+	// peer it parked when it was not parked for the group already.
+	nrPromiseOpened: "PromiseOpened",
+	nrPromiseBroken: "PromiseBroken",
+	nrParked:        "Parked",
+	// The last resort: a timer armed, one that found every candidate's ask outstanding and waits
+	// again, an ask it tried (before the queue takes it), and one the queue took to a parked peer.
+	nrLastResortArmed:    "LastResortArmed",
+	nrLastResortDeferred: "LastResortDeferred",
+	nrLastResortAsk:      "LastResortAsk",
+	nrParkedAsked:        "ParkedAsked",
+	// An ask of a retry or a last resort to a peer past the chunk's ordered list (known from the
+	// group's offers only), and a retry's ask.
+	nrBeyondList: "BeyondList",
+	nrOfferRetry: "OfferRetry",
+	// A promise closed with its connection.
+	nrPromiseClosedWithConn: "PromiseClosedWithConn",
+	// The writer's (WriterConfig.Counted): a push no longer counted (refused, evicted or projected
+	// away), an index owed as an offer, a chunk's answer owed, an owed index a write carried, and an
+	// entry an expiry changed in a queue.
+	nrUnpushed:       "Unpushed",
+	nrOfferOwed:      "OfferOwed",
+	nrAnswerOwed:     "AnswerOwed",
+	nrOwedSent:       "OwedSent",
+	nrExpiredDiscard: "ExpiredDiscard",
 }

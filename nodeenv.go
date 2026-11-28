@@ -72,7 +72,7 @@ func (e nodeEnv[P]) DropGroup(g GroupID) {
 	for _, gs := range e.n.pushed {
 		delete(gs, g) // and its pushes queued
 	}
-	DropGroup(nodeDropEnv{e.n.w}, &e.n.history, &e.n.pace, g)
+	DropGroup(nodeDropEnv{w: e.n.w}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(g GroupID, op uint64) (int, bool) { return e.n.startDecode(g, op) }
 func (e nodeEnv[P]) JudgeProbe(g GroupID)                         { e.n.judgeProbe(g) }
@@ -103,10 +103,18 @@ func (e nodeEnv[P]) SettleByClaims(g GroupID) bool {
 }
 
 // nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic, for a group that
-// expired or whose decode failed.
-type nodeDropEnv struct{ w *Writer }
+// expired or whose decode failed. An expiry's discards are counted.
+type nodeDropEnv struct {
+	w      *Writer
+	expiry bool
+}
 
-func (e nodeDropEnv) DiscardQueued(g GroupID) { e.w.discardQueued(g) }
+func (e nodeDropEnv) DiscardQueued(g GroupID) {
+	n := e.w.discardQueued(g)
+	if e.expiry {
+		e.w.count(nrExpiredDiscard, n)
+	}
+}
 
 // nodeChunkEnv is on_chunk's ChunkEnv. Level 1 is the type's, and a chunk whose gate is closed is
 // deferred in the node's Pending, its sender tied through its Ties. A chunk fills each group its
@@ -393,7 +401,7 @@ func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
 	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
 }
 func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
-	RetryOffer(nodeRetryEnv[P]{e.n}, e.n.asks, g, i, e.n.now, e.n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{n: e.n}, e.n.asks, g, i, e.n.now, e.n.cfg.Window)
 }
 
 // nodeHoldEnv is on_holding's HoldingEnv: a holding lives HaveTTL heartbeats, and there is no window
@@ -498,8 +506,11 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 // nodeRetryEnv is retry_offer's RetryEnv, and the last resort's LastResortEnv: the ties, the park and
 // a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
 // the ordered list). The pull stops as the group machine stops it. An ask counts as made only if the
-// writer queued it.
-type nodeRetryEnv[P cmp.Ordered] struct{ n *Node[P] }
+// writer queued it. parked is the last resort's ask_parked: its wait for a candidate is counted.
+type nodeRetryEnv[P cmp.Ordered] struct {
+	n      *Node[P]
+	parked bool
+}
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
 func (e nodeRetryEnv[P]) Expired(g GroupID) bool        { return e.n.isExpired(g) }
@@ -527,13 +538,33 @@ func (n *Node[P]) stopPull(g GroupID) bool {
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
 	e.n.after(TimerRetry, e.n.cfg.Window+e.n.cfg.RetrySlack, func() { e.n.retry(g, i) })
 }
-func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32)   { e.n.want(p, g, i) }
+func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {
+	e.n.count(nrOfferRetry)
+	e.countBeyond(p, g, i)
+	e.n.want(p, g, i)
+}
 func (e nodeRetryEnv[P]) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
 func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
+	if e.parked {
+		e.n.count(nrLastResortDeferred)
+	}
 	e.n.after(TimerLastResort, d, func() { e.n.askParked(g, i) })
 }
 func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
-	return e.n.want(p, g, i)
+	e.n.count(nrLastResortAsk)
+	e.countBeyond(p, g, i)
+	ok := e.n.want(p, g, i)
+	if ok && e.Parked(p, g) {
+		e.n.count(nrParkedAsked)
+	}
+	return ok
+}
+
+// countBeyond counts an ask of chunk i of g to p, a peer past the chunk's ordered list.
+func (e nodeRetryEnv[P]) countBeyond(p P, g GroupID, i uint32) {
+	if !slices.Contains(e.n.offers.List(g, i), p) {
+		e.n.count(nrBeyondList)
+	}
 }
 
 // nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible

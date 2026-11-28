@@ -207,7 +207,7 @@ func TestNodeLastResortFullQueue(t *testing.T) {
 	q.Push(Entry{ID: 100, Lane: LaneNormal, Items: []EntryItem{filler(100)}})
 	r := newNodeRig(t, askRigCfg(), func() Queue { return q }, "B")
 	r.n.Known(r.now, g)
-	env := nodeRetryEnv[string]{r.n}
+	env := nodeRetryEnv[string]{n: r.n}
 	if env.Enqueue("B", g, 0) {
 		t.Fatal("an ask the full queue refused counted as queued")
 	}

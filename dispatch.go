@@ -69,11 +69,15 @@ type AskLoss interface {
 
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
 // hold before its write [c8]; Rarest chooses the rarest chunk first [c9]; Project drops a push the
-// peer reaches its threshold without [c12], with FanIn and Need (the group's threshold).
+// peer reaches its threshold without [c12], with FanIn and Need (the group's threshold). Counted,
+// when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed, OwedSent,
+// ExpiredDiscard) once per count; it is called on any goroutine, under the writer's locks, and must
+// only count.
 type WriterConfig struct {
 	Cancel, Rarest, Project bool
 	FanIn                   int
 	Need                    func(GroupID) int
+	Counted                 func(Counter)
 }
 
 // NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
@@ -893,6 +897,7 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 				return RecoverNone
 			}
 			we.owedAnswers = append(we.owedAnswers, it)
+			w.count(nrAnswerOwed, 1)
 			return RecoverOwedAnswer
 		case it.Marks&MarkPush != 0:
 			if w.pushQueued(we, m.Group, m.Index) {
@@ -906,7 +911,14 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 		return RecoverOwedRelation
 	case Have:
 		if m.Offer && w.live(m.Group) {
+			owed := 0
+			for _, i := range m.Bits.Indices() {
+				if !we.pushed.has(m.Group, i) {
+					owed++ // what the peer was pushed is not owed (OwedOffer at the write)
+				}
+			}
 			we.owed.or(m.Group, m.Bits.Bytes(), nil)
+			w.count(nrOfferOwed, owed)
 			return RecoverOwedOffer
 		}
 		return RecoverNone
@@ -942,11 +954,23 @@ func (w *Writer) pushQueued(we *writerEnd, g GroupID, i uint32) bool {
 // push's marks say the peer is one to offer it to and g is live (seacast.md §5.2's unpush).
 func (w *Writer) unpush(we *writerEnd, marks ChunkMarks, g GroupID, i uint32) Recovery {
 	we.pushed.clear(g, i)
+	w.count(nrUnpushed, 1)
 	if marks&MarkOweOffer == 0 || !w.live(g) {
 		return RecoverUnpushed
 	}
 	we.owed.set(g, i)
+	w.count(nrOfferOwed, 1)
 	return RecoverOwedOffer
+}
+
+// count is n counts of c, with Counted.
+func (w *Writer) count(c Counter, n int) {
+	if w.cfg.Counted == nil {
+		return
+	}
+	for range n {
+		w.cfg.Counted(c)
+	}
 }
 
 // recoverEvicted applies the recovery of a refusal to an entry a queue removed to make room, and
@@ -1753,8 +1777,9 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 		}
 		b := OwedOffer(we.owed[g], we.pushed[g], has[g], carry)
 		delete(we.owed, g)
-		if b.Count() > 0 {
+		if k := b.Count(); k > 0 {
 			e.Items = append(e.Items, EntryItem{Msg: Have{Group: g, Bits: b, Offer: true}})
+			w.count(nrOwedSent, k)
 		}
 	}
 	// The queue's loss takes its asks now, after the owed work joined (rpc_queue's finishPopLocked):

@@ -128,7 +128,7 @@ func TestOfferTTL(t *testing.T) {
 	}
 	r.now = r.now.Add(5 * time.Second)
 	r.n.now = r.now // as a node call at 30 s sets it
-	if got := (nodeRetryEnv[string]{r.n}).Announcers(g, 0); slices.Contains(got, "B") || !slices.Contains(got, "C") {
+	if got := (nodeRetryEnv[string]{n: r.n}).Announcers(g, 0); slices.Contains(got, "B") || !slices.Contains(got, "C") {
 		t.Errorf("announcers at 30 s %q, want C and not B", got)
 	}
 	rules := map[nodeRule]int{}

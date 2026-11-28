@@ -219,6 +219,21 @@ const (
 	nrFuture
 	nrHeldBackRetried
 	nrStopPullDeclined
+	nrPromiseOpened
+	nrPromiseBroken
+	nrParked
+	nrLastResortArmed
+	nrLastResortDeferred
+	nrLastResortAsk
+	nrParkedAsked
+	nrBeyondList
+	nrOfferRetry
+	nrPromiseClosedWithConn
+	nrUnpushed
+	nrOfferOwed
+	nrAnswerOwed
+	nrOwedSent
+	nrExpiredDiscard
 	nrRules
 )
 
@@ -310,8 +325,11 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	if !ok {
 		return
 	}
-	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: n.offers, Asks: n.asks,
+	closed := PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: n.offers, Asks: n.asks,
 		LastResorts: n.lastResorts, Promises: n.promises, IHave: n.ihave, Ties: n.ties}, p)
+	for range closed {
+		n.count(nrPromiseClosedWithConn)
+	}
 	delete(n.lastOffer, p)
 	n.probesClose(p)
 	n.claimantClose(p)
@@ -842,6 +860,7 @@ func (n *Node[P]) askWritten(p P, a AskItem, at time.Time, open bool) {
 	}
 	g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
 	if n.promises.Open(g, i, p, at) {
+		n.count(nrPromiseOpened)
 		n.after(TimerPromise, max(0, n.cfg.Promise-n.now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 	}
 }
@@ -1327,13 +1346,25 @@ func (n *Node[P]) promiseDue(g GroupID, i uint32, p P, at time.Time) {
 	if n.holdDue(g, i, p, at) {
 		return
 	}
-	n.promises.Due(g, i, p, at, n.now, n.cfg.ParkTTL)
+	n.due(g, i, p, at, n.now)
+}
+
+// due is Promises.Due of p's promise of chunk i of g, opened at at, at now: a broken promise is
+// counted, and so is the park when p was not parked for g already.
+func (n *Node[P]) due(g GroupID, i uint32, p P, at, now time.Time) {
+	was := n.promises.Parked(p, g, now)
+	if n.promises.Due(g, i, p, at, now, n.cfg.ParkTTL) {
+		n.count(nrPromiseBroken)
+		if !was {
+			n.count(nrParked)
+		}
+	}
 }
 
 // retry is the retry's timer: RetryOffer for chunk i of g.
 func (n *Node[P]) retry(g GroupID, i uint32) {
 	n.count(nrRetry)
-	RetryOffer(nodeRetryEnv[P]{n}, n.asks, g, i, n.now, n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{n: n}, n.asks, g, i, n.now, n.cfg.Window)
 }
 
 // retryHeld is the retry of chunk i of g, held back by the IHAVE limits, at the heartbeat.
@@ -1346,15 +1377,15 @@ func (n *Node[P]) retryHeld(g GroupID, i uint32) {
 // whose timer runs askParked; otherwise nothing.
 func (n *Node[P]) lastResort(g GroupID, i uint32) {
 	n.count(nrLastResort)
-	if n.cfg.LastResort {
-		n.lastResorts.Arm(nodeRetryEnv[P]{n}, g, i, n.cfg.Promise)
+	if n.cfg.LastResort && n.lastResorts.Arm(nodeRetryEnv[P]{n: n}, g, i, n.cfg.Promise) {
+		n.count(nrLastResortArmed)
 	}
 }
 
 // askParked is the last resort's timer: AskParked for chunk i of g.
 func (n *Node[P]) askParked(g GroupID, i uint32) {
 	n.count(nrAskParked)
-	n.lastResorts.AskParked(nodeRetryEnv[P]{n}, n.asks, g, i, n.now, n.cfg.Window, n.cfg.RetrySlack)
+	n.lastResorts.AskParked(nodeRetryEnv[P]{n: n, parked: true}, n.asks, g, i, n.now, n.cfg.Window, n.cfg.RetrySlack)
 }
 
 // holdBack keeps the ask of chunk i of g for the node's next heartbeat, armed now if it isn't.

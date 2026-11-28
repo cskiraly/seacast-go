@@ -502,6 +502,7 @@ func TestNodeValidatorPromiseWaitsForVerdict(t *testing.T) {
 	for _, reject := range []bool{false, true} {
 		r, h := newValRig(t, cfg, "B")
 		r.reject = func(Chunk) bool { return reject }
+		rules := countRules(r)
 		ask(r)
 		due := r.now.Add(10 * time.Millisecond)
 		r.advance(20 * time.Millisecond)
@@ -510,6 +511,9 @@ func TestNodeValidatorPromiseWaitsForVerdict(t *testing.T) {
 		if reject && (!parked || !until.Equal(due.Add(cfg.ParkTTL))) {
 			t.Errorf("a reject after the due: B parked %v until +%v, want parked until +%v", parked,
 				until.Sub(due), cfg.ParkTTL)
+		}
+		if broken := map[bool]int{false: 0, true: 1}[reject]; rules[nrPromiseBroken] != broken || rules[nrParked] != broken {
+			t.Errorf("reject %v: broken promises %d, parks %d; want %d each", reject, rules[nrPromiseBroken], rules[nrParked], broken)
 		}
 		if !reject && (parked || !r.n.mine.Held(g, 1)) {
 			t.Errorf("an accept after the due: B parked %v, chunk 1 held %v; want false, true", parked,

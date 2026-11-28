@@ -137,11 +137,11 @@ func TestAnnouncerRank(t *testing.T) {
 		r.n.offers.Add(p, g, 0)
 	}
 	delete(r.n.offers.lists, chunkKey{g, 0})
-	if got := (nodeRetryEnv[string]{r.n}).Announcers(g, 0); !slices.Equal(got, []string{"D", "C", "B"}) {
+	if got := (nodeRetryEnv[string]{n: r.n}).Announcers(g, 0); !slices.Equal(got, []string{"D", "C", "B"}) {
 		t.Errorf("announcers without a rank %q, want [D C B]", got)
 	}
 	r.n.draws = rankDraws{Draws: r.n.draws, rank: map[string]uint64{"B": 2, "C": 3, "D": 1}}
-	if got := (nodeRetryEnv[string]{r.n}).Announcers(g, 0); !slices.Equal(got, []string{"C", "B", "D"}) {
+	if got := (nodeRetryEnv[string]{n: r.n}).Announcers(g, 0); !slices.Equal(got, []string{"C", "B", "D"}) {
 		t.Errorf("announcers by rank %q, want [C B D]", got)
 	}
 }
