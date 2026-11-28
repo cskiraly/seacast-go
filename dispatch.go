@@ -42,6 +42,7 @@ type Writer struct {
 // writerHooks are the tests' view of what the writer discards with no queue to put it on.
 type writerHooks struct {
 	discarded func(end End, e Entry)
+	idle      func(q QueueRef) // Dispatch found nothing to write and is about to wait
 }
 
 // FragmentPusher is an optional Queue that splits a logical entry into its physical fragments
@@ -309,8 +310,9 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 		return w.discard(end, e, out)
 	}
 	if fp, ok := we.q.(FragmentPusher); ok {
+		ref := we.ref
 		we.mu.Unlock()
-		return w.pushParts(we, fp, e, out)
+		return w.pushParts(we, ref, fp, e, out)
 	}
 	chunks := 0
 	for _, it := range e.Items {
@@ -347,9 +349,11 @@ func (w *Writer) discard(end End, e Entry, out Admitted) Admitted {
 	return out
 }
 
-// pushParts is Enqueue through a queue that splits e itself. Each fragment it puts is numbered in
-// turn and pushed under the peer lock; a queue detached meanwhile discards the fragment.
-func (w *Writer) pushParts(we *writerEnd, fp FragmentPusher, e Entry, out Admitted) Admitted {
+// pushParts is Enqueue through a queue that splits e itself, ref's. Each fragment it puts is
+// numbered in turn and pushed under the peer lock. Once ref is no longer attached, its queue
+// detached or replaced, a fragment is discarded for want of its queue: it never goes to a queue
+// that did not split it.
+func (w *Writer) pushParts(we *writerEnd, ref QueueRef, fp FragmentPusher, e Entry, out Admitted) Admitted {
 	var frag FragmentID
 	put := func(f Entry) Admitted {
 		frag++
@@ -359,7 +363,7 @@ func (w *Writer) pushParts(we *writerEnd, fp FragmentPusher, e Entry, out Admitt
 			rec[j].Item = it.ID
 		}
 		we.mu.Lock()
-		if we.q == nil {
+		if we.ref != ref || we.q == nil {
 			we.mu.Unlock()
 			return w.discard(we.end, f, Admitted{Items: rec})
 		}
@@ -398,12 +402,12 @@ func (w *Writer) discardEntry(end End, e Entry) {
 
 // pushPartsOne is a node's send through a queue that splits its own fragments: the receipt of the
 // entry's first item.
-func (w *Writer) pushPartsOne(we *writerEnd, fp FragmentPusher, e Entry) ItemReceipt {
+func (w *Writer) pushPartsOne(we *writerEnd, ref QueueRef, fp FragmentPusher, e Entry) ItemReceipt {
 	out := Admitted{Items: make([]ItemReceipt, len(e.Items))}
 	for k, it := range e.Items {
 		out.Items[k].Item = it.ID
 	}
-	return w.pushParts(we, fp, e, out).Items[0]
+	return w.pushParts(we, ref, fp, e, out).Items[0]
 }
 
 // whole says whether a reply to end goes to Enqueue as one logical entry: its queue splits its own
@@ -442,8 +446,9 @@ func (w *Writer) enqueueOne(end End, id EntryID, lane Lane, it EntryItem) ItemRe
 		return rec[0]
 	}
 	if fp, ok := we.q.(FragmentPusher); ok {
+		ref := we.ref
 		we.mu.Unlock()
-		return w.pushPartsOne(we, fp, Entry{ID: id, Lane: lane, Items: []EntryItem{it}})
+		return w.pushPartsOne(we, ref, fp, Entry{ID: id, Lane: lane, Items: []EntryItem{it}})
 	}
 	w.pushFragment(we, Entry{ID: id, Fragment: 1, Lane: lane, Items: []EntryItem{it}}, nil, rec[:])
 	reports := w.takeEvicted(we)
@@ -479,8 +484,9 @@ func (w *Writer) enqueueEntry(end End, e Entry) {
 		return
 	}
 	if fp, ok := we.q.(FragmentPusher); ok {
+		ref := we.ref
 		we.mu.Unlock()
-		w.pushPartsOne(we, fp, e)
+		w.pushPartsOne(we, ref, fp, e)
 		return
 	}
 	e.Fragment = 1
@@ -731,18 +737,33 @@ func (r Report) WrittenAsks(f func(AskItem)) {
 // and an owed answer queued first while there is room, the urgent lane, owed offers on their own
 // when the normal lane is empty, then the normal entry chosen (§4.12) with its room taken, filtered.
 // Owed offers ride on what leaves. It waits for work or room until ctx ends.
+//
+// The dispatchers of an end's queues, old and new, wait for the same wake. One whose queue was
+// replaced may take the wake meant for the queue now attached: it passes the wake on as it leaves.
 func (w *Writer) Dispatch(ctx context.Context, q QueueRef) (Batch, error) {
+	var woke *writerEnd // the end whose wake this dispatch took last
 	for {
 		b, state, err := w.next(q)
-		if err != nil || state == dispatchReady {
+		if err != nil {
+			if woke != nil && errors.Is(err, ErrStaleQueue) {
+				woke.signal()
+			}
 			return b, err
+		}
+		if state == dispatchReady {
+			return b, nil
+		}
+		if w.hooks.idle != nil {
+			w.hooks.idle(q)
 		}
 		we := w.endOf(q)
 		if we == nil {
 			return Batch{}, ErrStaleQueue
 		}
+		woke = nil
 		select {
 		case <-we.wake:
+			woke = we
 		case <-ctx.Done():
 			return Batch{}, ctx.Err()
 		}
@@ -1006,6 +1027,9 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 		ch, _ := e.Items[c].chunk()
 		carried, carriedIdx, hasChunk = ch.Group, ch.Index, true
 	}
+	// The entry's array may be shared, as a fragment's whose tail the queue still holds: the
+	// offers go into an array of the batch's own.
+	e.Items = slices.Clip(e.Items)
 	w.mu.Lock()
 	has := w.peerHas[we.end]
 	for _, g := range gs {
