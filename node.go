@@ -92,6 +92,11 @@ type Node[P cmp.Ordered] struct {
 	released bool
 	// open is the groups known: open from the start (Known).
 	open map[GroupID]bool
+	// expired is the groups past their active lifetime (their tombstones), and lives the lifetimes
+	// each group has ended: an Attempt's GroupToken. op numbers the host's arrivals (Admit).
+	expired map[GroupID]bool
+	lives   map[GroupID]uint64
+	op      uint64
 	// now is the time of the event the node is in.
 	now time.Time
 	// hooks are a test's views into the node's work.
@@ -136,6 +141,12 @@ const (
 	nrPace
 	nrServe
 	nrServeStore
+	nrExpiredDropped
+	nrDupAcked
+	nrDupUnacked
+	nrRejected
+	nrIgnored
+	nrDelivered
 	nrRules
 )
 
@@ -655,8 +666,12 @@ func (n *Node[P]) send(p P, m Message, marks ChunkMarks) ItemReceipt {
 	case Join:
 		lane = LaneUrgent
 	}
+	end, up := n.ends[p]
+	if !up { // no link to p, as after a verdict that came once it left: nothing is sent
+		return ItemReceipt{QueueResult: QueueResult{Fate: Discarded, Cause: CauseMissingQueue}}
+	}
 	it := EntryItem{ID: n.item(), Msg: m, Marks: marks}
-	rec := n.w.enqueueOne(n.ends[p], n.entry(), lane, it)
+	rec := n.w.enqueueOne(end, n.entry(), lane, it)
 	if n.hooks.sent != nil {
 		n.hooks.sent(p, nil)
 	}
