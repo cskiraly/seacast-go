@@ -608,6 +608,28 @@ func (n *Node[P]) withBeyond(g GroupID, targets [][]P, sends []SourceSend[P]) ([
 	return targets, CopyOrder(targets)
 }
 
+// sourceMarks is the marks of the source's push of each send of g: a push, own with OwnFirst, and
+// owed as an offer when the queue refuses it if the peer is in the chunk's source_pool (seacast.md
+// §4.7's unpush), as it stands at the send.
+func (n *Node[P]) sourceMarks(g GroupID) func(SourceSend[P]) ChunkMarks {
+	base := MarkPush
+	if n.cfg.OwnFirst {
+		base |= MarkOwn
+	}
+	pools := map[uint32][]P{}
+	return func(s SourceSend[P]) ChunkMarks {
+		pool, ok := pools[s.Index]
+		if !ok {
+			pool = n.sourcePool(g, s.Index)
+			pools[s.Index] = pool
+		}
+		if slices.Contains(pool, s.Peer) {
+			return base | MarkOweOffer
+		}
+		return base
+	}
+}
+
 // publish is Publish with the choice of whom each chunk goes to, the rule that counts its pushes and
 // the scheduler, if any. It answers the peers that at least one entry was admitted to.
 func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceSend[P]), r nodeRule, sched BatchScheduler) int {
@@ -636,16 +658,13 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		}
 		n.sendHolding(g, to)
 	}
-	marks := MarkPush | MarkOweOffer
-	if n.cfg.OwnFirst {
-		marks |= MarkOwn
-	}
+	marks := n.sourceMarks(g)
 	if sched != nil {
 		for _, s := range sends {
 			n.count(r)
 			if end, up := n.ends[s.Peer]; up {
 				c := chunks[s.Index]
-				it := EntryItem{ID: n.item(), Msg: c, Marks: marks}
+				it := EntryItem{ID: n.item(), Msg: c, Marks: marks(s)}
 				sched.Add(end, n.host.ChunkID(c), Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{it}})
 			}
 		}
@@ -661,7 +680,7 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 			}
 		}
 		n.count(r)
-		if n.pushMarked(s.Peer, chunks[s.Index], marks) && !slices.Contains(admitted, s.Peer) {
+		if n.pushMarked(s.Peer, chunks[s.Index], marks(s)) && !slices.Contains(admitted, s.Peer) {
 			admitted = append(admitted, s.Peer)
 		}
 	}

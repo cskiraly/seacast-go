@@ -18,8 +18,8 @@ type Mesh[P cmp.Ordered] interface {
 	// holding of g goes to. On gossipsub's wires, the mesh of g's topic.
 	Scope(g GroupID) []P
 	// Pool is the peers the node may push chunk q.Index of q.Group to, in the host's order: the
-	// source's source_pool where q.Source, the repair targets where q.Repair, else the push
-	// relation's out-pushees.
+	// source's pool where q.Source, the source_pool its offers go to where q.Offer as well, the
+	// repair targets where q.Repair, else the push relation's out-pushees.
 	Pool(q PushQuery) []P
 	// Eligible is the peers the node's gossip of type t may go to: linked, joined and outside the
 	// relations.
@@ -34,6 +34,10 @@ type PushQuery struct {
 	Source bool
 	// Repair: the peers the node may push its rebuilt chunks of Group to (push_rebuilt's REPAIR_TO).
 	Repair bool
+	// Offer, with Source: the source_pool (seacast.md §4.7) that the source offers chunk Index to at
+	// its acknowledgement, and whose peers a push the queue refuses owes the offer to. A host whose
+	// source pushes and offers to the same peers answers it as Source alone.
+	Offer bool
 }
 
 // MeshBeyond is an optional part of a Mesh: the peers pushed chunk q.Index of q.Group beyond the
@@ -148,4 +152,12 @@ func (n *Node[P]) pool(g GroupID, i uint32, source bool, fallback []P) []P {
 		return n.mesh.Pool(PushQuery{Group: g, Index: i, Source: source})
 	}
 	return fallback
+}
+
+// sourcePool is the source_pool for chunk i of g: the host's on a host mesh, else every link.
+func (n *Node[P]) sourcePool(g GroupID, i uint32) []P {
+	if n.mesh != nil {
+		return n.mesh.Pool(PushQuery{Group: g, Index: i, Source: true, Offer: true})
+	}
+	return n.links
 }

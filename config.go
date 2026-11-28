@@ -183,6 +183,13 @@ type Draws[P cmp.Ordered] interface {
 	RelationSample(ps []P, k int) []P
 }
 
+// AnnouncerRanker is an optional part of Draws: the rank of p as an announcer of chunk i of g, which
+// orders the announcers past the chunk's ordered list (announcers); larger is tried first. Without it
+// every peer ranks alike, and the order is the peers'.
+type AnnouncerRanker[P cmp.Ordered] interface {
+	AnnouncerRank(g GroupID, i uint32, p P) uint64
+}
+
 // TimerKind names what a node's timer is for.
 type TimerKind string
 

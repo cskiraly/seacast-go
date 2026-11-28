@@ -235,7 +235,7 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 	for _, p := range n.beyond(PushQuery{Group: g, Index: i}) {
 		if p != from && !slices.Contains(push, p) {
 			n.count(nrForwardBeyond)
-			n.push(p, c)
+			n.pushMarked(p, c, MarkPush) // outside the relation: a refusal owes no offer
 		}
 	}
 	var one Bits
@@ -413,7 +413,7 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	if o == nil {
 		return
 	}
-	offer, newly := o.Ack(i, n.pool(g, i, true, n.links))
+	offer, newly := o.Ack(i, n.sourcePool(g, i))
 	if !newly {
 		return
 	}
@@ -501,7 +501,11 @@ type nodeRetryEnv[P cmp.Ordered] struct{ n *Node[P] }
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
 func (e nodeRetryEnv[P]) Expired(g GroupID) bool        { return e.n.isExpired(g) }
 func (e nodeRetryEnv[P]) Announcers(g GroupID, i uint32) []P {
-	return e.n.offers.Announcers(g, i, e.n.links, func(P) uint64 { return 0 })
+	rank := func(P) uint64 { return 0 }
+	if r, ok := e.n.draws.(AnnouncerRanker[P]); ok {
+		rank = func(p P) uint64 { return r.AnnouncerRank(g, i, p) }
+	}
+	return e.n.offers.Announcers(g, i, e.n.links, rank)
 }
 func (e nodeRetryEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
