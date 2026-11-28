@@ -545,13 +545,27 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 // files a copy that waits, and its sender's tie, under the group's key (nodeTieEnv), as the
 // gossipsub binding does, where seacast-lite.md files them under the block's root: so root is the
 // committed group's key. The copies Frame kept resume level 1 at once; those of the host's pipeline
-// come back to the host (GateWork).
+// come back to the host (GateWork). A group whose header's opening is still in progress (it waits
+// for the host's FinishGate or for verdicts) is that opening's: on_header_validated runs at once in
+// the spec, so the installation finds its ties released already, and here leaves them to it.
 func (n *Node[P]) BlockInstalled(now time.Time, root [32]byte, committed GroupID) GateWork[P] {
 	n.now = now
 	n.count(nrGate)
 	commits := func(g GroupID) bool { return g == committed }
 	delete(n.met, committed)
-	return n.openGate(root, commits, func(GroupID) bool { return true }, []GroupID{committed})
+	gate := func(g GroupID) bool { return !n.headerOpening(root, g) }
+	return n.openGate(root, commits, gate, []GroupID{committed}, true)
+}
+
+// headerOpening says whether a header's opening of root still in progress releases g: one of
+// HeaderValidated or GroupKnown, not of an installation.
+func (n *Node[P]) headerOpening(root [32]byte, g GroupID) bool {
+	for _, o := range n.gates {
+		if !o.block && o.root == root && o.gate(g) {
+			return true
+		}
+	}
+	return false
 }
 
 // upkeep is the relations' upkeep for the payload at a heartbeat (§4.1's maintain_relations).

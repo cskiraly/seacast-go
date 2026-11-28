@@ -174,17 +174,18 @@ type gateOpening struct {
 	commits, gate func(GroupID) bool
 	groups        []GroupID
 	// host says the opening waits for the host's FinishGate, and order is the validator's jobs it
-	// waits for, in the order their copies came (validate.go).
-	host  bool
-	order []uint64
+	// waits for, in the order their copies came (validate.go). block says it is an installation's.
+	host, block bool
+	order       []uint64
 }
 
 // openGate opens root's gate for the groups gate selects, of which commits says which the root
 // commits: the copies kept for them leave the store in the order they came. Those Frame kept resume
 // level 1: at once, or on the host's Validator, whose verdicts the rest of the opening waits for.
 // Those of the host's pipeline go back to the host, and the rest of the opening waits for
-// FinishGate too. With nothing to wait for it runs now (ReleaseGate).
-func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, groups []GroupID) GateWork[P] {
+// FinishGate too. With nothing to wait for it runs now (ReleaseGate). block says the opening is an
+// installation's, which leaves a header's opening in progress its groups (headerOpening).
+func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, groups []GroupID, block bool) GateWork[P] {
 	env := nodeGateEnv[P]{nodeReleaseEnv[P]{n, commits}}
 	var work GateWork[P]
 	var id uint64 // the opening's number, once something waits for it
@@ -197,7 +198,7 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 			n.gates = map[uint64]gateOpening{}
 		}
 		id = n.gateSeq
-		n.gates[id] = gateOpening{root: root, commits: commits, gate: gate, groups: groups}
+		n.gates[id] = gateOpening{root: root, commits: commits, gate: gate, groups: groups, block: block}
 	}
 	for _, w := range n.pending.Resume(root, gate) {
 		a, ok := n.kept[w.ID]
@@ -242,7 +243,7 @@ func (n *Node[P]) HeaderValidated(now time.Time, root [32]byte) GateWork[P] {
 		n.dropBeyond(g)
 		delete(n.met, g)
 	}
-	return n.openGate(root, gate, gate, groups)
+	return n.openGate(root, gate, gate, groups, false)
 }
 
 // GroupKnown is g's shape known: its type learned g's index count and threshold, and answers them
@@ -260,7 +261,7 @@ func (n *Node[P]) GroupKnown(now time.Time, g GroupID) GateWork[P] {
 	delete(n.met, g)
 	n.count(nrGate)
 	gate := func(x GroupID) bool { return x == g && n.authenticable(x) }
-	return n.openGate(g.Key(), gate, gate, n.gateGroups(g.Key(), gate))
+	return n.openGate(g.Key(), gate, gate, n.gateGroups(g.Key(), gate), false)
 }
 
 // gateGroups is the groups whose ledger a gate's opening retries: those offered, and those tied

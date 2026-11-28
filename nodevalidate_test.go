@@ -321,3 +321,83 @@ func TestNodeValidatorGateWaitsForHost(t *testing.T) {
 		}
 	}
 }
+
+// TestNodeInstallLeavesHeaderTies: p, joined to the column type, sends two cells of column g while
+// g's header is unknown: chunk 0 is kept, and chunk 1, past p's reservation, only ties p. At the
+// header's validation chunk 0 resumes level 1, on the Validator or on the host's pipeline, and the
+// ties wait for it. The block's installation comes in between. It leaves g's ties to the header's
+// opening, which owns them: once chunk 0 is in, p's chunk 1 is an offer and the node asks p for it,
+// as with level 1 at once, where the header's opening ends before the installation begins.
+func TestNodeInstallLeavesHeaderTies(t *testing.T) {
+	cfg := askRigCfg()
+	cfg.Duty, cfg.ForkDigest, cfg.PendingPerPeer = DutyForward, [4]byte{1, 2, 3, 4}, 1
+	cfg.RelationParams = RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	root := [32]byte{1}
+	g := NewGroupID(TypeColumn, root, 0)
+	names := map[GroupID]string{g: "g"}
+	c0, c1 := cell(g, 0, nil), cell(g, 1, nil)
+	setup := func(r *nodeRig) {
+		r.n.cfg.Relations = true
+		r.count, r.types, r.gateShut = 4, []TypeID{TypeColumn}, true
+		r.frame("p", Join{ObjectType: TypeColumn, ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward,
+			Colours: 1})
+		r.drain("p", nil)
+	}
+	install := func(r *nodeRig) { r.n.BlockInstalled(r.now, root, NewGroupID(TypePayload, root, 0)) }
+
+	in := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p")
+	setup(in)
+	in.frame("p", c0, c1)
+	in.drain("p", names)
+	in.gateShut = false
+	in.n.FinishGate(in.now, in.n.HeaderValidated(in.now, root).Token)
+	install(in)
+	in.written()
+	want := in.drain("p", names)
+	if !slices.Contains(want, "ask:g/1") {
+		t.Fatalf("level 1 at once: written to p %q, want the ask of chunk 1", want)
+	}
+
+	r, h := newValRig(t, cfg, "p")
+	setup(r)
+	r.frame("p", c0, c1)
+	if !r.n.pending.Has(r.ChunkID(c0)) || !r.n.ties.Tied("p", g, 1) {
+		t.Fatalf("the Validator, before the header: chunk 0 kept %v, p tied for chunk 1 %v; want both",
+			r.n.pending.Has(r.ChunkID(c0)), r.n.ties.Tied("p", g, 1))
+	}
+	r.drain("p", names)
+	r.gateShut = false
+	r.n.FinishGate(r.now, r.n.HeaderValidated(r.now, root).Token)
+	install(r)
+	if !r.n.ties.Tied("p", g, 1) {
+		t.Error("the Validator: the installation took the tie the header's opening waits to release")
+	}
+	h.verdict(0)
+	if got := r.drain("p", names); !slices.Equal(got, want) {
+		t.Errorf("the Validator: written to p after the verdict %q, want %q, as at once", got, want)
+	}
+
+	hp := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p")
+	setup(hp)
+	if adm, _ := hp.n.Admit(hp.now, hp.n.ends["p"], c0, hp.ChunkID(c0)); adm != AdmitKept {
+		t.Fatalf("the host's pipeline: chunk 0 with the gate shut %v, want kept", adm)
+	}
+	hp.frame("p", c1)
+	hp.drain("p", names)
+	hp.gateShut = false
+	work := hp.n.HeaderValidated(hp.now, root)
+	install(hp)
+	if !hp.n.ties.Tied("p", g, 1) {
+		t.Error("the host's pipeline: the installation took the tie the header's opening waits to release")
+	}
+	for _, k := range work.Copies {
+		if hp.n.PreDeliver(hp.now, k.Attempt, k.Chunk) {
+			hp.n.Delivered(hp.now, k.Attempt, k.Chunk)
+		}
+	}
+	hp.n.FinishGate(hp.now, work.Token)
+	hp.written()
+	if got := hp.drain("p", names); !slices.Contains(got, "ask:g/1") {
+		t.Errorf("the host's pipeline: written to p after FinishGate %q, want the ask of chunk 1", got)
+	}
+}
