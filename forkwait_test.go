@@ -428,3 +428,30 @@ func TestForkTraceAskReissued(t *testing.T) {
 	promises("after the new ask's write")
 	ftCheck(t, "ask-reissued", r.rec)
 }
+
+// TestWriterHoldsOneGrant is a writer handed a grant while it holds one: the second goes back, and
+// the writer stays with its queue. A grant for a queue that left goes back, and hold says so.
+func TestWriterHoldsOneGrant(t *testing.T) {
+	h := newFTHose(2)
+	r := newFTRigRoom(t, Config{}, h, "B", 8)
+	w, ref := r.n.w, r.refs["B"]
+	we := w.ends[r.n.ends["B"]]
+	h.take()
+	h.take()
+	for range 2 {
+		if !w.hold(we, ref, ftHoseGrant{}) {
+			t.Fatal("hold gave up a current queue")
+		}
+	}
+	if got, want := h.note(), "hose 1 of 2 in flight, 0 waiting, 1 slots taken"; got != want {
+		t.Errorf("after two grants held: %s, want %s", got, want)
+	}
+	r.n.DetachQueue(r.now, ref)
+	h.take()
+	if w.hold(we, ref, ftHoseGrant{}) {
+		t.Error("hold kept a grant for a queue that left")
+	}
+	if got, want := h.note(), "hose 0 of 2 in flight, 0 waiting, 0 slots taken"; got != want {
+		t.Errorf("after the detach: %s, want %s", got, want)
+	}
+}
