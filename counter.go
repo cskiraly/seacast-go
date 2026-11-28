@@ -77,4 +77,6 @@ var counterNames = [nrRules]string{
 	nrForwardBeyond:    "ForwardBeyond",
 	nrSourceBeyond:     "SourceBeyond",
 	nrFuture:           "Future",
+	nrHeldBackRetried:  "HeldBackRetried",
+	nrStopPullDeclined: "StopPullDeclined",
 }

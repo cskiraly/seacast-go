@@ -217,6 +217,8 @@ const (
 	nrForwardBeyond
 	nrSourceBeyond
 	nrFuture
+	nrHeldBackRetried
+	nrStopPullDeclined
 	nrRules
 )
 
@@ -1334,6 +1336,12 @@ func (n *Node[P]) retry(g GroupID, i uint32) {
 	RetryOffer(nodeRetryEnv[P]{n}, n.asks, g, i, n.now, n.cfg.Window)
 }
 
+// retryHeld is the retry of chunk i of g, held back by the IHAVE limits, at the heartbeat.
+func (n *Node[P]) retryHeld(g GroupID, i uint32) {
+	n.count(nrHeldBackRetried)
+	n.retry(g, i)
+}
+
 // lastResort is last_resort for chunk i of g, from the retry or an offer: with LastResort, Arm,
 // whose timer runs askParked; otherwise nothing.
 func (n *Node[P]) lastResort(g GroupID, i uint32) {
@@ -1381,7 +1389,7 @@ func (n *Node[P]) armBeat() {
 func (n *Node[P]) heartbeat() {
 	n.count(nrHeartbeat)
 	n.beat = false
-	HeartbeatLimits(n.ihave, n.heldBack, n.retry)
+	HeartbeatLimits(n.ihave, n.heldBack, n.retryHeld)
 	if n.cfg.Gossip {
 		if n.cfg.PacedGossip {
 			PaceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,

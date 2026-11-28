@@ -471,6 +471,7 @@ func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool     { return true }
 func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
 func (e nodeOfferEnv[P]) Gated(g GroupID, i uint32) bool {
 	if e.n.stopPull(g) && !e.n.probeExempt(g, i) {
+		e.n.count(nrStopPullDeclined)
 		return true
 	}
 	if !e.n.authenticable(g) {

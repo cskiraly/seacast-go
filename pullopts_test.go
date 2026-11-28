@@ -222,3 +222,48 @@ func TestPaceSkipHeldNode(t *testing.T) {
 		}
 	}
 }
+
+// TestHeldBackRetriedCounted: over the ask limit (MaxIHaveLength 1) B's offer of chunks 0 and 1 is
+// asked for one and holds the other back; the next heartbeat's limits retry it, counted once as a
+// held-back retry and once as a retry.
+func TestHeldBackRetriedCounted(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	cfg.HostHeartbeat, cfg.IHaveLimits, cfg.MaxIHaveMessages, cfg.MaxIHaveLength = true, true, 10, 1
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B")
+	r.n.Known(r.now, g)
+	rules := map[nodeRule]int{}
+	r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+	if rules[nrHoldBack] != 1 || rules[nrHeldBackRetried] != 0 {
+		t.Fatalf("at the offer: held back %d, retried %d; want 1 and 0", rules[nrHoldBack], rules[nrHeldBackRetried])
+	}
+	r.n.Heartbeat(r.now, BeatLimits)
+	if rules[nrHeldBackRetried] != 1 || rules[nrRetry] != 1 {
+		t.Errorf("at the heartbeat: held-back retries %d, retries %d; want 1 and 1", rules[nrHeldBackRetried], rules[nrRetry])
+	}
+}
+
+// TestStopPullDeclinedCounted: the node holds chunk 0 of g, whose pull then stops; B's offer of chunk
+// 1 is declined by stop_pull, counted once, and not asked.
+func TestStopPullDeclinedCounted(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(64, nil) }, "B", "C")
+	r.n.Known(r.now, g)
+	r.frame("C", rigChunk(g, 0))
+	s := r.n.m.Lookup(g)
+	if s == nil {
+		t.Fatal("no group state after chunk 0")
+	}
+	s.StopPull = true
+	r.drain("B", nil)
+	rules := map[nodeRule]int{}
+	r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if rules[nrStopPullDeclined] != 1 {
+		t.Errorf("declined by stop_pull: %d, want 1", rules[nrStopPullDeclined])
+	}
+	if q := r.queued("B"); q != "" {
+		t.Errorf("queued to B after its offer: %q, want no ask", q)
+	}
+}

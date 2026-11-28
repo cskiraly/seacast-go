@@ -32,7 +32,7 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	switch phase {
 	case BeatLimits:
 		n.count(nrHeartbeat)
-		HeartbeatLimits(n.ihave, n.heldBack, n.retry)
+		HeartbeatLimits(n.ihave, n.heldBack, n.retryHeld)
 		n.dropStaleWaits()
 	case BeatAge:
 		n.age()
