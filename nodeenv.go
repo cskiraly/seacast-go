@@ -8,8 +8,8 @@ import (
 
 // The rules' environments over a Node: each reads the node's state, its config and its host's
 // authorities. What the node keeps no state for yet answers as a node that has none: no group
-// expires and every slot is live, every group is admitted and every index wanted, no type decodes,
-// and no probe or claim of a whole group is made.
+// expires and every slot is live, every group is admitted and every index wanted, and no probe or
+// claim of a whole group is made.
 
 func (n *Node[P]) env() nodeEnv[P]       { return nodeEnv[P]{n} }
 func (n *Node[P]) relEnv() nodeRelEnv[P] { return nodeRelEnv[P]{n} }
@@ -40,10 +40,18 @@ func (e nodeEnv[P]) Threshold(g GroupID) int {
 	}
 	return 0
 }
-func (e nodeEnv[P]) DecodeAtK(GroupID) bool                    { return false }
-func (e nodeEnv[P]) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
-func (e nodeEnv[P]) KnownAt(GroupID) (time.Time, bool)         { return time.Time{}, false }
-func (e nodeEnv[P]) Expired(g GroupID) bool                    { return e.n.expired[g] }
+func (e nodeEnv[P]) DecodeAtK(g GroupID) bool {
+	_, pol, ok := e.n.decoding(g)
+	return ok && pol.DecodeAtK(g)
+}
+func (e nodeEnv[P]) DecodeLater(g GroupID) (time.Duration, bool) {
+	if _, pol, ok := e.n.decoding(g); ok {
+		return pol.DecodeLater(g)
+	}
+	return 0, false
+}
+func (e nodeEnv[P]) KnownAt(GroupID) (time.Time, bool) { return time.Time{}, false }
+func (e nodeEnv[P]) Expired(g GroupID) bool            { return e.n.expired[g] }
 
 // DropQueuedAsks is stop_pull at the writers: g's asks still queued leave every queue, a probe's
 // excepted, and the node's records of them go.
@@ -66,12 +74,12 @@ func (e nodeEnv[P]) DropGroup(g GroupID) {
 	}
 	DropGroup(nodeDropEnv{e.n.w}, &e.n.history, &e.n.pace, g)
 }
-func (e nodeEnv[P]) StartDecode(GroupID, uint64) (int, bool) { return 0, false }
-func (e nodeEnv[P]) JudgeProbe(GroupID)                      {}
-func (e nodeEnv[P]) SettleByClaims(GroupID) bool             { return false }
+func (e nodeEnv[P]) StartDecode(g GroupID, op uint64) (int, bool) { return e.n.startDecode(g, op) }
+func (e nodeEnv[P]) JudgeProbe(GroupID)                           {}
+func (e nodeEnv[P]) SettleByClaims(GroupID) bool                  { return false }
 
-// nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic. No type decodes
-// yet, so no group fails and drop_group does not run yet.
+// nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic, for a group that
+// expired or whose decode failed.
 type nodeDropEnv struct{ w *Writer }
 
 func (e nodeDropEnv) DiscardQueued(g GroupID) { e.w.discardQueued(g) }

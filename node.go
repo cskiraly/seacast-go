@@ -90,7 +90,9 @@ type Node[P cmp.Ordered] struct {
 	// mesh is the host's mesh, nil where the node keeps the relations or none (mesh.go); subs is
 	// each peer's subscriptions the host committed, with their JOINs.
 	mesh Mesh[P]
-	subs map[P]map[Topic]Join
+	// worker runs the decodes, nil where the host runs none.
+	worker DecodeWorker
+	subs   map[P]map[Topic]Join
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
 	// released says whether on_holding, for the holding at hand, released an index (Release): it
@@ -162,6 +164,7 @@ const (
 	nrSubscribed
 	nrRelationOpened
 	nrJoinPush
+	nrDecoded
 	nrKept
 	nrTied
 	nrReleased
@@ -193,6 +196,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.servePolicy, _ = host.(ServePolicy)
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
+	n.worker, _ = host.(DecodeWorker)
 	return n
 }
 

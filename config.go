@@ -84,6 +84,8 @@ const (
 	// EventRelationEvicted is a queue at End that evicted a JOIN, GRAFT or PRUNE, which a queue
 	// must never do: the relations with that peer no longer match what it was sent.
 	EventRelationEvicted
+	// EventDecoded is Group decoded (deliver): Payload is the object its chunks make.
+	EventDecoded
 )
 
 // NodeEvent is one notification from the node.
@@ -93,6 +95,8 @@ type NodeEvent struct {
 	Event Event
 	End   End
 	Fault Fault
+	// Payload is EventDecoded's object.
+	Payload any
 }
 
 // Registry is the object types the node runs.
