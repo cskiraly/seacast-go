@@ -190,10 +190,6 @@ const (
 	nrProbeNone
 	nrProbeRefused
 	nrProbeNoVerdict
-	nrProbeCancelled
-	nrProbeAnswered
-	nrProbeBroken
-	nrProbeOwnCopy
 	nrVerdictPassed
 	nrClaimVerified
 	nrRules
@@ -631,7 +627,7 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 				n.after(TimerPromise, max(0, n.cfg.Promise-now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 			}
 		})
-		r.LiveProbes(func(a AskItem) { n.probeWritten(p, a.Ask.Cell.Group, a.Ask.Cell.Index) })
+		r.LiveProbes(func(a AskItem) { n.probeWritten(p, a.Ask.Cell.Group, a.Ask.Cell.Index, at) })
 	case ReportEvicted, ReportRetired:
 		if r.RelationEvicted {
 			n.host.Event(NodeEvent{Kind: EventRelationEvicted, End: end})

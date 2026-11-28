@@ -229,9 +229,14 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 }
 
 // ClosePromises is close_promises: chunk i of g arrived, and what was kept to ask for it goes: its
-// promises, its offers and the last resort's count.
+// promises, but the claimant's while our probe of the chunk waits, its offers and the last resort's
+// count.
 func (e nodeChunkEnv[P]) ClosePromises(g GroupID, i uint32) {
-	e.n.promises.Close(g, i)
+	if q, waits := e.n.probeWaiting(g, i); waits {
+		e.n.promises.CloseBut(g, i, q) // probe_promise: the claimant's stays open
+	} else {
+		e.n.promises.Close(g, i)
+	}
 	e.n.offers.Close(g, i)
 	e.n.lastResorts.Forget(g, i)
 	if len(e.n.queued) > 0 { // and the asks still queued: their write opens no promise

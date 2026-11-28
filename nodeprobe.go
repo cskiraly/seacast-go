@@ -10,27 +10,22 @@ import (
 // The claims and the probe at the node that asks (seacast.md §4.6, R5). A peer's holding that claims
 // g whole, on a link that has joined g's type, is a claim. On a group whose later duty is armed and
 // still short, a claim defers the duty once, verified by one ask of one claimant: the probe, an ask
-// of an index the node lacks, marked, which passes stop-pull. Its promise runs DEFER_WINDOW from its
-// write, and only the claimant's own copy keeps it: a broken one parks the claimant in the group.
-// The verdict is the later duty's first step: the claimant's own copy passes it, a probe written and
-// not answered fails it (a fault), and a probe not written gets none. A claim that held, whose
-// probed index reached the node, ends the duty.
-//
-// As in the gossipsub binding, the probe's promise is a timer of its own, the probed index passes
-// stop-pull until the group expires or the claimant's connection closes before the due, and a group
-// whose claimants have no allowance left is not deferred.
+// of an index the node lacks, marked, which passes stop-pull until it is settled. Its promise starts
+// at its write and lasts DEFER_WINDOW; while the probe waits, only the claimant's own copy closes it,
+// and a broken one parks the claimant in the group (promise_due). The claimant's own copy, first or a
+// duplicate, passes the probe at once (probe_answer). Otherwise the verdict is the later duty's first
+// step: a probe written fails it (a fault), and a probe not written gets none. A claim that held,
+// whose probed index reached the node, ends the duty.
 
 // nodeProbe is a group's deferral on a claim: the index probed and the claimant asked.
 type nodeProbe[P cmp.Ordered] struct {
 	index uint32
 	asked P
-	// at is when it was asked, which names its due; dutyAt is the duty's own time at the deferral,
-	// to which a probe with no verdict returns.
-	at, dutyAt time.Time
-	// sent: written (probe_sent). own: the claimant's own copy came (probe_answer). verdict: settled,
-	// at the later duty or with none; noVerdict: settled with none. judged: its promise came due.
-	// cancelled: the claimant's connection closed before the due.
-	sent, own, verdict, noVerdict, judged, cancelled bool
+	// dutyAt is the duty's own time at the deferral, to which a probe with no verdict returns.
+	dutyAt time.Time
+	// sent: written (probe_sent). verdict: settled (probe_ok set); passed: by the claimant's own
+	// copy; noVerdict: with none.
+	sent, verdict, passed, noVerdict bool
 }
 
 // deferWindow is DEFER_WINDOW.
@@ -68,10 +63,11 @@ func (n *Node[P]) noteClaim(g GroupID) {
 }
 
 // deferOnClaim is defer_on_claim(g): an index the node lacks, drawn, asked of a claimant drawn among
-// the connected ones with allowance left (the node's own asks of it against ServeLimit). The duty
-// moves to DEFER_WINDOW after, at the earliest; a probe its queue refuses gets no verdict, and the
-// duty returns to its own time. With no index or no such claimant there is no probe, and the duty
-// goes on as armed. It says whether it made a probe.
+// the connected ones, those with allowance left first (the node's own asks of each against
+// ServeLimit, as a client may prefer a claimant it has pulled less from). The duty moves to
+// DEFER_WINDOW after, at the earliest; a probe its queue refuses gets no verdict, and the duty returns
+// to its own time. With no index lacking or no claimant connected there is no probe. It says whether
+// it made one.
 func (n *Node[P]) deferOnClaim(g GroupID) bool {
 	var lack []uint32
 	for i := range n.indexCount(g) {
@@ -79,12 +75,15 @@ func (n *Node[P]) deferOnClaim(g GroupID) bool {
 			lack = append(lack, k)
 		}
 	}
+	all := n.claimants(g)
 	var cands []P
-	for _, q := range n.claimants(g) {
-		if b := n.askedOf[g][q]; n.cfg.ServeLimit > 0 && b != nil && b.Count() >= n.cfg.ServeLimit {
-			continue // its allowance is spent
+	for _, q := range all {
+		if b := n.askedOf[g][q]; n.cfg.ServeLimit <= 0 || b == nil || b.Count() < n.cfg.ServeLimit {
+			cands = append(cands, q)
 		}
-		cands = append(cands, q)
+	}
+	if len(cands) == 0 {
+		cands = all // none with allowance left: the draw takes any, whose queue may refuse
 	}
 	if len(lack) == 0 || len(cands) == 0 {
 		n.count(nrProbeNone)
@@ -93,21 +92,21 @@ func (n *Node[P]) deferOnClaim(g GroupID) bool {
 	i := lack[n.draws.OfferDraw(len(lack))]
 	q := cands[n.draws.OfferDraw(len(cands))]
 	s := n.m.Group(g)
-	pr := &nodeProbe[P]{index: i, asked: q, at: n.now, dutyAt: s.ReconsiderAt}
+	pr := &nodeProbe[P]{index: i, asked: q, dutyAt: s.ReconsiderAt}
+	if pr.dutyAt.IsZero() {
+		pr.dutyAt = n.now // deferred by the later duty itself: its own time is now
+	}
 	if n.probes == nil {
 		n.probes = map[GroupID]*nodeProbe[P]{}
 	}
 	n.probes[g] = pr
-	end := n.ends[q]
-	n.w.probeWaits(end, g, i, true) // our writer keeps it though another copy comes first
+	n.w.probeWaits(n.ends[q], g, i, true) // our writer keeps it though another copy comes first
 	n.noteAsked(q, g, i)
 	queued := n.sendProbe(q, g, i)
 	n.count(nrProbeAsked)
 	if !queued {
-		pr.verdict, pr.noVerdict = true, true
 		n.count(nrProbeRefused)
-		n.count(nrProbeNoVerdict)
-		n.w.probeWaits(end, g, i, false)
+		n.settleProbe(g, pr, false)
 		n.m.Arm(n.env(), g, laterOf(n.now, pr.dutyAt))
 		return true
 	}
@@ -140,81 +139,64 @@ func (n *Node[P]) sendProbe(q P, g GroupID, i uint32) bool {
 	return queued
 }
 
-// probeWritten is the write of our probe of index i of g to p (filter_entry's probe_sent): its
-// promise runs DEFER_WINDOW from now, and the duty waits until the later of that and its own time.
-func (n *Node[P]) probeWritten(p P, g GroupID, i uint32) {
+// probeWritten is the first write of our probe of index i of g to p, at at (filter_entry's
+// probe_sent): its promise starts then and lasts DEFER_WINDOW, and the duty waits until the later of
+// its end and the duty's own time.
+func (n *Node[P]) probeWritten(p P, g GroupID, i uint32, at time.Time) {
 	pr := n.probes[g]
-	if pr == nil || pr.index != i || pr.asked != p || pr.sent || pr.verdict || pr.cancelled {
+	if pr == nil || pr.index != i || pr.asked != p || pr.sent || pr.verdict {
 		return
 	}
 	pr.sent = true
-	at := pr.at
-	n.after(TimerProbe, n.deferWindow(), func() { n.probeDue(g, p, at) })
-	due := n.now.Add(n.deferWindow())
+	w := n.deferWindow()
+	if n.promises.Open(g, i, p, at) {
+		n.after(TimerProbe, max(0, w-n.now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
+	}
+	due := at.Add(w)
 	if s := n.m.Lookup(g); s != nil && s.ReconsiderAt.After(due) {
 		due = s.ReconsiderAt
 	}
 	n.m.Arm(n.env(), g, due)
 }
 
-// probeDue is the probe's promise at DEFER_WINDOW: it counts whether the node holds the probed index
-// from anyone, and without the claimant's own copy the claimant is parked in the group, as for a
-// broken promise. A probe gone, another probe, or a claimant whose connection closed meanwhile is
-// charged nothing.
-func (n *Node[P]) probeDue(g GroupID, p P, at time.Time) {
-	pr := n.probes[g]
-	if pr == nil || pr.asked != p || !pr.at.Equal(at) || pr.cancelled {
-		return
-	}
-	if _, up := n.ends[p]; !up {
-		return
-	}
-	pr.judged = true
-	if (nodeChunkEnv[P]{n}).Received(g, pr.index) {
-		n.count(nrProbeAnswered)
-	} else {
-		n.count(nrProbeBroken)
-	}
-	if !pr.own {
-		n.promises.Park(p, g, n.now.Add(n.cfg.ParkTTL))
-	}
-}
-
 // probeAnswer is probe_answer(g, i, p): p's copy of index i of g, accepted or a duplicate, is the
-// claimant's own copy of the probed index.
+// claimant's own copy of the probed index, which passes the probe and keeps its promise.
 func (n *Node[P]) probeAnswer(g GroupID, i uint32, p P) {
 	pr := n.probes[g]
-	if pr == nil || pr.index != i || pr.asked != p || pr.own || pr.verdict || pr.cancelled {
+	if pr == nil || pr.index != i || pr.asked != p || pr.verdict {
 		return
 	}
-	pr.own = true
-	n.count(nrProbeOwnCopy)
-	if end, up := n.ends[p]; up {
-		n.w.probeWaits(end, g, i, false)
+	pr.passed = true
+	n.settleProbe(g, pr, true)
+	n.promises.CloseFrom(g, i, p)
+	n.count(nrVerdictPassed)
+}
+
+// judgeProbe is the later duty's first step: the verdict on the claimant, once, if the probe is not
+// settled yet. A probe written fails it, a fault of the claimant; one not written gets none.
+func (n *Node[P]) judgeProbe(g GroupID) {
+	pr := n.probes[g]
+	if pr == nil || pr.verdict {
+		return
+	}
+	n.settleProbe(g, pr, pr.sent)
+	if pr.sent {
+		n.fault(pr.asked, FaultProbeFailed)
 	}
 }
 
-// judgeProbe is the later duty's first step: the verdict on the claimant, once. Its own copy passes
-// it; a probe written and not answered fails it, a fault of the claimant; a probe not written and
-// not answered gets none. Settled, the probe still queued is not written (probe_settled).
-func (n *Node[P]) judgeProbe(g GroupID) {
-	pr := n.probes[g]
-	if pr == nil || pr.cancelled || pr.verdict {
-		return
-	}
+// settleProbe is settle_probe: the probe's verdict, once (judged true for a pass or a fail, false for
+// none). Settled, the probed index no longer passes stop-pull, and a probe still queued is not
+// written (probe_settled).
+func (n *Node[P]) settleProbe(g GroupID, pr *nodeProbe[P], judged bool) {
 	pr.verdict = true
+	if !judged {
+		pr.noVerdict = true
+		n.count(nrProbeNoVerdict)
+	}
 	if end, up := n.ends[pr.asked]; up {
 		n.w.probeWaits(end, g, pr.index, false)
 		n.w.settleProbe(end, g, pr.index)
-	}
-	switch {
-	case !pr.sent && !pr.own:
-		pr.noVerdict = true
-		n.count(nrProbeNoVerdict)
-	case pr.own:
-		n.count(nrVerdictPassed)
-	default:
-		n.fault(pr.asked, FaultProbeFailed)
 	}
 }
 
@@ -232,34 +214,35 @@ func (n *Node[P]) settleByProbe(g GroupID) bool {
 	return len(n.claimants(g)) > 0 && n.deferOnClaim(g)
 }
 
-// probesClose is claims_close(p), with the probe's promise: p's claims went with its holdings. A probe
-// of p whose promise had not come due is cancelled, so nothing is charged, and its exemption goes. A
-// probe of p with no verdict yet, and not passed by p's own copy, gets none, and its duty returns to
-// its own time, at once if that has passed.
+// probesClose is claims_close(p): p's claims went with its holdings, and its promises with its
+// connection. A probe of p not yet settled gets no verdict, and its duty returns to its own time, at
+// once if that has passed.
 func (n *Node[P]) probesClose(p P) {
 	for _, g := range slices.Sorted(maps.Keys(n.probes)) {
 		pr := n.probes[g]
-		if pr.asked != p {
+		if pr.asked != p || pr.verdict {
 			continue
 		}
-		if !pr.cancelled && !pr.judged {
-			pr.cancelled = true
-			n.count(nrProbeCancelled)
-		}
-		if pr.verdict || pr.own {
-			continue
-		}
-		pr.verdict, pr.noVerdict = true, true
-		n.count(nrProbeNoVerdict)
+		n.settleProbe(g, pr, false)
 		n.m.Arm(n.env(), g, laterOf(n.now, pr.dutyAt))
 	}
 }
 
-// probeExempt says whether an ask of index i of g passes stop-pull: the probed index, until the
-// group expires or the probe is cancelled.
+// probeExempt says whether an ask of index i of g passes stop-pull: the probed index, until the probe
+// is settled.
 func (n *Node[P]) probeExempt(g GroupID, i uint32) bool {
 	pr := n.probes[g]
-	return pr != nil && pr.index == i && !pr.cancelled
+	return pr != nil && pr.index == i && !pr.verdict
+}
+
+// probeWaiting is the claimant of our probe of index i of g while it waits: its promise stays open to
+// any copy but the claimant's (probe_promise).
+func (n *Node[P]) probeWaiting(g GroupID, i uint32) (P, bool) {
+	if pr := n.probes[g]; pr != nil && pr.index == i && !pr.verdict {
+		return pr.asked, true
+	}
+	var none P
+	return none, false
 }
 
 // noteAsked records an ask of index i of g queued to p, while ServeLimit is set: a claimant's

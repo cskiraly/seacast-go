@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// The claims and the probe at the node that asks (seacast.md §4.6, R5), replayed from the gossipsub
-// binding's tests of them, whose behaviour is Prysm's.
+// The claims and the probe at the node that asks (seacast.md §4.6, R5), in the scenes of the gossipsub
+// binding's tests of them.
 
 // probeRig is the binding's scene: this node is B, linked to a and c. The payload has 8 chunks, K = 4,
 // no decode at K and a decode later after its completion (DECODE_LATER), so its later duty is armed.
@@ -130,8 +130,8 @@ func (pr *probeRig) decodes() int {
 
 // TestNodeProbeAsked: a's claim defers the armed duty once: the probe asks a, the one claimant, for an
 // index B lacks, marked, by index, in an entry of its own. The probed index passes stop-pull and no
-// other does. The probe's write opens no promise of PROMISE, and the duty stays at its own time,
-// later than the probe's window.
+// other does. The probe's write opens its promise, and the duty stays at its own time, later than the
+// probe's window.
 func TestNodeProbeAsked(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	pr.claim("a")
@@ -156,9 +156,8 @@ func TestNodeProbeAsked(t *testing.T) {
 	if len(asks) != 1 || !asks[0].Flags.Probe || !asks[0].ByIndex || asks[0].Cell != (Projection{pr.g, 7}) {
 		t.Fatalf("asks written to a: %+v, want the probe of index 7, by index", asks)
 	}
-	if !p.sent || pr.n.promises.Promised("a", pr.g, 7) {
-		t.Errorf("after the write: sent %v, a promise of PROMISE %v; want true and false", p.sent,
-			pr.n.promises.Promised("a", pr.g, 7))
+	if !p.sent || !pr.n.promises.Promised("a", pr.g, 7) {
+		t.Errorf("after the write: sent %v, promised %v; want both", p.sent, pr.n.promises.Promised("a", pr.g, 7))
 	}
 	if s := pr.n.m.Lookup(pr.g); !s.ReconsiderAt.Equal(pr.t0.Add(2 * time.Second)) {
 		t.Errorf("the duty after the write: %v, want t0 + 2s", s.ReconsiderAt.Sub(pr.t0))
@@ -166,39 +165,40 @@ func TestNodeProbeAsked(t *testing.T) {
 }
 
 // TestNodeProbeUnanswered: nothing comes. At DEFER_WINDOW after the write the claimant's promise breaks:
-// a is parked in the group and in no other, and the probed index still passes stop-pull. At the duty
-// the verdict penalises a, and the node decodes. A close after that cancels nothing.
+// a is parked in the group and in no other, and the probed index, not yet judged, still passes
+// stop-pull. At the duty the verdict penalises a, the node decodes, and the probed index passes
+// stop-pull no more. A close after that settles nothing again.
 func TestNodeProbeUnanswered(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	pr.claim("a")
 	pr.writes("a")
 	end := pr.n.ends["a"]
 	pr.at(time.Second - time.Millisecond)
-	if pr.parked("a") || pr.rules[nrProbeBroken]+pr.rules[nrProbeAnswered] != 0 {
-		t.Fatalf("before DEFER_WINDOW: parked %v, judged %d; want neither", pr.parked("a"),
-			pr.rules[nrProbeBroken]+pr.rules[nrProbeAnswered])
+	if pr.parked("a") {
+		t.Fatal("a parked before DEFER_WINDOW")
 	}
 	pr.at(time.Second + time.Millisecond)
-	if !pr.parked("a") || pr.n.promises.Parked("a", rigGroup(2), pr.now) || pr.rules[nrProbeBroken] != 1 {
-		t.Errorf("at DEFER_WINDOW: parked here %v, elsewhere %v, broken %d; want true, false, 1", pr.parked("a"),
-			pr.n.promises.Parked("a", rigGroup(2), pr.now), pr.rules[nrProbeBroken])
+	if !pr.parked("a") || pr.n.promises.Parked("a", rigGroup(2), pr.now) {
+		t.Errorf("at DEFER_WINDOW: parked here %v, elsewhere %v; want true and false", pr.parked("a"),
+			pr.n.promises.Parked("a", rigGroup(2), pr.now))
 	}
 	if (nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7) {
 		t.Error("the probed index is gated past the probe's due")
 	}
 	pr.at(2 * time.Second)
-	if pr.penalties(end) != 1 || pr.decodes() != 1 {
-		t.Errorf("at the duty: penalties %d, decodes %d; want 1 and 1", pr.penalties(end), pr.decodes())
+	if pr.penalties(end) != 1 || pr.decodes() != 1 || !(nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7) {
+		t.Errorf("at the duty: penalties %d, decodes %d, gated %v; want 1, 1, true", pr.penalties(end), pr.decodes(),
+			(nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7))
 	}
 	pr.n.LinkDown(pr.now, Link{end: end})
-	if pr.rules[nrProbeCancelled] != 0 {
-		t.Errorf("a close after the verdict cancelled %d probes", pr.rules[nrProbeCancelled])
+	if pr.rules[nrProbeNoVerdict] != 0 {
+		t.Errorf("a close after the verdict settled the probe again: no verdict %d", pr.rules[nrProbeNoVerdict])
 	}
 }
 
-// TestNodeProbeThirdCopy: c's copy of the probed index comes before the due. The cell counts as
-// answered, but only the claimant's own copy keeps its promise: a is parked at the due, and the verdict
-// penalises it. The claim held, so the duty ends without a decode.
+// TestNodeProbeThirdCopy: c's copy of the probed index comes before the due. Only the claimant's own
+// copy closes its promise while the probe waits: a is parked at the due, and the verdict penalises it.
+// The claim held, so the duty ends without a decode.
 func TestNodeProbeThirdCopy(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	pr.claim("a")
@@ -207,9 +207,8 @@ func TestNodeProbeThirdCopy(t *testing.T) {
 	pr.at(100 * time.Millisecond)
 	pr.frame("c", rigChunk(pr.g, 7))
 	pr.at(time.Second + time.Millisecond)
-	if !pr.parked("a") || pr.rules[nrProbeAnswered] != 1 || pr.rules[nrProbeBroken] != 0 || pr.rules[nrProbeOwnCopy] != 0 {
-		t.Errorf("at the due: parked %v, answered %d, broken %d, own %d; want true, 1, 0, 0", pr.parked("a"),
-			pr.rules[nrProbeAnswered], pr.rules[nrProbeBroken], pr.rules[nrProbeOwnCopy])
+	if !pr.parked("a") || pr.rules[nrVerdictPassed] != 0 {
+		t.Errorf("at the due: parked %v, passed %d; want true and 0", pr.parked("a"), pr.rules[nrVerdictPassed])
 	}
 	pr.at(2 * time.Second)
 	if pr.penalties(end) != 1 || pr.decodes() != 0 || pr.rules[nrClaimVerified] != 1 {
@@ -219,7 +218,8 @@ func TestNodeProbeThirdCopy(t *testing.T) {
 }
 
 // TestNodeProbeOwnCopy: the claimant's own copy of the probed index, first or a duplicate after c's,
-// passes the probe: a is not parked, not penalised, and the duty ends without a decode.
+// passes the probe at once: its promise closes, and the probed index passes stop-pull no more. a is
+// not parked, not penalised, and the duty ends without a decode.
 func TestNodeProbeOwnCopy(t *testing.T) {
 	for _, dup := range []bool{false, true} {
 		pr := newProbeRig(t, Config{}, 2*time.Second)
@@ -232,19 +232,23 @@ func TestNodeProbeOwnCopy(t *testing.T) {
 			pr.at(300 * time.Millisecond)
 		}
 		pr.frame("a", rigChunk(pr.g, 7))
+		oe := nodeOfferEnv[string]{pr.n}
+		if pr.rules[nrVerdictPassed] != 1 || pr.n.promises.Promised("a", pr.g, 7) || !oe.Gated(pr.g, 7) {
+			t.Errorf("duplicate %v, at a's copy: passed %d, promised %v, gated %v; want 1, false, true", dup,
+				pr.rules[nrVerdictPassed], pr.n.promises.Promised("a", pr.g, 7), oe.Gated(pr.g, 7))
+		}
 		pr.at(2 * time.Second)
-		if pr.parked("a") || pr.penalties(end) != 0 || pr.decodes() != 0 || pr.rules[nrProbeOwnCopy] != 1 ||
-			pr.rules[nrVerdictPassed] != 1 {
-			t.Errorf("duplicate %v: parked %v, penalties %d, decodes %d, own %d, passed %d; want false, 0, 0, 1, 1", dup,
-				pr.parked("a"), pr.penalties(end), pr.decodes(), pr.rules[nrProbeOwnCopy], pr.rules[nrVerdictPassed])
+		if pr.parked("a") || pr.penalties(end) != 0 || pr.decodes() != 0 || pr.rules[nrVerdictPassed] != 1 {
+			t.Errorf("duplicate %v: parked %v, penalties %d, decodes %d, passed %d; want false, 0, 0, 1", dup,
+				pr.parked("a"), pr.penalties(end), pr.decodes(), pr.rules[nrVerdictPassed])
 		}
 	}
 }
 
 // TestNodeProbeCloseBeforeDue: the duty's own time is t0 + 100 ms, and the probe holds it to t0 + 1 s.
-// a's connection closes at t0 + 300 ms, before the due: the probe is cancelled, nothing is charged,
-// it gets no verdict, and the duty returns to its own time, which has passed, so the node decodes at
-// once.
+// a's connection closes at t0 + 300 ms, before the due: its promise goes with it, so nothing is
+// charged; the probe gets no verdict, and the duty returns to its own time, which has passed, so the
+// node decodes at once.
 func TestNodeProbeCloseBeforeDue(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 100*time.Millisecond)
 	pr.claim("a")
@@ -256,12 +260,11 @@ func TestNodeProbeCloseBeforeDue(t *testing.T) {
 	pr.at(300 * time.Millisecond)
 	pr.n.LinkDown(pr.now, Link{end: end})
 	pr.at(300 * time.Millisecond)
-	if pr.rules[nrProbeCancelled] != 1 || pr.rules[nrProbeNoVerdict] != 1 || pr.decodes() != 1 {
-		t.Errorf("at the close: cancelled %d, no verdict %d, decodes %d; want 1, 1, 1", pr.rules[nrProbeCancelled],
-			pr.rules[nrProbeNoVerdict], pr.decodes())
+	if pr.rules[nrProbeNoVerdict] != 1 || pr.decodes() != 1 {
+		t.Errorf("at the close: no verdict %d, decodes %d; want 1 and 1", pr.rules[nrProbeNoVerdict], pr.decodes())
 	}
-	if (nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7) != true {
-		t.Error("the probed index passes stop-pull after its probe was cancelled")
+	if !(nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7) {
+		t.Error("the probed index passes stop-pull after its probe was settled")
 	}
 	pr.at(2500 * time.Millisecond)
 	if pr.penalties(end) != 0 || pr.parked("a") {
@@ -269,25 +272,27 @@ func TestNodeProbeCloseBeforeDue(t *testing.T) {
 	}
 }
 
-// TestNodeProbeCloseAfterDue: a's connection closes after the due, which charged it, and before the
-// verdict: no verdict, nothing cancelled, and the node decodes at the duty's own time.
+// TestNodeProbeCloseAfterDue: a's connection closes after the due, which parked it, and before the
+// verdict: no verdict, the probed index passes stop-pull no more, and the node decodes at the duty's
+// own time.
 func TestNodeProbeCloseAfterDue(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	pr.claim("a")
 	pr.writes("a")
 	end := pr.n.ends["a"]
 	pr.at(1300 * time.Millisecond)
-	if !pr.parked("a") || pr.rules[nrProbeBroken] != 1 {
-		t.Fatalf("after the due: parked %v, broken %d; want true and 1", pr.parked("a"), pr.rules[nrProbeBroken])
+	if !pr.parked("a") {
+		t.Fatal("a not parked after the due")
 	}
 	pr.n.LinkDown(pr.now, Link{end: end})
-	if pr.decodes() != 0 {
-		t.Errorf("decodes at the close: %d, want 0 before the duty's own time", pr.decodes())
+	if pr.decodes() != 0 || !(nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7) {
+		t.Errorf("at the close: decodes %d, gated %v; want 0 before the duty's own time, and true", pr.decodes(),
+			(nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7))
 	}
 	pr.at(2500 * time.Millisecond)
-	if pr.penalties(end) != 0 || pr.rules[nrProbeNoVerdict] != 1 || pr.rules[nrProbeCancelled] != 0 || pr.decodes() != 1 {
-		t.Errorf("after the duty: penalties %d, no verdict %d, cancelled %d, decodes %d; want 0, 1, 0, 1",
-			pr.penalties(end), pr.rules[nrProbeNoVerdict], pr.rules[nrProbeCancelled], pr.decodes())
+	if pr.penalties(end) != 0 || pr.rules[nrProbeNoVerdict] != 1 || pr.decodes() != 1 {
+		t.Errorf("after the duty: penalties %d, no verdict %d, decodes %d; want 0, 1, 1", pr.penalties(end),
+			pr.rules[nrProbeNoVerdict], pr.decodes())
 	}
 }
 
@@ -307,15 +312,16 @@ func TestNodeProbeUnwritten(t *testing.T) {
 	}
 }
 
-// TestNodeProbeRefused: a's queue refuses the probe: it gets no verdict, and the duty stays at its own
-// time, where the node decodes.
+// TestNodeProbeRefused: a's queue refuses the probe: it gets no verdict, the probed index passes
+// stop-pull no more, and the duty stays at its own time, where the node decodes.
 func TestNodeProbeRefused(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	pr.refuse["a"] = true
 	pr.claim("a")
 	end := pr.n.ends["a"]
-	if pr.rules[nrProbeRefused] != 1 || pr.rules[nrProbeNoVerdict] != 1 {
-		t.Errorf("refused %d, no verdict %d; want 1 and 1", pr.rules[nrProbeRefused], pr.rules[nrProbeNoVerdict])
+	if pr.rules[nrProbeRefused] != 1 || pr.rules[nrProbeNoVerdict] != 1 || !(nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7) {
+		t.Errorf("refused %d, no verdict %d, gated %v; want 1, 1, true", pr.rules[nrProbeRefused],
+			pr.rules[nrProbeNoVerdict], (nodeOfferEnv[string]{pr.n}).Gated(pr.g, 7))
 	}
 	if s := pr.n.m.Lookup(pr.g); !s.ReconsiderAt.Equal(pr.t0.Add(2 * time.Second)) {
 		t.Errorf("the duty after the refusal: t0 + %v, want t0 + 2s", s.ReconsiderAt.Sub(pr.t0))
@@ -327,34 +333,74 @@ func TestNodeProbeRefused(t *testing.T) {
 }
 
 // TestNodeProbeAllowance: with SERVE_LIMIT 64, a claimant B asked 64 distinct indices of the group has
-// no allowance left. a asked 63 times is probed; a asked 64 times, the only claimant, is not, and the
-// duty goes on as armed; c's claim then makes c the probe's claimant.
+// no allowance left, and the draw prefers claimants with some. a asked 63 times is probed; a asked 64
+// times, the only claimant, is probed all the same. With a and c both claiming when the duty defers,
+// the one out of allowance is not probed, whichever it is.
 func TestNodeProbeAllowance(t *testing.T) {
-	asked := func(pr *probeRig, k uint32) {
+	asked := func(pr *probeRig, g GroupID, p string, k uint32) {
 		var b Bits
 		for i := range k {
 			b.Set(i)
 		}
-		pr.n.askedOf = map[GroupID]map[string]*Bits{pr.g: {"a": &b}}
+		pr.n.askedOf = map[GroupID]map[string]*Bits{g: {p: &b}}
 	}
 	pr := newProbeRig(t, Config{ServeLimit: 64}, 2*time.Second)
-	asked(pr, 63)
+	asked(pr, pr.g, "a", 63)
 	pr.claim("a")
 	if p := pr.n.probes[pr.g]; p == nil || p.asked != "a" {
 		t.Errorf("a asked 63 times: the probe %+v, want a probed", p)
 	}
 	pr = newProbeRig(t, Config{ServeLimit: 64}, 2*time.Second)
-	asked(pr, 64)
+	asked(pr, pr.g, "a", 64)
 	pr.claim("a")
-	if p := pr.n.probes[pr.g]; p != nil || pr.rules[nrProbeNone] != 1 {
-		t.Errorf("a asked 64 times, alone: the probe %+v, none %d; want no probe and 1", p, pr.rules[nrProbeNone])
+	if p := pr.n.probes[pr.g]; p == nil || p.asked != "a" || pr.rules[nrProbeNone] != 0 {
+		t.Errorf("a asked 64 times, alone: the probe %+v, none %d; want a probed and 0", p, pr.rules[nrProbeNone])
 	}
-	if s := pr.n.m.Lookup(pr.g); !s.ReconsiderAt.Equal(pr.t0.Add(2 * time.Second)) {
-		t.Errorf("the duty with no probe: t0 + %v, want t0 + 2s", s.ReconsiderAt.Sub(pr.t0))
+	for _, c := range [][2]string{{"a", "c"}, {"c", "a"}} {
+		out, in := c[0], c[1]
+		pr = newProbeRig(t, Config{ServeLimit: 64}, 2*time.Second)
+		g2 := rigGroup(2)
+		pr.g = g2
+		for i := range uint32(3) {
+			pr.frame("a", rigChunk(g2, i))
+		}
+		pr.claim("a")
+		pr.claim("c")
+		asked(pr, g2, out, 64)
+		pr.frame("a", rigChunk(g2, 3))
+		pr.drain("a", nil)
+		pr.drain("c", nil)
+		pr.advance(2 * time.Second)
+		if p := pr.n.probes[g2]; p == nil || p.asked != in {
+			t.Errorf("%s out of allowance, %s with some, both claiming at the duty: the probe %+v, want %s probed", out, in, p, in)
+		}
 	}
-	pr.claim("c")
-	if p := pr.n.probes[pr.g]; p == nil || p.asked != "c" {
-		t.Errorf("c's claim after a's: the probe %+v, want c probed", p)
+}
+
+// TestNodeProbeLateWrite: the probe is written 300 ms after the deferral. Its promise and the
+// verdict's wait start at the write: the duty moves to DEFER_WINDOW after it, and the verdict comes
+// then, not DEFER_WINDOW after the deferral.
+func TestNodeProbeLateWrite(t *testing.T) {
+	pr := newProbeRig(t, Config{}, 500*time.Millisecond)
+	pr.claim("a")
+	if s := pr.n.m.Lookup(pr.g); !s.ReconsiderAt.Equal(pr.t0.Add(time.Second)) {
+		t.Fatalf("the duty at the deferral: t0 + %v, want t0 + 1s", s.ReconsiderAt.Sub(pr.t0))
+	}
+	pr.at(300 * time.Millisecond)
+	pr.writes("a")
+	end := pr.n.ends["a"]
+	if s := pr.n.m.Lookup(pr.g); !s.ReconsiderAt.Equal(pr.t0.Add(1300 * time.Millisecond)) {
+		t.Errorf("the duty after the write: t0 + %v, want t0 + 1.3s", s.ReconsiderAt.Sub(pr.t0))
+	}
+	pr.at(1200 * time.Millisecond)
+	if pr.penalties(end) != 0 || pr.decodes() != 0 || pr.parked("a") {
+		t.Errorf("at t0 + 1.2s: penalties %d, decodes %d, parked %v; want 0, 0, false", pr.penalties(end), pr.decodes(),
+			pr.parked("a"))
+	}
+	pr.at(1400 * time.Millisecond)
+	if pr.penalties(end) != 1 || pr.decodes() != 1 || !pr.parked("a") {
+		t.Errorf("at t0 + 1.4s: penalties %d, decodes %d, parked %v; want 1, 1, true", pr.penalties(end), pr.decodes(),
+			pr.parked("a"))
 	}
 }
 
@@ -390,9 +436,9 @@ func TestNodeClaimBeforeArming(t *testing.T) {
 	pr.writes("a")
 	end := pr.n.ends["a"]
 	pr.advance(1100 * time.Millisecond)
-	if pr.penalties(end) != 1 || pr.decodes() != 1 || pr.rules[nrProbeBroken] != 1 {
-		t.Errorf("after the deferral: penalties %d, decodes %d, broken %d; want 1, 1, 1", pr.penalties(end), pr.decodes(),
-			pr.rules[nrProbeBroken])
+	if pr.penalties(end) != 1 || pr.decodes() != 1 || !pr.parked("a") {
+		t.Errorf("after the deferral: penalties %d, decodes %d, parked %v; want 1, 1, true", pr.penalties(end), pr.decodes(),
+			pr.parked("a"))
 	}
 }
 
@@ -417,7 +463,8 @@ func TestNodeNoteClaimEveryHolding(t *testing.T) {
 }
 
 // TestNodeProbeCellOffer: c offers the probed index after stop-pull: B asks c for it, as the probe's
-// cell passes stop-pull, and c's copy counts as answered at the due.
+// cell passes stop-pull while the probe waits. c's copy leaves the claimant's promise open, so a is
+// parked at the due.
 func TestNodeProbeCellOffer(t *testing.T) {
 	pr := newProbeRig(t, Config{AskOnOffer: true}, 2*time.Second)
 	pr.claim("a")
@@ -435,14 +482,19 @@ func TestNodeProbeCellOffer(t *testing.T) {
 		t.Fatal("c's offer of the probed index: not asked")
 	}
 	pr.frame("c", rigChunk(pr.g, 7))
+	if !pr.n.promises.Promised("a", pr.g, 7) || pr.n.promises.Promised("c", pr.g, 7) {
+		t.Errorf("after c's copy: a's promise %v, c's %v; want a's open and c's closed",
+			pr.n.promises.Promised("a", pr.g, 7), pr.n.promises.Promised("c", pr.g, 7))
+	}
 	pr.at(time.Second + time.Millisecond)
-	if pr.rules[nrProbeAnswered] != 1 || pr.rules[nrProbeBroken] != 0 {
-		t.Errorf("at the due: answered %d, broken %d; want 1 and 0", pr.rules[nrProbeAnswered], pr.rules[nrProbeBroken])
+	if !pr.parked("a") {
+		t.Error("a not parked at the due")
 	}
 }
 
 // TestNodeProbeWaitsAtWriter: c's copy of the probed index comes while the probe is still queued: the
-// writer writes the probe (probe_waits) and drops a plain ask of the same index (filter_entry's held).
+// writer writes the probe (probe_waits) and drops a plain ask of the same index (filter_entry's held),
+// and the probe's write opens its promise all the same.
 func TestNodeProbeWaitsAtWriter(t *testing.T) {
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	pr.claim("a")
@@ -459,6 +511,9 @@ func TestNodeProbeWaitsAtWriter(t *testing.T) {
 	}
 	if got := probes(items, pr.g); len(got) != 1 || got[0] != 7 || plain != 0 {
 		t.Errorf("written to a: probes %v, plain asks %d; want the probe of 7 and none", got, plain)
+	}
+	if !pr.n.promises.Promised("a", pr.g, 7) {
+		t.Error("the probe written after c's copy opened no promise")
 	}
 }
 

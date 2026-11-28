@@ -85,6 +85,17 @@ func (s *Promises[P]) Unpark(p P, g GroupID) {
 // binding's.
 func (s *Promises[P]) Close(g GroupID, i uint32) { delete(s.open, chunkKey{g, i}) }
 
+// CloseBut is Close but for p's promise, which stays open: p is the claimant of a probe of the
+// chunk still waiting, and only its own copy keeps its promise (seacast.md §4.6's probe_promise).
+func (s *Promises[P]) CloseBut(g GroupID, i uint32, p P) {
+	k := chunkKey{g, i}
+	at, in := s.open[k][p]
+	delete(s.open, k)
+	if in {
+		s.open[k] = map[P]time.Time{p: at}
+	}
+}
+
 // CloseGroup is close_promises_of_group(g): g was claimed whole or decoded, so nobody owes the
 // node a chunk of it, and every promise of the group closes. Nobody is parked for it. It returns how
 // many chunks had a promise open.

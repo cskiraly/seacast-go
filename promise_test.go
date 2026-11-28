@@ -7,8 +7,8 @@ import (
 
 // TestPromises: a promise opens once per chunk and peer while open; it falls due only as the
 // promise it was, and then parks its peer for its group alone, until exactly PARK_TTL after the due
-// time; a chunk's arrival closes every promise of it, CloseFrom one peer's, and CloseGroup every
-// promise of the group and of no other.
+// time; a chunk's arrival closes every promise of it, CloseFrom one peer's, CloseBut every one but a
+// peer's, and CloseGroup every promise of the group and of no other.
 func TestPromises(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{8}, 0)
 	h := NewGroupID(TypePayload, [32]byte{9}, 0)
@@ -54,6 +54,15 @@ func TestPromises(t *testing.T) {
 	s.CloseFrom(g, 2, "a")
 	check("a promised 2, once closed alone", s.Promised("a", g, 2), false)
 	check("b promised 2, once a's closed", s.Promised("b", g, 2), true)
+
+	s.Open(g, 4, "a", t0)
+	s.Open(g, 4, "b", t0)
+	s.CloseBut(g, 4, "a")
+	check("b promised 4, once closed but for a", s.Promised("b", g, 4), false)
+	check("a promised 4, once closed but for a", s.Promised("a", g, 4), true)
+	check("a's promise kept by CloseBut falls due as it was", s.Due(g, 4, "a", t0, t1, ttl), true)
+	s.CloseBut(g, 5, "a")
+	check("a promised 5, closed but for a with none open", s.Promised("a", g, 5), false)
 
 	s.Open(g, 3, "a", t0)
 	s.Open(h, 3, "a", t0)
