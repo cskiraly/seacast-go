@@ -295,13 +295,12 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 	ms := []Message(f)
 	for _, m := range ms {
 		if j, ok := m.(Join); ok {
-			n.rel.OnJoin(n.relEnv(), p, j)
+			fr.join(j)
 		}
 	}
 	for _, m := range ms {
 		if c, ok := m.(Chunk); ok {
-			n.count(nrAccept)
-			OnChunk(nodeChunkEnv[P]{n}, &n.asks, p, c, n.host.ChunkID(c))
+			fr.chunk(c)
 		}
 	}
 	if n.cfg.AskOnOffer {
@@ -337,26 +336,19 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			}
 		}
 	}
-	// §4's on_frame: every GRAFT, then every PRUNE, each on a joined link (§4.1's joined, which
-	// counts our JOIN only once the writer queued it).
-	for _, m := range ms {
-		if gr, ok := m.(Graft); ok && n.joined(p, gr.ObjectType) {
-			n.rel.OnGraft(n.relEnv(), p, gr)
+	for _, m := range ms { // §4's on_frame: every GRAFT, then every PRUNE
+		if _, ok := m.(Graft); ok {
+			fr.relation(RelationChange{Message: m})
 		}
 	}
 	for _, m := range ms {
-		if pr, ok := m.(Prune); ok && n.joined(p, pr.ObjectType) {
-			n.rel.OnPrune(n.relEnv(), p, pr)
+		if _, ok := m.(Prune); ok {
+			fr.relation(RelationChange{Message: m})
 		}
 	}
 	for _, m := range ms {
 		if h, ok := m.(Have); ok && !h.Offer {
-			n.count(nrPeerHas)
-			n.released = false
-			n.peers.OnHolding(nodeHoldEnv[P]{n}, p, h)
-			if n.released { // accepted: valid, admitted, of a live group
-				n.w.notePeerHas(end, h.Group, h.Bits)
-			}
+			fr.holding(h)
 		}
 	}
 }

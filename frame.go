@@ -75,8 +75,8 @@ type RequestPolicy interface {
 	AllowPull(end End, c OfferCandidate) bool
 }
 
-// IncomingFrame is one frame from a peer, in its stages: OfferLimits, then RecordOffer and
-// SelectOffers for its offers, then Asks, then End. The stages run on the node's goroutine, and
+// IncomingFrame is one frame from a peer, in its stages: Join, Chunks, OfferLimits, then RecordOffer
+// and SelectOffers for its offers, then Asks, then Relations and Holdings, then End. The stages run on the node's goroutine, and
 // End closes the frame: the node keeps one frame and opens it again at the next Begin. A frame
 // from an end with no peer takes its stages and does nothing.
 type IncomingFrame[P cmp.Ordered] struct {
@@ -124,6 +124,105 @@ func (n *Node[P]) Begin(now time.Time, end End) *IncomingFrame[P] {
 func (fr *IncomingFrame[P]) check() {
 	if !fr.open {
 		panic("seacast: a frame's stage after its End")
+	}
+}
+
+// RelationChange is a GRAFT or a PRUNE in a frame (Message), with the relation it names. Committed
+// says that the host's mesh already took it: on a host mesh the host accepts a GRAFT in silence, and
+// keeps the relation.
+type RelationChange struct {
+	Key       RelationKey
+	Message   Message
+	Committed bool
+}
+
+// Join is the frame's JOINs (§4.1's on_join), on a link whose relations the node keeps.
+func (fr *IncomingFrame[P]) Join(js []Join) {
+	fr.check()
+	if !fr.live {
+		return
+	}
+	for _, j := range js {
+		fr.join(j)
+	}
+}
+
+func (fr *IncomingFrame[P]) join(j Join) { fr.n.rel.OnJoin(fr.n.relEnv(), fr.p, j) }
+
+// Chunks is the frame's chunks through the node's own pipeline (on_chunk), for a host that runs
+// none of its own.
+func (fr *IncomingFrame[P]) Chunks(cs []Chunk) {
+	fr.check()
+	if !fr.live {
+		return
+	}
+	for _, c := range cs {
+		fr.chunk(c)
+	}
+}
+
+func (fr *IncomingFrame[P]) chunk(c Chunk) {
+	n := fr.n
+	n.count(nrAccept)
+	OnChunk(nodeChunkEnv[P]{n}, &n.asks, fr.p, c, n.host.ChunkID(c))
+}
+
+// Relations is the frame's GRAFTs and PRUNEs (§4's on_frame): every GRAFT, then every PRUNE, in the
+// order given. One the host's mesh committed changes nothing the node records. Otherwise each acts
+// on a joined link (§4.1's joined, which counts our JOIN only once the writer queued it).
+func (fr *IncomingFrame[P]) Relations(changes []RelationChange) {
+	fr.check()
+	if !fr.live {
+		return
+	}
+	for _, rc := range changes {
+		if _, ok := rc.Message.(Graft); ok {
+			fr.relation(rc)
+		}
+	}
+	for _, rc := range changes {
+		if _, ok := rc.Message.(Prune); ok {
+			fr.relation(rc)
+		}
+	}
+}
+
+func (fr *IncomingFrame[P]) relation(rc RelationChange) {
+	n, p := fr.n, fr.p
+	if rc.Committed {
+		return
+	}
+	switch m := rc.Message.(type) {
+	case Graft:
+		if n.joined(p, m.ObjectType) {
+			n.rel.OnGraft(n.relEnv(), p, m)
+		}
+	case Prune:
+		if n.joined(p, m.ObjectType) {
+			n.rel.OnPrune(n.relEnv(), p, m)
+		}
+	}
+}
+
+// Holdings is the frame's holdings (on_holding): each one accepted, valid, admitted and of a live
+// group, is the writer's to know too.
+func (fr *IncomingFrame[P]) Holdings(hs []Have) {
+	fr.check()
+	if !fr.live {
+		return
+	}
+	for _, h := range hs {
+		fr.holding(h)
+	}
+}
+
+func (fr *IncomingFrame[P]) holding(h Have) {
+	n := fr.n
+	n.count(nrPeerHas)
+	n.released = false
+	n.peers.OnHolding(nodeHoldEnv[P]{n}, fr.p, h)
+	if n.released {
+		n.w.notePeerHas(fr.end, h.Group, h.Bits)
 	}
 }
 
