@@ -561,6 +561,11 @@ var slotDiffs = []ftDiff{
 	{At: 10, With: []string{"written idontwant:1 ihave:1"}, Why: "an entry's items in order: the holding, then the owed offer riding on it"},
 }
 
+// oneChunkEntry is why a batch of two chunks takes two places: an entry carries at most one chunk
+// (seacast.md's Entry), as in frame-slot mode. The recorded binding without frame slots put both in
+// one frame and one place.
+const oneChunkEntry = "an entry carries at most one chunk, so a batch of two chunks takes two places"
+
 // TestForkTracePushRecovery is trace 2: a push at a full queue to P, S's one link. Refused, it is
 // unpushed and owed to P as an offer, which rides on a later write; P asks, and S answers.
 func TestForkTracePushRecovery(t *testing.T) {
@@ -571,8 +576,6 @@ func TestForkTracePushRecovery(t *testing.T) {
 		chunks int  // the chunks published
 		direct bool // the push alone, without Publish's holding
 		pop    bool // a writer pop and write right after the push
-		as     string
-		asWhy  string // the trace the node's matches instead, and why
 		diffs  []ftDiff
 	}{
 		{name: "push-refused", places: 4, chunks: 1, diffs: []ftDiff{{At: 7, Why: peersAdmitted}}},
@@ -586,9 +589,15 @@ func TestForkTracePushRecovery(t *testing.T) {
 			{At: 9, With: []string{"owed answers [], offers []; occupancy 3 of 4"}, Why: oneStep},
 			{At: 12, With: []string{"written ihave:1"}, Why: oneStep},
 		}},
-		{name: "batch-two-chunks", places: 4, free: 2, chunks: 2, as: "batch-two-chunks-frame-slots",
-			asWhy: "an entry carries at most one chunk (seacast.md's Entry), so a batch of two chunks takes two places, as in frame-slot mode; the recorded binding without frame slots put both in one frame and one place",
-			diffs: slotDiffs},
+		{name: "batch-two-chunks", places: 4, free: 2, chunks: 2, diffs: []ftDiff{
+			{At: 4, With: []string{"admit msg:a", "drop msg:b"}, Why: oneChunkEntry},
+			{At: 5, Why: peersAdmitted},
+			{At: 6, With: []string{"owed answers [], offers [1]; occupancy 4 of 4"}, Why: oneChunkEntry + ": b, refused, is unpushed and owed as an offer"},
+			{At: 7, With: []string{"unpushed 1, offers owed 1"}, Why: oneChunkEntry + ": b, refused, is unpushed and owed as an offer"},
+			{At: 9, With: []string{"written idontwant:1 ihave:1"}, Why: "an entry's items in order: the holding, then the owed offer riding on it"},
+			{At: 12, With: []string{"written msg:a", "admit msg:b", "written msg:b"}, Why: oneChunkEntry + ": P asks for the offered b, and S answers"},
+			{At: 13, With: []string{"P holds 2 chunks; offers sent 1"}, Why: oneChunkEntry + ": the offer of b"},
+		}},
 		{name: "batch-two-chunks-frame-slots", places: 4, free: 2, chunks: 2, diffs: slotDiffs},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -639,11 +648,7 @@ func TestForkTracePushRecovery(t *testing.T) {
 				}
 			}
 			r.rec.line("P holds %d chunks; offers sent %d", len(r.got), r.offersSent)
-			name := c.name
-			if c.as != "" {
-				name = c.as
-			}
-			ftCheck(t, name, r.rec, c.diffs...)
+			ftCheck(t, c.name, r.rec, c.diffs...)
 		})
 	}
 }

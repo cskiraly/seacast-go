@@ -369,7 +369,7 @@ func TestWriterEviction(t *testing.T) {
 		t.Fatalf("written %q", got)
 	}
 
-	// An expired group's evicted push owes nothing; a push of the same index withdraws the offer.
+	// An expired group's evicted push owes nothing.
 	r.w.Enqueue(e, Entry{ID: 5, Items: []EntryItem{pushOf(5, "h", 1)}})
 	r.w.Enqueue(e, Entry{ID: 6, Items: []EntryItem{pushOf(6, g, 3)}})
 	r.w.noteExpired("h")
@@ -383,10 +383,6 @@ func TestWriterEviction(t *testing.T) {
 	}
 	for range 2 {
 		r.poll(q)
-	}
-	r.w.Enqueue(e, Entry{ID: 9, Items: []EntryItem{pushOf(9, g, 3)}})
-	if we.owed[g].Has(3) {
-		t.Fatal("a push of g/3 left its owed offer")
 	}
 
 	// An evicted ask is named; a relation evicted is the queue's fault.
@@ -404,6 +400,37 @@ func TestWriterEviction(t *testing.T) {
 	r.w.Enqueue(e, Entry{ID: 14, Lane: LaneUrgent, Items: []EntryItem{holdingOf(14, g)}})
 	if rep := r.reports[len(r.reports)-1]; len(rep.EvictedAsks) != 1 || rep.EvictedAsks[0].Item != 10 {
 		t.Fatalf("the ask's eviction: %+v", rep)
+	}
+}
+
+// TestWriterEvictionWithdrawn: the offer owed for an evicted push is withdrawn by a later push of the
+// same chunk, admitted before any pop: a pop would carry the offer away.
+func TestWriterEvictionWithdrawn(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	eq := newEvictQueue(1)
+	e, q := r.end(1, eq)
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 3)}})
+	r.w.Enqueue(e, Entry{ID: 2, Lane: LaneUrgent, Items: []EntryItem{holdingOf(2, g)}}) // evicts g/3
+	we := r.w.ends[e]
+	if !we.owed[g].Has(3) || we.pushed[g].Has(3) {
+		t.Fatalf("g/3 evicted: owed %v, pushed %v", we.owed[g], we.pushed[g])
+	}
+	eq.capacity++ // a place frees without a pop
+	r.w.Enqueue(e, Entry{ID: 3, Items: []EntryItem{pushOf(3, g, 3)}})
+	if we.owed[g].Has(3) || !we.pushed[g].Has(3) {
+		t.Fatalf("a push of g/3 admitted: owed %v, pushed %v", we.owed[g], we.pushed[g])
+	}
+	var order []string
+	for {
+		b, ok := r.poll(q)
+		if !ok {
+			break
+		}
+		order = append(order, describe(b.Entry))
+	}
+	if got := strings.Join(order, " | "); got != "have:g[0] | g/3" {
+		t.Fatalf("written %q", got)
 	}
 }
 

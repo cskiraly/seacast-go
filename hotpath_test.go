@@ -107,8 +107,10 @@ func hotHandle(tb testing.TB, n *memNode, from int, r *bufio.Reader) {
 var updateAllocs = flag.Bool("update-allocs", false, "rewrite testdata/allocs.txt from this run")
 
 // hotAllocs is the allocations of one case's handling: the fewest of five runs, each on a fresh
-// setup.
+// setup. The count is the process's: the runs go at GOMAXPROCS 1, as testing.AllocsPerRun's do, so
+// that no other goroutine runs beside them.
 func hotAllocs(t *testing.T, c hotCase) uint64 {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	best := ^uint64(0)
 	var ms runtime.MemStats
 	for range 5 {
