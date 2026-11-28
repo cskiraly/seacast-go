@@ -77,6 +77,8 @@ func (r *ftRec) entry(e Entry) string {
 		default:
 			if a := it.Ask; a != nil {
 				asks = append(asks, fmt.Sprintf("want:%s/%d", r.gname(a.Group), a.Index))
+			} else if h, ok := it.Wire.(ftHost); ok {
+				parts = append(parts, fmt.Sprintf("ihave:[%q]", string(h)))
 			}
 		}
 	}
@@ -609,3 +611,149 @@ func TestForkTracePushRecovery(t *testing.T) {
 		})
 	}
 }
+
+// TestForkTraceHello is trace 3's hello: S's queue to B made and filled before anything else goes
+// to it. With its own relations S's JOIN, sent when the link comes up, waits for the queue; the
+// queue full, the writer owes it (send_relation) and queues it at the first place that frees, on
+// the urgent lane. Then a GRAFT.
+func TestForkTraceHello(t *testing.T) {
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	cfg := Config{Duty: DutyForward, Relations: true, RelationParams: params, ForkDigest: [4]byte{1, 2, 3, 4}}
+	rec := newFTRec()
+	q := newFTQueue(rec, 8)
+	r := &ftRig{nodeRig: newNodeRig(t, cfg, nil), t: t, rec: rec, q: q, peer: "B", got: map[chunkKey]bool{}}
+	end := r.n.LinkUp(r.now, "B", ConnUnknown, nil).End()
+	rec.mark("the case: the queue to B full before its stream opens")
+	g := rigGroup(0xf0)
+	rec.groups[g] = "filler"
+	for range 8 {
+		q.Queue.Push(Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: Have{Group: g, Bits: bitsOf(0), Offer: true}}}})
+	}
+	rec.line("queue made and filled directly (no admit lines): %s", q.occupancy())
+	r.refs["B"] = r.n.AttachQueue(r.now, end, q)
+	r.run()
+	r.n.rel.sendRelation(r.n.relEnv(), "B", Graft{ObjectType: TypePayload, Direction: DirectionOut})
+	r.run()
+	joined := r.n.w.Joined(end, TypePayload)
+	rec.line("fillers pushed 8; B has S subscribed to t: %v", joined)
+	const why = "the node's JOIN goes through the queue (send_relation): the full queue refuses it at the " +
+		"attachment and at the first pop, and it is queued, urgent, at the first place that frees; the " +
+		"recorded binding wrote its hello apart from the queue"
+	ftCheck(t, "hello", rec,
+		ftDiff{At: 1, With: []string{"drop sub:+t", "drop sub:+t", "written ihave:1", "admit sub:+t", "written sub:+t"}, Why: why},
+		ftDiff{At: 2, Why: why})
+}
+
+// TestForkTraceQueueReplaced is trace 3's replaced queue: B offers a chunk and S asks; the ask's
+// write report is held while S's queue to B is replaced. Delivered before the replacement, it opens
+// the ask's promise; delivered after it, from a queue no longer B's, it opens none. The relations
+// are the host's, whose new stream starts with its hello, written by the binding.
+func TestForkTraceQueueReplaced(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		late bool
+	}{{"queue-replaced-report-first", false}, {"queue-replaced-report-late", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			g := rigGroup(1)
+			r := newFTRig(t, Config{AskOnOffer: true, Retry: true, Window: 200 * time.Millisecond,
+				Promise: time.Second}, "B", 8)
+			r.n.Known(r.now, g)
+			r.rec.mark("the case: B offers a chunk, S asks")
+			r.n.Frame(r.now, r.n.ends["B"], Frame{Have{Group: g, Bits: bitsOf(0), Offer: true}})
+			b, ok := r.pop("B")
+			if !ok {
+				t.Fatal("no ask to write")
+			}
+			b, _ = r.n.w.Finalize(r.refs["B"], b)
+			r.rec.line("written %s", r.rec.entry(b.Entry))
+			r.n.w.Done(r.refs["B"], b, WriteOK, r.now)
+			asks := 0
+			for _, rep := range r.reports {
+				rep.r.WrittenAsks(func(AskItem) { asks++ })
+			}
+			r.rec.line("the ask's write report held: %d asks", asks)
+			promises := func() int {
+				n := 0
+				for _, k := range r.timers {
+					if k == TimerPromise {
+						n++
+					}
+				}
+				return n
+			}
+			replace := func() {
+				r.rec.mark("S's outgoing stream to B is reset")
+				r.n.DetachQueue(r.now, r.refs["B"])
+				r.q = newFTQueue(r.rec, 8)
+				r.refs["B"] = r.n.AttachQueue(r.now, r.n.ends["B"], r.q)
+				r.rec.line("written sub:+t") // the binding's hello on its new stream
+				r.rec.line("the queue to B replaced, and the new stream's hello written")
+			}
+			if !c.late {
+				r.written()
+				r.rec.line("the report delivered: promises opened at write (counters): score 0, park %d", promises())
+				replace()
+				ftCheck(t, c.name, r.rec)
+				return
+			}
+			replace()
+			r.written()
+			r.rec.line("the old queue's report delivered: promises opened at write (counters): score 0, park %d", promises())
+			ftCheck(t, c.name, r.rec)
+		})
+	}
+}
+
+// TestForkTracePendingRefused is trace 7's pending gossip: an offer of chunks 1 and 2 for B, then a
+// scheduled frame, at a full queue. The refused offer is owed; the scheduled frame, a host control
+// here, is dropped, and its result read from its receipt. With a pop between, the pop takes the
+// owed offer with the filler it pops, and the scheduled frame is admitted.
+func TestForkTracePendingRefused(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		pop  bool
+	}{{"pending-refused-whole", false}, {"pending-refused-pop-between", true}} {
+		t.Run(c.name, func(t *testing.T) {
+			g := rigGroup(1)
+			r := newFTRig(t, Config{Window: 200 * time.Millisecond}, "B", 8)
+			r.rec.detail = true
+			r.n.Known(r.now, g)
+			r.filler()
+			r.hold()
+			r.fill(8)
+			r.rec.lines = nil
+			r.rec.mark("the case: " + c.name)
+			r.rec.line("a bitmap IHAVE of chunks 1 and 2 pending for B")
+			r.rec.line("%s; %s", r.owed(g), r.q.occupancy())
+			r.n.send("B", Have{Group: g, Bits: bitsOf(1, 2), Offer: true}, 0)
+			scheduled := func() bool {
+				got := r.n.w.Enqueue(r.n.ends["B"], Entry{Lane: LaneNormal, Items: []EntryItem{{Wire: ftHost("scheduled")}}})
+				return got.Items[0].Fate == Queued
+			}
+			if !c.pop {
+				ok := scheduled()
+				r.rec.line("sendRPC's result for the scheduled RPC: %v", ok)
+				r.rec.line("%s; %s", r.owed(g), r.q.occupancy())
+				r.run()
+				ftCheck(t, c.name, r.rec)
+				return
+			}
+			r.rec.line("the pending RPC admitted false")
+			r.rec.line("%s; %s", r.owed(g), r.q.occupancy())
+			r.write(*r.held)
+			r.held = nil
+			r.hold()
+			r.rec.line("the writer popped")
+			r.rec.line("%s; %s", r.owed(g), r.q.occupancy())
+			ok := scheduled()
+			r.rec.line("the scheduled RPC admitted %v", ok)
+			r.rec.line("%s; %s", r.owed(g), r.q.occupancy())
+			r.run()
+			ftCheck(t, c.name, r.rec)
+		})
+	}
+}
+
+// ftHost is a host control: an item of the binding's own, which the node neither owes nor reads.
+// It renders as the recorded binding's stand-in, an IHAVE of its name.
+type ftHost string

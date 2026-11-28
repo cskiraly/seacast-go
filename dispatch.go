@@ -764,6 +764,17 @@ const (
 	dispatchWait
 )
 
+// isCurrent says whether q is its end's attached queue now.
+func (w *Writer) isCurrent(q QueueRef) bool {
+	we := w.endOf(q)
+	if we == nil {
+		return false
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	return we.ref == q && we.q != nil
+}
+
 func (w *Writer) endOf(q QueueRef) *writerEnd {
 	w.mu.Lock()
 	defer w.mu.Unlock()

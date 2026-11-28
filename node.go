@@ -472,7 +472,9 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 	}
 	switch r.Kind {
 	case ReportWritten:
-		if !n.cfg.Retry {
+		// A report from a queue no longer the end's opens no promise: the stream it was written to
+		// was replaced, and the ask may never have reached the peer.
+		if !n.cfg.Retry || !n.w.isCurrent(r.Queue) {
 			return
 		}
 		at := r.At
