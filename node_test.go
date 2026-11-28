@@ -24,6 +24,17 @@ type nodeRig struct {
 	timers  []TimerKind
 	reports []memReport
 	count   int
+	// armed is the timers not yet run (advance); stockAsks counts the host's asks in the write
+	// reports the node was given, whose promises are the host's.
+	armed     []rigTimer
+	stockAsks int
+}
+
+// rigTimer is a timer the node armed: its kind, when it is due and what it runs.
+type rigTimer struct {
+	kind TimerKind
+	due  time.Time
+	fire func(time.Time)
 }
 
 func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *nodeRig {
@@ -33,9 +44,18 @@ func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *
 // newNodeRigWith is newNodeRig whose node's host is host(r), when host is set: the rig with
 // authorities of its own.
 func newNodeRigWith(t *testing.T, cfg Config, host func(r *nodeRig) Host, queue func() Queue, peers ...string) *nodeRig {
+	return newNodeRigRoom(t, cfg, host, nil, queue, peers...)
+}
+
+// newNodeRigRoom is newNodeRigWith whose writers share room, when it is set, in place of a byte room
+// that never runs out.
+func newNodeRigRoom(t *testing.T, cfg Config, host func(r *nodeRig) Host, room Room, queue func() Queue, peers ...string) *nodeRig {
 	r := &nodeRig{t: t, now: time.Unix(100, 0), refs: map[string]QueueRef{}, count: 8}
 	clock := func() time.Time { return r.now }
-	w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock,
+	if room == nil {
+		room = NewByteRoom(1<<30, time.Second, clock, nil)
+	}
+	w := NewWriter(room, clock,
 		func(e End, rep Report) { r.reports = append(r.reports, memReport{e, rep}) }, WriterConfig{})
 	var h Host = r
 	if host != nil {
@@ -56,8 +76,33 @@ func (r *nodeRig) ChunkID(c Chunk) string {
 	}
 	return id
 }
-func (r *nodeRig) After(kind TimerKind, _ time.Duration, _ func(time.Time)) {
+func (r *nodeRig) After(kind TimerKind, d time.Duration, fire func(time.Time)) {
 	r.timers = append(r.timers, kind)
+	r.armed = append(r.armed, rigTimer{kind, r.now.Add(d), fire})
+}
+
+// advance moves the rig's clock d on, running each timer due by then at its due time, in the order
+// due and, at one instant, in the order armed. The writer's reports wait for the test.
+func (r *nodeRig) advance(d time.Duration) {
+	until := r.now.Add(d)
+	for {
+		k := -1
+		for j, tm := range r.armed {
+			if !tm.due.After(until) && (k < 0 || tm.due.Before(r.armed[k].due)) {
+				k = j
+			}
+		}
+		if k < 0 {
+			break
+		}
+		tm := r.armed[k]
+		r.armed = slices.Delete(r.armed, k, k+1)
+		if tm.due.After(r.now) {
+			r.now = tm.due
+		}
+		tm.fire(r.now)
+	}
+	r.now = until
 }
 func (r *nodeRig) PushChoice(GroupID, uint32) PushChoice[string] {
 	return PushChoice[string]{Rank: func(string) uint64 { return 0 }, Intn: func(int) int { return 0 }}
@@ -99,6 +144,11 @@ func (r *nodeRig) frame(p string, ms ...Message) {
 
 func (r *nodeRig) written() {
 	for _, rep := range r.reports {
+		rep.r.WrittenAsks(func(a AskItem) {
+			if a.Ask.Stock {
+				r.stockAsks++
+			}
+		})
 		r.n.Written(r.now, rep.end, rep.r)
 	}
 	r.reports = r.reports[:0]

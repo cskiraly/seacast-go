@@ -1,0 +1,430 @@
+package seacast
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// The writer's waits, replayed from the recorded binding's traces: a writer waiting for its room
+// (the binding's hose) and how the wait ends.
+
+// ftHose is the recorded binding's hose as a Room, counted as it counts: frames in flight against
+// its limit, writers waiting in line (first come, first served) and slots taken. A writer with data
+// to choose waits (Before) for a slot, an urgent entry or its context's end; a slot a pop doesn't
+// use goes back and is not counted taken. Each chunk sent holds a slot until a holding of it or the
+// queue's close. A close leaves the queue's waiter waiting: a grant comes, and the writer gives it
+// back. take and release are the test's own slot, another peer's frame in flight.
+type ftHose struct {
+	mu                        sync.Mutex
+	limit, inflight, acquires int
+	waiters                   []*ftHoseWaiter
+	flights                   map[QueueRef][]chunkKey
+}
+
+type ftHoseWaiter struct {
+	granted chan struct{}
+	done    bool // granted, or withdrawn
+}
+
+// ftHoseGrant is one slot.
+type ftHoseGrant struct{}
+
+func newFTHose(limit int) *ftHose {
+	return &ftHose{limit: limit, flights: map[QueueRef][]chunkKey{}}
+}
+
+func (h *ftHose) note() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return fmt.Sprintf("hose %d of %d in flight, %d waiting, %d slots taken", h.inflight, h.limit, len(h.waiters), h.acquires)
+}
+
+func (h *ftHose) takeLocked() { h.inflight++; h.acquires++ }
+
+func (h *ftHose) wakeLocked() {
+	for len(h.waiters) > 0 && h.inflight < h.limit {
+		w := h.waiters[0]
+		h.waiters = h.waiters[1:]
+		h.takeLocked()
+		w.done = true
+		close(w.granted)
+	}
+}
+
+// take is the test's slot; release gives it back.
+func (h *ftHose) take() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.takeLocked()
+}
+
+func (h *ftHose) release() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.inflight--
+	h.wakeLocked()
+}
+
+// withdraw takes w out of the line; a slot granted to it meanwhile goes back.
+func (h *ftHose) withdraw(w *ftHoseWaiter) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if i := slices.Index(h.waiters, w); i >= 0 {
+		h.waiters = slices.Delete(h.waiters, i, i+1)
+		return
+	}
+	h.inflight--
+	h.wakeLocked()
+}
+
+func (h *ftHose) Open(QueueRef, RoomEvents) {}
+
+func (h *ftHose) Before(_ QueueRef, eligibleData bool) RoomWait {
+	if !eligibleData {
+		return nil
+	}
+	return func(ctx context.Context, urgent <-chan struct{}) (Grant, bool, error) {
+		h.mu.Lock()
+		if h.inflight < h.limit && len(h.waiters) == 0 {
+			h.takeLocked()
+			h.mu.Unlock()
+			return ftHoseGrant{}, false, nil
+		}
+		w := &ftHoseWaiter{granted: make(chan struct{})}
+		h.waiters = append(h.waiters, w)
+		h.mu.Unlock()
+		select {
+		case <-w.granted:
+			return ftHoseGrant{}, false, nil
+		case <-urgent:
+			h.withdraw(w)
+			return nil, true, nil
+		case <-ctx.Done():
+			h.withdraw(w)
+			return nil, false, ctx.Err()
+		}
+	}
+}
+
+func (h *ftHose) Take(_ QueueRef, held Grant, _ int) (Grant, bool) {
+	if held != nil {
+		return held, true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.inflight < h.limit && len(h.waiters) == 0 {
+		h.takeLocked()
+		return ftHoseGrant{}, true
+	}
+	return nil, false
+}
+
+func (h *ftHose) Settle(q QueueRef, g Grant, sent []Flight, _ time.Time) {
+	if g == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(sent) == 0 { // unused
+		h.inflight--
+		h.acquires--
+		h.wakeLocked()
+		return
+	}
+	h.inflight += len(sent) - 1
+	for _, f := range sent {
+		h.flights[q] = append(h.flights[q], chunkKey{f.Group, f.Index})
+	}
+}
+
+func (h *ftHose) Leave(QueueRef)         {}
+func (h *ftHose) Writing(QueueRef, bool) {}
+
+func (h *ftHose) Release(q QueueRef, g GroupID, indices []uint32, _ time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.flights[q] = slices.DeleteFunc(h.flights[q], func(k chunkKey) bool {
+		if k.g == g && slices.Contains(indices, k.i) {
+			h.inflight--
+			return true
+		}
+		return false
+	})
+	h.wakeLocked()
+}
+
+func (h *ftHose) Close(q QueueRef) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.inflight -= len(h.flights[q])
+	delete(h.flights, q)
+	h.wakeLocked()
+}
+
+// ftLoop is the binding's writer loop for the rig's peer, on a goroutine of its own in a synctest
+// bubble: Dispatch waits as the binding's writer does, and hands each batch to the scene, which
+// writes it on its own goroutine (ftRig.write) when the bubble is still.
+type ftLoop struct {
+	r       *ftRig
+	batches chan Batch
+	ack     chan struct{}
+	done    chan struct{}
+	err     error
+}
+
+func (r *ftRig) loop(ctx context.Context) *ftLoop {
+	l := &ftLoop{r: r, batches: make(chan Batch), ack: make(chan struct{}), done: make(chan struct{})}
+	ref := r.refs[r.peer]
+	go func() {
+		defer close(l.done)
+		for {
+			b, err := r.n.w.Dispatch(ctx, ref)
+			if err != nil {
+				l.err = err
+				return
+			}
+			l.batches <- b
+			<-l.ack
+		}
+	}()
+	return l
+}
+
+// settle runs the bubble until it is still, writing each batch the writer hands over; ended says
+// whether the writer's Dispatch ended (with l.err).
+func (l *ftLoop) settle() (ended bool) {
+	for {
+		synctest.Wait()
+		select {
+		case b := <-l.batches:
+			l.r.write(b)
+			l.ack <- struct{}{}
+		case <-l.done:
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// waitEnd names how a Dispatch ended, in the recorded binding's words.
+func waitEnd(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, ErrStaleQueue):
+		return "closed"
+	}
+	return fmt.Sprintf("other (%v)", err)
+}
+
+// TestForkTraceHoseWait is the hose's wait: S's only hose slot is the test's (another peer's frame
+// in flight), and a chunk queued to B waits for it. The cases: an urgent entry interrupts the wait
+// and goes, and the wait is registered again, then the slot released sends the chunk; the group's
+// entries are discarded while the wait stays registered, and the slot, once released, is granted
+// and goes back unused; B's queue closed while waiting, and the grant that comes later goes back.
+func TestForkTraceHoseWait(t *testing.T) {
+	for _, c := range []struct {
+		name, about string
+		then        func(r *ftRig, h *ftHose, l *ftLoop, g GroupID)
+	}{
+		{"hose-wait-urgent", "an urgent entry while B's queue waits for the hose, then the slot released", func(r *ftRig, h *ftHose, l *ftLoop, g GroupID) {
+			r.n.w.Enqueue(r.n.ends[r.peer], Entry{Lane: LaneUrgent, Items: []EntryItem{{Msg: Have{Group: rigGroup(2), Bits: bitsOf(0)}}}})
+			l.settle()
+			r.rec.line("after the urgent entry: %s", h.note())
+			h.release()
+			r.rec.line("the test's slot released")
+			l.settle()
+			r.rec.line("after the release: %s", h.note())
+		}},
+		{"hose-discard-waiting", "the waiting group's entries discarded, then the slot released", func(r *ftRig, h *ftHose, l *ftLoop, g GroupID) {
+			r.rec.line("discarded %d entries of the group", r.n.w.discardQueued(g))
+			l.settle()
+			r.rec.line("after the discard: %s", h.note())
+			h.release()
+			r.rec.line("the test's slot released")
+			l.settle()
+			r.rec.line("after the release: %s", h.note())
+		}},
+		{"hose-close-waiting", "B's queue closed while it waits behind the test's frame, then the slot released", func(r *ftRig, h *ftHose, l *ftLoop, g GroupID) {
+			r.n.DetachQueue(r.now, r.refs[r.peer])
+			r.rec.line("B's queue closed")
+			l.settle()
+			r.rec.line("after the close: %s", h.note())
+			h.release()
+			r.rec.line("the test's slot released")
+			if !l.settle() || !errors.Is(l.err, ErrStaleQueue) {
+				r.t.Errorf("the closed queue's writer: ended %v with %v, want ErrStaleQueue", l.err != nil, l.err)
+			}
+			r.rec.line("after the release: %s", h.note())
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newFTHose(1)
+				r := newFTRigRoom(t, Config{}, h, "B", 8)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := r.loop(ctx)
+				r.rec.mark("the case: " + c.about)
+				r.rec.line("before: %s", h.note())
+				h.take()
+				r.rec.line("the test holds the slot: %s", h.note())
+				g := rigGroup(1)
+				r.n.w.Enqueue(r.n.ends[r.peer], Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: rigChunk(g, 0)}}})
+				l.settle()
+				r.rec.line("chunk 0 queued: %s", h.note())
+				c.then(r, h, l, g)
+				ftCheck(t, c.name, r.rec)
+				cancel()
+				l.settle()
+			})
+		})
+	}
+}
+
+// TestForkTraceQueueWaitEnds is a writer waiting in Dispatch, on an empty queue or on the hose, and
+// how the wait ends: its context cancelled, or its queue closed. A close doesn't end a wait on the
+// hose: the other frame's slot released does, with a grant the closed queue's writer gives back.
+func TestForkTraceQueueWaitEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rec := newFTRec()
+		rec.mark("a writer waiting in Dispatch, and how the wait ends")
+		wait := func(name string, hose bool, end func(r *ftRig, cancel context.CancelFunc)) {
+			h := newFTHose(1)
+			r := newFTRigRoom(t, Config{}, h, "B", 4)
+			r.rec = rec
+			r.q.rec = rec
+			if hose {
+				h.take() // another queue's frame in flight
+				r.n.w.Enqueue(r.n.ends[r.peer], Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: rigChunk(rigGroup(1), 0)}}})
+				rec.lines = rec.lines[:len(rec.lines)-1] // the recorded queue was handed the frame directly
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			l := r.loop(ctx)
+			l.settle()
+			end(r, cancel)
+			if !l.settle() {
+				h.mu.Lock()
+				waiters := len(h.waiters)
+				h.mu.Unlock()
+				rec.line("%s: still waiting (hose waiters %d); the other frame's slot released", name, waiters)
+				h.release()
+				if !l.settle() {
+					t.Fatalf("%s: the writer still waits after the release", name)
+				}
+			}
+			line := name + ": " + waitEnd(l.err)
+			if hose {
+				h.mu.Lock()
+				line += fmt.Sprintf(", hose waiters %d, in flight %d", len(h.waiters), h.inflight)
+				h.mu.Unlock()
+			}
+			rec.line("%s", line)
+		}
+		cancelIt := func(_ *ftRig, cancel context.CancelFunc) { cancel() }
+		closeIt := func(r *ftRig, _ context.CancelFunc) { r.n.DetachQueue(r.now, r.refs[r.peer]) }
+		wait("empty queue, context cancelled", false, cancelIt)
+		wait("empty queue, queue closed", false, closeIt)
+		wait("waiting on the hose, context cancelled", true, cancelIt)
+		wait("waiting on the hose, queue closed", true, closeIt)
+		ftCheck(t, "queue-wait-ends", rec)
+	})
+}
+
+// TestWriterDiscardQueued is discard_queued (seacast-lite.md §4.6) at the writer: g's chunks, offers
+// and asks leave the queue, an entry keeps its other items, and the offers and answers owed of g
+// go; holdings of g and every item of another group stay.
+func TestWriterDiscardQueued(t *testing.T) {
+	g, o := rigGroup(1), rigGroup(2)
+	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(16, nil) }, "B")
+	end := r.n.ends["B"]
+	w := r.n.w
+	ask := func(gr GroupID, i uint32) EntryItem { return askOf(r.n.item(), gr, i) }
+	w.Enqueue(end, Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: rigChunk(g, 0)}}})
+	w.Enqueue(end, Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: rigChunk(o, 0)}}})
+	w.Enqueue(end, Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: Have{Group: g, Bits: bitsOf(1), Offer: true}}, ask(o, 1)}})
+	w.Enqueue(end, Entry{Lane: LaneNormal, Items: []EntryItem{ask(g, 2), ask(g, 3)}})
+	w.Enqueue(end, Entry{Lane: LaneUrgent, Items: []EntryItem{{Msg: Have{Group: g, Bits: bitsOf(4)}}}})
+	we := w.ends[end]
+	we.mu.Lock()
+	we.owed = groupSet{g: bitsOf(5), o: bitsOf(5)}
+	we.owedAnswers = []Chunk{rigChunk(g, 6), rigChunk(o, 6)}
+	we.mu.Unlock()
+	if n := w.discardQueued(g); n != 3 {
+		t.Errorf("discard_queued changed %d entries, want 3", n)
+	}
+	we.mu.Lock()
+	owed, answers := len(we.owed), len(we.owedAnswers)
+	_, kept := we.owed[o]
+	we.mu.Unlock()
+	if owed != 1 || !kept || answers != 1 {
+		t.Errorf("owed offers %d (other group's kept %v), owed answers %d; want 1, true, 1", owed, kept, answers)
+	}
+	got := r.drain("B", map[GroupID]string{g: "g", o: "o"})
+	want := []string{"have:g[4] offer:o[5]", "o/0", "ask:o/1", "o/6:answer"} // the owed offer rides the first batch
+	if !slices.Equal(got, want) {
+		t.Errorf("written after the discard:\n  %v\nwant\n  %v", got, want)
+	}
+}
+
+// TestForkTraceAskReissued is an ask reissued and the old report: S asks B for an offered chunk;
+// the ask is written and its report held. B doesn't answer, so the retry asks again when the window
+// closes (200ms): no promise is open, as the first report hasn't come. The new ask is queued behind
+// a held write (a filler), and the old report is then given to the node with the new ask still
+// queued: it opens the promise. Then the writer runs, and the new ask's report opens none, as the
+// promise is open.
+func TestForkTraceAskReissued(t *testing.T) {
+	g := rigGroup(1)
+	r := newFTRig(t, Config{AskOnOffer: true, Retry: true, Window: 200 * time.Millisecond,
+		Promise: 400 * time.Millisecond, ParkTTL: 10 * time.Second}, "B", 8)
+	r.rec.detail = true
+	r.n.Known(r.now, g)
+	promises := func(when string) {
+		n := 0
+		for _, k := range r.timers {
+			if k == TimerPromise {
+				n++
+			}
+		}
+		r.rec.line("%s: promises opened at write (counters): score %d, park %d", when, r.stockAsks, n)
+	}
+	r.rec.mark("the case: B offers chunk 0 of a group, S asks, the report held")
+	r.n.Frame(r.now, r.n.ends["B"], Frame{Have{Group: g, Bits: bitsOf(0), Offer: true}})
+	b, ok := r.pop("B")
+	if !ok {
+		t.Fatal("no ask to write")
+	}
+	b, _ = r.n.w.Finalize(r.refs["B"], b)
+	r.rec.line("written %s", r.rec.entry(b.Entry))
+	r.n.w.Done(r.refs["B"], b, WriteOK, r.now)
+	held := r.reports
+	r.reports = nil
+	asks := 0
+	for _, rep := range held {
+		rep.r.WrittenAsks(func(AskItem) { asks++ })
+	}
+	r.rec.line("the first ask's report held (%d asks)", asks)
+	r.filler()
+	r.hold() // the writer held on the filler's write
+	r.rec.mark("the ask discipline asks again; the writer is held")
+	r.advance(200 * time.Millisecond)
+	r.rec.line("%s", r.q.occupancy())
+	r.rec.mark("the old report delivered, the new ask still queued")
+	for _, rep := range held {
+		r.n.Written(r.now, rep.end, rep.r)
+	}
+	promises("after the old report")
+	r.rec.mark("the writer runs")
+	r.advance(100 * time.Millisecond) // the filler's write ends 300ms after the first ask
+	r.run()
+	promises("after the new ask's write")
+	ftCheck(t, "ask-reissued", r.rec)
+}

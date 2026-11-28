@@ -314,10 +314,15 @@ type ftRig struct {
 }
 
 func newFTRig(t *testing.T, cfg Config, peer string, capacity int) *ftRig {
+	return newFTRigRoom(t, cfg, nil, peer, capacity)
+}
+
+// newFTRigRoom is newFTRig with the writer's room, when it is set (newNodeRigRoom).
+func newFTRigRoom(t *testing.T, cfg Config, room Room, peer string, capacity int) *ftRig {
 	rec := newFTRec()
 	q := newFTQueue(rec, capacity)
-	r := &ftRig{nodeRig: newNodeRig(t, cfg, func() Queue { return q }, peer), t: t, rec: rec, q: q, peer: peer,
-		got: map[chunkKey]bool{}}
+	r := &ftRig{nodeRig: newNodeRigRoom(t, cfg, nil, room, func() Queue { return q }, peer), t: t, rec: rec, q: q,
+		peer: peer, got: map[chunkKey]bool{}}
 	r.n.w.hooks.discarded = func(_ End, e Entry) { rec.line("drop %s", rec.entry(e)) }
 	return r
 }
