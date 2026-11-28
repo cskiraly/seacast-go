@@ -348,7 +348,7 @@ func TestWriterEviction(t *testing.T) {
 	a := r.w.Enqueue(e, Entry{ID: 3, Lane: LaneUrgent, Items: []EntryItem{holdingOf(3, g)}})
 	we := r.w.ends[e]
 	if a.Items[0].Fate != Queued || len(r.reports) != 1 || r.reports[0].Kind != ReportEvicted ||
-		describe(r.reports[0].Evicted[0]) != "g/2:answer" || len(we.owedAnswers) != 1 || we.owedAnswers[0].Index != 2 {
+		describe(r.reports[0].Evicted[0]) != "g/2:answer" || len(we.owedAnswers) != 1 || we.owedAnswers[0].Msg.(Chunk).Index != 2 {
 		t.Fatalf("answer evicted: receipt %s, reports %+v, owed answers %+v", receipts(a), r.reports, we.owedAnswers)
 	}
 	r.w.Enqueue(e, Entry{ID: 4, Lane: LaneUrgent, Items: []EntryItem{holdingOf(4, g)}})

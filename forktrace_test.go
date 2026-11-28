@@ -416,8 +416,8 @@ func (r *ftRig) owedAnswers() string {
 	we.mu.Lock()
 	defer we.mu.Unlock()
 	s := make([]string, len(we.owedAnswers))
-	for k, c := range we.owedAnswers {
-		s[k] = "msg:" + r.rec.role(c)
+	for k, it := range we.owedAnswers {
+		s[k] = "msg:" + r.rec.role(it.Msg.(Chunk))
 	}
 	return "[" + strings.Join(s, " ") + "]"
 }

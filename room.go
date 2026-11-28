@@ -11,6 +11,11 @@ import (
 // §4.11 in bytes, or a binding's own (Prysm's hose). The writer calls it under its peer lock, and a
 // room takes its own lock inside that one; a room never calls back into a writer except through
 // the events an end opened it with, which neither block nor lock a peer.
+//
+// A grant Before returned stays with the writer while it writes an urgent entry that came meanwhile,
+// and goes back at its next pop or when its queue closes. With a room shared by count (a hose), a
+// write that never ends would keep that grant from every other peer, so a binding that uses one
+// bounds its writes in time, as Prysm's does with its stream's write deadline.
 type Room interface {
 	// Open starts an attached queue's use of the room.
 	Open(q QueueRef, events RoomEvents)

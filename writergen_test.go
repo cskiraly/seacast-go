@@ -221,3 +221,33 @@ func TestWriterRetiresQueue(t *testing.T) {
 		}
 	}
 }
+
+// TestWriterFragmentAfterReplaceWakes: the next queue's dispatcher took the attachment's wake and
+// sleeps. A fragment put after the replacement is recovered as owed, and the recovery wakes the
+// dispatcher, which would otherwise sleep with the answer owed.
+func TestWriterFragmentAfterReplaceWakes(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	sq := &splitQueue{Queue: NewQueue(4, nil)}
+	e, _ := r.end(1, sq)
+	we := r.w.ends[e]
+	sq.between = func() {
+		r.w.attach(e, NewQueue(4, nil))
+		for drained := false; !drained; { // the next dispatcher takes each wake pending, and sleeps
+			select {
+			case <-we.wake:
+			default:
+				drained = true
+			}
+		}
+	}
+	a := r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{answer(1, g, 1), answer(2, g, 2)}})
+	if a.Items[1].Recovery != RecoverOwedAnswer {
+		t.Fatalf("the second fragment after the replacement: %s", receipts(a))
+	}
+	select {
+	case <-we.wake:
+	default:
+		t.Fatal("the second fragment's answer is owed, and no wake is pending")
+	}
+}

@@ -83,8 +83,8 @@ type writerEnd struct {
 	ref           QueueRef
 	q             Queue // nil while no queue is attached
 	owedRelations []EntryItem
-	owedAnswers   []Chunk
-	owed          groupSet // offers owed
+	owedAnswers   []EntryItem // as they were refused: their ids and binding parts stay
+	owed          groupSet    // offers owed
 	pushed        groupSet
 	sentTo        groupSet
 	offeredTo     groupSet
@@ -518,6 +518,7 @@ func (w *Writer) pushParts(we *writerEnd, ref QueueRef, fp FragmentPusher, e Ent
 		if we.ref != ref || we.q == nil {
 			out := w.stale(we, f, rec)
 			we.mu.Unlock()
+			we.signal() // what it recovered is owed now: the queue attached writes it
 			return out
 		}
 		w.pushFragment(we, f, nil, rec)
@@ -754,7 +755,7 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 			if !w.live(m.Group) {
 				return RecoverNone
 			}
-			we.owedAnswers = append(we.owedAnswers, m)
+			we.owedAnswers = append(we.owedAnswers, it)
 			return RecoverOwedAnswer
 		case it.Marks&MarkPush != 0:
 			if w.pushQueued(we, m.Group, m.Index) {
@@ -1208,14 +1209,7 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, RoomWait, error) {
 // the protocol's chunks, which it may not pass (rpc_queue's hasDataLocked and replayLead). Under
 // q's lock.
 func dataWaits(q Queue) bool {
-	n := q.Len(LaneNormal)
-	lead := n
-	for k := range n {
-		if e := q.At(LaneNormal, k); !e.replay() && !e.payload() {
-			lead = k
-			break
-		}
-	}
+	n, lead := q.Len(LaneNormal), replayLead(q)
 	for k := range n {
 		e := q.At(LaneNormal, k)
 		if e.replay() && k >= lead {
@@ -1226,6 +1220,19 @@ func dataWaits(q Queue) bool {
 		}
 	}
 	return false
+}
+
+// replayLead is the place of q's first normal entry that is neither a replayed answer nor the
+// protocol's chunks alone: a replayed answer behind it waits for it, and is neither chosen past it
+// nor counted for the room's wait (rpc_queue's replayLead). Under q's lock.
+func replayLead(q Queue) int {
+	n := q.Len(LaneNormal)
+	for k := range n {
+		if e := q.At(LaneNormal, k); !e.replay() && !e.payload() {
+			return k
+		}
+	}
+	return n
 }
 
 // discardQueued is discard_queued(g) (seacast-lite.md §4.6): g's chunks, offers and asks leave every
@@ -1246,7 +1253,7 @@ func (w *Writer) discardQueued(g GroupID) int {
 		we.mu.Lock()
 		delete(we.owed, g)
 		delete(we.pushed, g) // its pushes queued go unwritten
-		we.owedAnswers = slices.DeleteFunc(we.owedAnswers, func(c Chunk) bool { return c.Group == g })
+		we.owedAnswers = slices.DeleteFunc(we.owedAnswers, func(it EntryItem) bool { return it.Msg.(Chunk).Group == g })
 		n += takeQueued(we, of, nil)
 		we.mu.Unlock()
 	}
@@ -1352,7 +1359,10 @@ func (w *Writer) dropTiedAsks(end End, g GroupID, i uint32) []endAsk {
 
 // queueOwed is queue_owed_relations and the owed answers of next_to_send, under we's lock: owed
 // relations in order while the queue takes them, a JOIN on the urgent lane, then the owed answers
-// while the queue takes them, each marked a replay, which takes no place from a later push.
+// while the queue takes them, each marked a replay, which takes no place from a later push. Each
+// answer owed when the pass starts is replayed at most once in it: a queue that evicts an answer
+// for the replay makes that one owed in turn, for the next pass (as rpc_queue's
+// requeueOwedAnswersLocked stops at the queue's length).
 func (w *Writer) queueOwed(we *writerEnd) {
 	for len(we.owedRelations) > 0 {
 		it := we.owedRelations[0]
@@ -1372,14 +1382,15 @@ func (w *Writer) queueOwed(we *writerEnd) {
 		we.owedRelations = we.owedRelations[1:]
 		w.admitted(we, it)
 	}
-	for len(we.owedAnswers) > 0 {
-		c := we.owedAnswers[0]
-		if !w.live(c.Group) {
+	for n := len(we.owedAnswers); n > 0 && len(we.owedAnswers) > 0; n-- {
+		it := we.owedAnswers[0]
+		if !w.live(it.Msg.(Chunk).Group) {
 			we.owedAnswers = we.owedAnswers[1:]
 			continue
 		}
+		it.Marks |= MarkReplay
 		we.q.Lock()
-		res := we.q.Push(Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: c, Marks: MarkSolicited | MarkReplay}}})
+		res := we.q.Push(Entry{Lane: LaneNormal, Items: []EntryItem{it}})
 		we.q.Unlock()
 		for _, v := range res.Evicted {
 			w.recoverEvicted(we, v)
@@ -1394,7 +1405,8 @@ func (w *Writer) queueOwed(we *writerEnd) {
 // choose is seacast.md §4.12's choice among the normal lane: a control-only head goes at once; a
 // source's own chunks first, the rarest with card 9; then the rarest up to the first control-only
 // entry, or the head. An entry that carries a relation beside its chunk is a candidate only if no
-// earlier entry carries one: the relations keep their order (§4.1). Under the queue's lock.
+// earlier entry carries one: the relations keep their order (§4.1). A replayed answer behind
+// replayLead is no candidate. Under the queue's lock.
 func (w *Writer) choose(q Queue) int {
 	n := q.Len(LaneNormal)
 	if q.At(LaneNormal, 0).chunkItem() < 0 {
@@ -1424,12 +1436,13 @@ func (w *Writer) choose(q Queue) int {
 		return 0
 	}
 	var ks []int
+	lead := replayLead(q)
 	for k := range n {
 		e := q.At(LaneNormal, k)
 		if e.chunkItem() < 0 {
 			break
 		}
-		if movable(k, e) {
+		if movable(k, e) && !(e.replay() && k >= lead) {
 			ks = append(ks, k)
 		}
 	}

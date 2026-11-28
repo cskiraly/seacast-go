@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,7 +24,7 @@ func TestWriterReplayTakesNoPlace(t *testing.T) {
 	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 1)}})
 	we := r.w.ends[e]
 	we.mu.Lock()
-	we.owedAnswers = append(we.owedAnswers, chunkOf(g, 2))
+	oweAnswer(we, answer(0, g, 2))
 	r.w.queueOwed(we)
 	replayed := len(we.owedAnswers) == 0
 	we.mu.Unlock()
@@ -108,5 +109,97 @@ func TestFTHoseFollowsTheFork(t *testing.T) {
 	h.Release(q, g, []uint32{1, 2}, time.Time{}) // repeated: nothing new
 	if got := h.note(); got != "hose 1 of 4 in flight, 0 waiting, 2 slots taken" {
 		t.Fatalf("after a repeated holding: %s", got)
+	}
+}
+
+// oweAnswer makes it an answer owed to we's peer, as a refusal's recovery does. Under we's lock.
+func oweAnswer(we *writerEnd, it EntryItem) {
+	we.owedAnswers = append(we.owedAnswers, it)
+}
+
+// classQueue keeps one answer at a time: an answer pushed evicts the one queued. It refuses every
+// push past limit, so that a writer that never stops pushing does stop.
+type classQueue struct {
+	boundedQueue
+	limit, pushes int
+}
+
+func (q *classQueue) Push(e Entry) PushResult {
+	q.pushes++
+	if q.pushes > q.limit {
+		return PushResult{}
+	}
+	isAnswer := func(e Entry) bool { c := e.chunkItem(); return c >= 0 && e.Items[c].Marks&MarkSolicited != 0 }
+	if isAnswer(e) {
+		for i, v := range q.lanes[LaneNormal] {
+			if isAnswer(v) {
+				q.Remove(LaneNormal, i)
+				res := q.boundedQueue.Push(e)
+				res.Evicted = append(res.Evicted, v)
+				return res
+			}
+		}
+	}
+	return q.boundedQueue.Push(e)
+}
+
+// TestWriterReplayEvictionEnds: answer A is queued and B owed, in a queue that keeps one answer.
+// Replaying B evicts A, which is owed in turn; the writer replays each answer owed at most once a
+// pass, and does not go on replaying the two in turn.
+func TestWriterReplayEvictionEnds(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	cq := &classQueue{boundedQueue: boundedQueue{capacity: 8}, limit: 16}
+	e, _ := r.end(1, cq)
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{answer(1, g, 1)}})
+	we := r.w.ends[e]
+	we.mu.Lock()
+	oweAnswer(we, answer(2, g, 2))
+	cq.pushes = 0
+	r.w.queueOwed(we)
+	owed := len(we.owedAnswers)
+	we.mu.Unlock()
+	if cq.pushes > 1 || owed != 1 {
+		t.Fatalf("one pass replayed %d times, %d answers left owed; want one push, A owed", cq.pushes, owed)
+	}
+}
+
+// TestWriterRarestKeepsReplayBehind: with card 9, an owed answer replayed behind an entry that
+// carries a host's data beside a chunk is not chosen past it, however rare its chunk (rpc_queue's
+// replayLead).
+func TestWriterRarestKeepsReplayBehind(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{Rarest: true})
+	e, q := r.end(1, NewQueue(8, nil))
+	other := End{kind: ExchangeLink, number: 2, generation: 1}
+	r.w.attach(other, NewQueue(1, nil))
+	r.w.notePeerHas(other, g, bitsOf(1)) // g/1 has a holder, g/2 none
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 1), {ID: 2, Wire: "stock publish", Marks: MarkData}}})
+	we := r.w.ends[e]
+	we.mu.Lock()
+	oweAnswer(we, answer(3, g, 2))
+	we.mu.Unlock()
+	b, ok := r.poll(q)
+	if got := describe(b.Entry); !ok || !strings.HasPrefix(got, "g/1") {
+		t.Fatalf("the first write %q, want the entry with the host's data", got)
+	}
+}
+
+// TestWriterReplayKeepsItem: an answer a full queue refuses is owed as its item, and its replay
+// writes it with its id and the binding's part as they were made.
+func TestWriterReplayKeepsItem(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	e, q := r.end(1, NewQueue(1, nil))
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{filler(1)}})
+	it := answer(2, g, 2)
+	it.Wire = "prepared"
+	if a := r.w.Enqueue(e, Entry{ID: 2, Items: []EntryItem{it}}); a.Items[0].Recovery != RecoverOwedAnswer {
+		t.Fatalf("the answer refused: %s", receipts(a))
+	}
+	r.poll(q) // the filler
+	b, ok := r.poll(q)
+	if !ok || len(b.Entry.Items) != 1 || b.Entry.Items[0].ID != 2 || b.Entry.Items[0].Wire != "prepared" {
+		t.Fatalf("the replay wrote %+v, want item 2 with its wire part", b.Entry.Items)
 	}
 }

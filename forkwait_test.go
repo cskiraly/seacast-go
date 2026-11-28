@@ -376,7 +376,7 @@ func TestWriterDiscardQueued(t *testing.T) {
 	we := w.ends[end]
 	we.mu.Lock()
 	we.owed = groupSet{g: bitsOf(5), o: bitsOf(5)}
-	we.owedAnswers = []Chunk{rigChunk(g, 6), rigChunk(o, 6)}
+	we.owedAnswers = []EntryItem{{Msg: rigChunk(g, 6), Marks: MarkSolicited}, {Msg: rigChunk(o, 6), Marks: MarkSolicited}}
 	we.mu.Unlock()
 	if n := w.discardQueued(g); n != 3 {
 		t.Errorf("discard_queued changed %d entries, want 3", n)
