@@ -282,10 +282,12 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	}
 	n.count(nrOriginAcked)
 	n.sendHolding(g, n.scope(g))
-	var b Bits
-	b.Set(i)
-	for _, p := range offer {
-		n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+	var one Bits
+	one.Set(i)
+	for _, p := range offer { // announce: less what p holds, was pushed or doesn't want
+		if b := OfferBits(n.peers, n.pushed, p, g, one, n.interest(p, g)); len(b) > 0 {
+			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+		}
 	}
 }
 

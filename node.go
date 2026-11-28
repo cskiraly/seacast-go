@@ -708,9 +708,14 @@ func (n *Node[P]) holding(g GroupID) Have {
 	return h
 }
 
-// sendHolding is send_have (§4.2): the node's holding of g to each of to.
+// sendHolding is send_have (§4.2): the node's holding of g to each of to. A holding that names no
+// chunk and claims nothing goes to no one: a peer's record of it only grows, so it would change
+// nothing. Only a group the node publishes has one, before any chunk of it is acknowledged.
 func (n *Node[P]) sendHolding(g GroupID, to []P) {
 	h := n.holding(g)
+	if h.Bits.Count() == 0 && !h.Complete && !h.ClaimAll {
+		return
+	}
 	for _, p := range to {
 		n.send(p, h, 0)
 	}
