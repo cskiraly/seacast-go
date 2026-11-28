@@ -80,7 +80,9 @@ const (
 	ObservedAccept ObservedVerdict = iota + 1
 	ObservedReject
 	ObservedIgnore
-	// ObservedThrottled: the host's validation was full, and the copy went unvalidated.
+	// ObservedThrottled: the host's validation was full, and the copy went unvalidated. The chunk is
+	// as if the copy had not come: the host forgets its id, which its seen cache marked before
+	// validation, so that a later copy is validated.
 	ObservedThrottled
 )
 
@@ -244,10 +246,13 @@ func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 	return DupAcked
 }
 
-// Validated observes the host's verdict v on a's copy. A reject marks the id, so that its later
+// Validated observes the host's verdict v on a's copy c. A reject marks the id, so that its later
 // copies are never acknowledged, after its group's expiry or its sender's going too; the sender's
-// penalty is the host's. An ignore is counted. An accept waits for PreDeliver and Delivered.
-func (n *Node[P]) Validated(now time.Time, a Attempt[P], v ObservedVerdict) {
+// penalty is the host's. An ignore is counted. A throttled copy marks nothing, and its sender's
+// promise of the chunk closes without a charge: the sender answered. The chunk stays missing, and
+// the retry an ask of it armed may ask the sender again. An accept waits for PreDeliver and
+// Delivered.
+func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerdict) {
 	n.now = now
 	switch v {
 	case ObservedReject:
@@ -255,6 +260,9 @@ func (n *Node[P]) Validated(now time.Time, a Attempt[P], v ObservedVerdict) {
 		n.count(nrRejected)
 	case ObservedIgnore:
 		n.count(nrIgnored)
+	case ObservedThrottled:
+		n.promises.CloseFrom(c.Group, c.Index, a.Peer)
+		n.count(nrThrottled)
 	}
 }
 

@@ -151,6 +151,7 @@ const (
 	nrDupUnacked
 	nrRejected
 	nrIgnored
+	nrThrottled
 	nrDelivered
 	nrKept
 	nrTied

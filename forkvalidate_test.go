@@ -2,8 +2,10 @@ package seacast
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The host's chunk path, replayed from the recorded binding's traces: a host that runs its own seen
@@ -12,7 +14,8 @@ import (
 
 // ftPipe is the recorded binding's pipeline for one topic. Its seen cache marks an id before
 // validation, as stock gossipsub does. Its validator holds each message until the scene gives a
-// verdict, and holds at most limit at a time (0: no limit); a message beyond it is throttled.
+// verdict, and holds at most limit at a time (0: no limit); a message beyond it is throttled, and its
+// id forgotten (ObservedThrottled), where the recorded binding kept it.
 type ftPipe struct {
 	r     *ftRig
 	topic Topic
@@ -32,7 +35,7 @@ func newFTPipe(r *ftRig, limit int) *ftPipe {
 	p := &ftPipe{r: r, topic: "seg/col/0", limit: limit, seen: map[string]bool{}, counts: map[string]int{}}
 	names := map[nodeRule]string{nrDelivered: "accepted", nrRejected: "rejected", nrIgnored: "ignored",
 		nrExpiredDropped: "expired-dropped", nrDupUnacked: "dup-unacked", nrDupAcked: "dup-acked",
-		nrKept: "pending", nrTied: "tied", nrReleased: "released"}
+		nrKept: "pending", nrTied: "tied", nrReleased: "released", nrThrottled: "throttled"}
 	r.n.hooks.rule = func(nr nodeRule) {
 		if s, ok := names[nr]; ok {
 			p.counts[s]++
@@ -71,7 +74,8 @@ func (p *ftPipe) recv(peer string, c Chunk) {
 		r.rec.line("validate %s", p.msg(c))
 		if p.limit > 0 && len(p.held) >= p.limit {
 			r.rec.line("reject (validation throttled) %s", p.msg(c))
-			r.n.Validated(r.now, a, ObservedThrottled)
+			delete(p.seen, id)
+			r.n.Validated(r.now, a, c, ObservedThrottled)
 			break
 		}
 		p.held = append(p.held, ftHeld{a, c})
@@ -96,7 +100,7 @@ func (p *ftPipe) give(v ObservedVerdict) {
 	h := p.held[0]
 	p.held = p.held[1:]
 	r.rec.line("verdict given: %s", map[ObservedVerdict]string{ObservedAccept: "accept", ObservedReject: "reject"}[v])
-	r.n.Validated(r.now, h.a, v)
+	r.n.Validated(r.now, h.a, h.c, v)
 	switch v {
 	case ObservedAccept:
 		if !r.n.PreDeliver(r.now, h.a, h.c) {
@@ -175,8 +179,10 @@ func TestForkTraceValidateDuplicate(t *testing.T) {
 }
 
 // TestForkTraceValidateThrottle: S's validator takes one message at a time. B's chunk 0 is held,
-// and chunk 1 comes meanwhile: it is throttled, and its id stays in the host's seen cache. After
-// chunk 0's accept, chunk 1 comes again: a duplicate, not acknowledged, and S never holds it.
+// and chunk 1 comes meanwhile: it is throttled. After chunk 0's accept, chunk 1 comes again. The
+// recorded binding kept the throttled id in its seen cache: the second copy was a duplicate, not
+// acknowledged, and S never held chunk 1. The host forgets it here, so the second copy is validated
+// and fills the chunk.
 func TestForkTraceValidateThrottle(t *testing.T) {
 	r := newFTRig(t, Config{}, "B", 8)
 	r.rec.detail = true
@@ -187,9 +193,66 @@ func TestForkTraceValidateThrottle(t *testing.T) {
 	p.recv("B", rigChunk(g, 1))
 	p.give(ObservedAccept)
 	p.recv("B", rigChunk(g, 1))
+	p.give(ObservedAccept)
 	r.rec.line("S holds chunk 0 %v, chunk 1 %v", r.n.mine.Held(g, 0), r.n.mine.Held(g, 1))
 	p.note("after", "accepted", "ignored", "dup-unacked", "dup-acked")
-	ftCheck(t, "validate-throttled", r.rec)
+	ftCheck(t, "validate-throttled", r.rec,
+		ftDiff{At: 11, With: []string{"validate msg:b on seg/col/0", "validation of msg:b held", "verdict given: accept",
+			"deliver msg:b on seg/col/0", "admit idontwant:[have4:G1{0 1}]", "written idontwant:[have4:G1{0 1}]"},
+			Why: throttledForgotten},
+		ftDiff{At: 12, With: []string{"S holds chunk 0 true, chunk 1 true"}, Why: throttledForgotten},
+		ftDiff{At: 13, With: []string{"after: accepted 2, ignored 0, dup-unacked 0, dup-acked 0"}, Why: throttledForgotten})
+}
+
+// throttledForgotten is why a throttled chunk's later copy is validated: the host forgets the
+// throttled id (ObservedThrottled). The recorded binding kept it in its seen cache, and dropped every
+// later copy as a duplicate.
+const throttledForgotten = "the host forgets a throttled id"
+
+// TestNodeThrottledAnswerAskedAgain: B answers S's ask of chunk 1, and S's validation throttles the
+// copy. B kept its promise: it is not parked, and the retry asks it again once the ask's window has
+// passed. Its second copy is validated and fills the chunk.
+func TestNodeThrottledAnswerAskedAgain(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	cfg.ParkTTL = 10 * time.Second
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	ask := "ask:" + string(g) + "/1"
+	if got := r.drain("B", nil); !slices.Equal(got, []string{ask}) {
+		t.Fatalf("written to B: %q, want the ask", got)
+	}
+	c := rigChunk(g, 1)
+	copyOf := func() Attempt[string] {
+		t.Helper()
+		adm, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
+		if adm != AdmitContinue {
+			t.Fatalf("B's copy admitted %v, want the host's pipeline to go on", adm)
+		}
+		return a
+	}
+	r.n.Validated(r.now, copyOf(), c, ObservedThrottled)
+	r.written()
+	if r.n.promises.Promised("B", g, 1) {
+		t.Fatal("B's promise of chunk 1 is still open after S's validation throttled its copy")
+	}
+	r.advance(2 * cfg.Promise)
+	if r.n.promises.Parked("B", g, r.now) {
+		t.Fatal("B is parked for a copy S's validation throttled")
+	}
+	if got := r.drain("B", nil); !slices.Equal(got, []string{ask}) {
+		t.Fatalf("written to B past the window: %q, want the ask again", got)
+	}
+	a := copyOf()
+	r.n.Validated(r.now, a, c, ObservedAccept)
+	if !r.n.PreDeliver(r.now, a, c) {
+		t.Fatal("B's second copy failed the second admission")
+	}
+	r.n.Delivered(r.now, a, c)
+	if !r.n.mine.Held(g, 1) {
+		t.Fatal("S does not hold chunk 1 after B's second copy")
+	}
 }
 
 // TestNodeExpireUnpushes: a push of a group that expires while it is queued is no longer the node's
