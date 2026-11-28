@@ -79,6 +79,8 @@ type memNode struct {
 	reports []memReport
 	// draw is where the gossip's next draw starts among the eligible links.
 	draw int
+	// one is the frame of one message that onMessage hands the node.
+	one [1]Message
 }
 
 // memReport is one writer's report for the node, for an end.
@@ -246,7 +248,9 @@ func (n *memNode) remember(c Chunk) { n.node().remember(c) }
 
 // onMessage is a frame from the node's link to from, handed to the node.
 func (n *memNode) onMessage(from int, m Message) {
-	n.node().Frame(n.net.now, n.ends[from], m)
+	n.one[0] = m
+	n.node().Frame(n.net.now, n.ends[from], Frame(n.one[:]))
+	n.one[0] = nil
 	n.written()
 }
 

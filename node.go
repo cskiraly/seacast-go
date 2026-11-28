@@ -2,7 +2,6 @@ package seacast
 
 import (
 	"cmp"
-	"math/bits"
 	"slices"
 	"time"
 )
@@ -220,59 +219,147 @@ func (n *Node[P]) Known(now time.Time, g GroupID) {
 	n.open[g] = true
 }
 
-// Frame is one message from the peer at end (§4's on_frame, one message a frame): a chunk, a
-// relation's message, a holding or an offer, or an ask.
-func (n *Node[P]) Frame(now time.Time, end End, m Message) {
+// Frame is one frame from the peer at end (§4's on_frame): its JOINs, then its chunks, then its
+// offers, which make asks, then its asks, which make answers, then its GRAFTs and PRUNEs, then its
+// holdings, and one response (respond). An offer for a type the link has not joined is ignored;
+// without AskOnOffer an offer is only checked (ValidHave). The node keeps none of f.
+func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 	n.now = now
-	from, ok := n.endPeer[end]
+	p, ok := n.endPeer[end]
 	if !ok {
 		return
 	}
-	switch m := m.(type) {
-	case Chunk:
-		n.count(nrAccept)
-		OnChunk(nodeChunkEnv[P]{n}, &n.asks, from, m, n.host.ChunkID(m))
-	case Join:
-		n.rel.OnJoin(n.relEnv(), from, m)
-	case Graft:
-		n.rel.OnGraft(n.relEnv(), from, m)
-	case Prune:
-		n.rel.OnPrune(n.relEnv(), from, m)
-	case Have:
-		if m.Offer {
-			n.onOffer(from, m)
-			return
-		}
-		n.count(nrPeerHas)
-		n.peers.OnHolding(nodeHoldEnv[P]{n}, from, m)
-		n.w.notePeerHas(end, m.Group, m.Bits)
-	case Want:
-		answer, _ := OnWant(nodeWantEnv[P]{n}, n.peers, n.served, from, m)
-		for _, i := range answer {
-			n.count(nrServe)
-			c, _ := n.chunk(m.Group, i)
-			n.answer(from, c)
+	ms := []Message(f)
+	for _, m := range ms {
+		if j, ok := m.(Join); ok {
+			n.rel.OnJoin(n.relEnv(), p, j)
 		}
 	}
+	for _, m := range ms {
+		if c, ok := m.(Chunk); ok {
+			n.count(nrAccept)
+			OnChunk(nodeChunkEnv[P]{n}, &n.asks, p, c, n.host.ChunkID(c))
+		}
+	}
+	var abuf [8]AskItem
+	asks := abuf[:0]
+	framed := false
+	for _, m := range ms {
+		h, ok := m.(Have)
+		if !ok || !h.Offer {
+			continue
+		}
+		n.count(nrOffered)
+		if !n.cfg.AskOnOffer {
+			if !ValidHave(h, n.indexCount(h.Group)) {
+				n.fault(p, FaultInvalidOffer)
+			}
+			continue
+		}
+		if !n.joined(p, h.Group.Type()) {
+			continue
+		}
+		if !framed { // §4.3's limits count the offer-bearing frames
+			n.ihave.Frame(p)
+			framed = true
+		}
+		for _, i := range OnOffer(nodeOfferEnv[P]{n}, &n.asks, p, h, n.now, n.cfg.Window) {
+			asks = append(asks, AskItem{Item: n.item(), Group: h.Group, Index: i, Purpose: AskOnOffer})
+		}
+	}
+	var buf [8]Chunk
+	answers := buf[:0]
+	for _, m := range ms {
+		w, ok := m.(Want)
+		if !ok {
+			continue
+		}
+		idx, _ := OnWant(nodeWantEnv[P]{n}, n.peers, n.served, p, w)
+		for _, i := range idx {
+			n.count(nrServe)
+			c, _ := n.chunk(w.Group, i)
+			answers = append(answers, c)
+		}
+	}
+	for _, m := range ms {
+		switch m := m.(type) {
+		case Graft:
+			n.rel.OnGraft(n.relEnv(), p, m)
+		case Prune:
+			n.rel.OnPrune(n.relEnv(), p, m)
+		}
+	}
+	for _, m := range ms {
+		if h, ok := m.(Have); ok && !h.Offer {
+			n.count(nrPeerHas)
+			n.peers.OnHolding(nodeHoldEnv[P]{n}, p, h)
+			n.w.notePeerHas(end, h.Group, h.Bits)
+		}
+	}
+	n.respond(p, asks, answers)
 }
 
-// onOffer is an offer from p: asked for through on_offer, its asks one WANT, or with AskOnOffer off
-// only checked.
-func (n *Node[P]) onOffer(p P, m Have) {
-	n.count(nrOffered)
-	if !n.cfg.AskOnOffer {
-		if !ValidHave(m, n.indexCount(m.Group)) {
-			n.fault(p, FaultInvalidOffer)
-		}
+// respond is seacast-lite.md §4.1's respond: each answer an entry of its own, recorded as pushed and
+// marked an answer, the asks riding on the first; without answers the asks are one entry. A refused
+// answer is owed by the writer. With Retry each ask arms its retry; its promise opens when it is
+// written (Written).
+func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
+	if len(asks) == 0 && len(answers) == 0 {
 		return
 	}
-	n.ihave.Frame(p)
-	var w Bits
-	for _, i := range OnOffer(nodeOfferEnv[P]{n}, &n.asks, p, m, n.now, n.cfg.Window) {
-		w.Set(i)
+	end := n.ends[p]
+	// ctl is the asks' items, with a place first for the answer they ride on; held is the asks
+	// they point to. One ask takes one allocation for both.
+	var ctl []EntryItem
+	var held []AskItem
+	switch len(asks) {
+	case 0:
+	case 1:
+		b := &struct {
+			items [2]EntryItem
+			ask   [1]AskItem
+		}{ask: [1]AskItem{asks[0]}}
+		ctl, held = b.items[:], b.ask[:]
+	default:
+		ctl, held = make([]EntryItem, 1+len(asks)), append([]AskItem(nil), asks...)
 	}
-	if len(w) > 0 {
-		n.want(p, m.Group, w)
+	for k := range held {
+		ctl[1+k] = EntryItem{ID: held[k].Item, Ask: &held[k]}
+	}
+	if len(held) > 0 && len(answers) == 0 {
+		n.w.enqueueEntry(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: ctl[1:]})
+	}
+	for k, c := range answers {
+		e, _ := n.pushed.Entry(p, c.Group)
+		e.Bits.Set(c.Index)
+		it := EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited}
+		if k == 0 && len(held) > 0 {
+			ctl[0] = it
+			n.w.enqueueEntry(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: ctl})
+		} else {
+			n.w.enqueueOne(end, n.entry(), LaneNormal, it)
+		}
+	}
+	if n.hooks.sent != nil {
+		n.hooks.sent(p, held)
+	}
+	n.armRetries(asks)
+}
+
+// want asks p for chunk i of g: the retry's ask, an entry of its own.
+func (n *Node[P]) want(p P, g GroupID, i uint32) {
+	asks := [1]AskItem{{Item: n.item(), Group: g, Index: i, Purpose: AskOnOffer}}
+	n.respond(p, asks[:], nil)
+}
+
+// armRetries arms, with Retry, each ask's retry for when its window has closed.
+func (n *Node[P]) armRetries(asks []AskItem) {
+	if !n.cfg.Retry {
+		return
+	}
+	for _, a := range asks {
+		g, i := a.Group, a.Index
+		n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retry(g, i) })
 	}
 }
 
@@ -365,12 +452,12 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 			return
 		}
 		at := r.At
-		for _, a := range r.WrittenAsks {
+		r.WrittenAsks(func(a AskItem) {
 			g, i := a.Group, a.Index
 			if n.promises.Open(g, i, p, at) {
 				n.after(TimerPromise, max(0, n.cfg.Promise-now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 			}
-		}
+		})
 	case ReportEvicted:
 		if r.RelationEvicted {
 			n.host.Event(NodeEvent{Kind: EventRelationEvicted, End: end})
@@ -412,35 +499,6 @@ func (n *Node[P]) send(p P, m Message, marks ChunkMarks) ItemReceipt {
 	return rec
 }
 
-// want asks p for w's indices of g, one ask item each in one entry, which the binding writes as one
-// WANT. With Retry each arms the retry for when the window has closed; its promise opens when the
-// ask is written (Written).
-func (n *Node[P]) want(p P, g GroupID, w Bits) {
-	items := make([]EntryItem, 0, w.Count())
-	asks := make([]AskItem, 0, cap(items))
-	for k, x := range w {
-		for x != 0 {
-			b := bits.TrailingZeros8(x)
-			x &^= 1 << b
-			id := n.item()
-			i := uint32(k)*8 + uint32(b) // lint:ignore uintcast -- a byte offset within MaxHaveBytes.
-			asks = append(asks, AskItem{Item: id, Group: g, Index: i, Purpose: AskOnOffer})
-			items = append(items, EntryItem{ID: id, Ask: &asks[len(asks)-1]})
-		}
-	}
-	n.w.enqueueEntry(n.ends[p], Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
-	if n.hooks.sent != nil {
-		n.hooks.sent(p, asks)
-	}
-	if !n.cfg.Retry {
-		return
-	}
-	for _, a := range asks {
-		i := a.Index
-		n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retry(g, i) })
-	}
-}
-
 // holding is the node's holding of g. It claims complete alone, never claim_all, which no rule here
 // sends. For a group the node publishes with Paced, it names what is acknowledged and is complete
 // once that is every chunk (OriginClaims).
@@ -465,14 +523,6 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 	}
 }
 
-// answer is an answer to p's ask: recorded as pushed, as every chunk sent to p is, and marked an
-// answer for the writer.
-func (n *Node[P]) answer(p P, c Chunk) {
-	e, _ := n.pushed.Entry(p, c.Group)
-	e.Bits.Set(c.Index)
-	n.send(p, c, MarkSolicited)
-}
-
 // push is a push of c to p, recorded as pushed.
 func (n *Node[P]) push(p P, c Chunk) {
 	e, _ := n.pushed.Entry(p, c.Group)
@@ -491,12 +541,12 @@ func (n *Node[P]) scope(g GroupID) []P {
 	return n.links
 }
 
-// joined says whether the link to p has joined type t. Without the node's relations no link sends
-// a JOIN, and every link counts as joined to the payload, as a gossipsub link to a topic both ends
+// joined says whether the link to p has joined type t: p's JOIN received, and ours sent and admitted
+// to the queue, not owed (§4.1's joined). Without the node's relations no link sends a JOIN, and every link counts as joined to the payload, as a gossipsub link to a topic both ends
 // subscribe to.
 func (n *Node[P]) joined(p P, t TypeID) bool {
 	if n.cfg.Relations {
-		return n.rel.Joined(p, t)
+		return n.rel.Joined(p, t) && n.w.Joined(n.ends[p], t)
 	}
 	return t == TypePayload
 }

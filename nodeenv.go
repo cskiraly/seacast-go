@@ -315,11 +315,7 @@ func (e nodeRetryEnv[P]) StopPull(g GroupID) bool {
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
 	e.n.after(TimerRetry, e.n.cfg.Window+e.n.cfg.RetrySlack, func() { e.n.retry(g, i) })
 }
-func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {
-	var w Bits
-	w.Set(i)
-	e.n.want(p, g, w)
-}
+func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32)   { e.n.want(p, g, i) }
 func (e nodeRetryEnv[P]) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
 func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
 	e.n.after(TimerLastResort, d, func() { e.n.askParked(g, i) })

@@ -347,8 +347,9 @@ func (w *Writer) enqueueOne(end End, id EntryID, lane Lane, it EntryItem) ItemRe
 	return rec[0]
 }
 
-// enqueueEntry is Enqueue of e, which carries no chunk, without the receipts: the node's asks, whose
-// promises open at their write.
+// enqueueEntry is Enqueue of e, which carries at most one chunk, without the receipts: the node's
+// asks, whose promises open at their write, alone or riding on an answer, whose refusal the writer
+// recovers.
 func (w *Writer) enqueueEntry(end End, e Entry) {
 	w.mu.Lock()
 	we := w.ends[end]
@@ -596,8 +597,19 @@ type Report struct {
 	EvictedAsks []AskItem
 	// RelationEvicted: the queue evicted a JOIN, GRAFT or PRUNE, which it must not.
 	RelationEvicted bool
-	WrittenAsks     []AskItem
-	Chunks          []Flight
+	// Written is the items the transport took (ReportWritten), as the batch carried them: its asks
+	// open their promises. The binding leaves the batch as it is after Done.
+	Written []EntryItem
+	Chunks  []Flight
+}
+
+// WrittenAsks calls f with each ask the report's write carried, in order.
+func (r Report) WrittenAsks(f func(AskItem)) {
+	for _, it := range r.Written {
+		if it.Ask != nil {
+			f(*it.Ask)
+		}
+	}
 }
 
 // Dispatch is the next entry to write to q's end (seacast.md §4.11's next_to_send): owed relations
@@ -913,11 +925,7 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
 	} else {
-		for _, it := range b.Entry.Items {
-			if it.Ask != nil {
-				r.WrittenAsks = append(r.WrittenAsks, *it.Ask)
-			}
-		}
+		r.Written = b.Entry.Items
 	}
 	w.post(q.End, r)
 }

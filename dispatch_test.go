@@ -144,7 +144,7 @@ func TestWriterReplyInPart(t *testing.T) {
 			break
 		}
 		order = append(order, describe(b.Entry))
-		asks = append(asks, r.reports[len(r.reports)-1].WrittenAsks...)
+		r.reports[len(r.reports)-1].WrittenAsks(func(a AskItem) { asks = append(asks, a) })
 	}
 	if got := strings.Join(order, " | "); got != "offer:filler[0] | g/1:answer ask:g/5 | g/2:answer" {
 		t.Fatalf("written %q", got)
