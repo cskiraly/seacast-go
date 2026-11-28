@@ -461,6 +461,9 @@ func (n *Node[P]) serveCount(g GroupID, i uint32, p P) int {
 // stored chunk's id for an ask by index) under that id, with the times it was given end's peer;
 // else the store's, fromStore, with no id.
 func (n *Node[P]) fetch(end End, g GroupID, i uint32, id string) (c Chunk, cid string, count int, fromStore, ok bool) {
+	if n.invalid(g) {
+		return Chunk{}, "", 0, false, false // resolve returns nothing for a group the node dropped
+	}
 	if n.cache != nil {
 		if id == "" {
 			if s, held := n.chunk(g, i); held {

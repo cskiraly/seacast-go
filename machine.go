@@ -180,6 +180,17 @@ func (m *Machine[E]) CheckCompletion(env Env, g GroupID) {
 	}
 }
 
+// Published is publish's completion (seacast.md §5.1): the source holds every chunk of g from the
+// start, so g is COMPLETE and its pull stopped at once, with no decode and no later duty. Its asks
+// and promises go, as at check_completion.
+func (m *Machine[E]) Published(env Env, g GroupID) {
+	s := m.Group(g)
+	s.State, s.StopPull, s.ReconsiderAt = Complete, true, time.Time{}
+	env.Event(g, EvCompleted)
+	env.DropQueuedAsks(g)
+	env.ClosePromises(g)
+}
+
 // Arm is arm(g, at): a later duty that fires at at unless re-armed or the group was taken up
 // meanwhile.
 func (m *Machine[E]) Arm(env Env, g GroupID, at time.Time) {

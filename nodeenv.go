@@ -76,7 +76,28 @@ func (e nodeEnv[P]) DropGroup(g GroupID) {
 }
 func (e nodeEnv[P]) StartDecode(g GroupID, op uint64) (int, bool) { return e.n.startDecode(g, op) }
 func (e nodeEnv[P]) JudgeProbe(GroupID)                           {}
-func (e nodeEnv[P]) SettleByClaims(GroupID) bool                  { return false }
+
+// SettleByClaims is reconsider's known_in_scope test: the node and its suppression scope's peers
+// hold every index of g by their holdings, so nothing is left to rebuild. A peer whose claim_all
+// came on a joined link counts for nothing, as an unverified claim (R5). The node keeps no claims of
+// its own yet, and no deferral on one.
+func (e nodeEnv[P]) SettleByClaims(g GroupID) bool {
+	n := e.n
+	c := n.indexCount(g)
+	if c <= 0 {
+		return false
+	}
+	var known Bits
+	if m := n.mine[g]; m != nil {
+		known.Or(m.Bits)
+	}
+	for _, q := range n.scope(g) {
+		if h := n.peers.Of(q, g); h != nil && !(h.ClaimAll && n.joined(q, g.Type())) {
+			known.Or(h.Bits)
+		}
+	}
+	return known.Count() >= c
+}
 
 // nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic, for a group that
 // expired or whose decode failed.
@@ -124,9 +145,14 @@ func (e nodeChunkEnv[P]) Rebuilt(g GroupID, i uint32) bool {
 	return b != nil && b.Has(i)
 }
 
-// Store keeps c as chunk i of g, rebuilt where it is not from the network.
+// Store keeps c as chunk i of g, rebuilt where it is not from the network, and then without its
+// id recorded (storeAt).
 func (e nodeChunkEnv[P]) Store(g GroupID, i uint32, c Chunk, net bool) {
-	e.n.keepAt(g, i, c)
+	if net {
+		e.n.keepAt(g, i, c)
+	} else {
+		e.n.storeAt(g, i, c)
+	}
 	if !net {
 		b := e.n.rebuilt[g]
 		if b == nil {
@@ -137,10 +163,7 @@ func (e nodeChunkEnv[P]) Store(g GroupID, i uint32, c Chunk, net bool) {
 	}
 }
 
-func (e nodeChunkEnv[P]) Invalid(g GroupID) bool {
-	s := e.n.m.Lookup(g)
-	return s != nil && s.State == Invalid
-}
+func (e nodeChunkEnv[P]) Invalid(g GroupID) bool { return e.n.invalid(g) }
 func (e nodeChunkEnv[P]) Verify(c Chunk) Verdict {
 	t, ok := e.n.objectType(c.Group)
 	if !ok {
@@ -168,7 +191,9 @@ func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
 		}
 		e.forwardOn(from, c, x.Group, x.Index)
 	}
-	n.remember(c)
+	if !n.invalid(c.Group) { // never a dropped group's (seacast.md §4.4)
+		n.remember(c)
+	}
 }
 
 // forwardOn is forward's work on one axis: c as chunk i of g.

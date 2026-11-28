@@ -499,7 +499,7 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		n.remember(c)
 	}
 	g := chunks[0].Group
-	n.m.CheckCompletion(n.env(), g)
+	n.m.Published(n.env(), g)
 	targets, sends := plan(g)
 	if n.cfg.Paced {
 		o := &Origin[P]{}
@@ -510,8 +510,8 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		for _, s := range sends {
 			if b, ok := o.Lead(s.Peer, s.Index); ok {
 				n.count(nrSourceLead)
-				_, done := OriginClaims(b, n.indexCount(g))
-				n.send(s.Peer, Have{Group: g, Bits: b, Complete: done}, 0)
+				all, done := OriginClaims(b, n.indexCount(g))
+				n.send(s.Peer, Have{Group: g, Bits: b, ClaimAll: all, Complete: done}, 0)
 			}
 			n.count(r)
 			n.push(s.Peer, chunks[s.Index])
@@ -711,19 +711,26 @@ func (n *Node[P]) send(p P, m Message, marks ChunkMarks) ItemReceipt {
 	return rec
 }
 
-// holding is the node's holding of g. It claims complete alone, never claim_all, which no rule here
-// sends. For a group the node publishes with Paced, it names what is acknowledged and is complete
-// once that is every chunk (OriginClaims).
+// holding is the node's holding of g (holding_of, seacast.md §4.2), with its claims as the gossipsub
+// binding sets them: claim_all while the group is decoded or once the node holds every index, and
+// complete once its pull stopped. Its bitmap names what the node holds, where seacast.md sets every
+// bit at the decode claim: a peer takes claim_all for the whole group either way. For a group the
+// node publishes with Paced, it names what is acknowledged, and claims both once that is every
+// chunk (OriginClaims).
 func (n *Node[P]) holding(g GroupID) Have {
 	if o := n.origin[g]; o != nil {
 		b := o.Acked()
-		_, done := OriginClaims(b, n.indexCount(g))
-		return Have{Group: g, Bits: b, Complete: done}
+		all, done := OriginClaims(b, n.indexCount(g))
+		return Have{Group: g, Bits: b, ClaimAll: all, Complete: done}
 	}
-	h := Have{Group: g, Complete: n.m.Lookup(g) != nil && n.m.Lookup(g).State == Complete}
+	h := Have{Group: g}
 	if e := n.mine[g]; e != nil {
 		h.Bits = append(Bits(nil), e.Bits...)
 	}
+	s := n.m.Lookup(g)
+	c := n.indexCount(g)
+	h.ClaimAll = s != nil && s.State == Decoding || c > 0 && h.Bits.Count() >= c
+	h.Complete = s != nil && s.StopPull
 	return h
 }
 
@@ -740,8 +747,7 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 	}
 }
 
-// push is a push of c to p, recorded as pushed.
-// push sends c to p as a push. A push the queue refuses or evicts is owed to p as an offer
+// push sends c to p as a push, recorded as pushed. A push the queue refuses or evicts is owed to p as an offer
 // (seacast.md §5.2's unpush): every push goes to a peer drawn from the relations or the source's
 // pool, the peers unpush owes, as they stand at the send.
 func (n *Node[P]) push(p P, c Chunk) {
@@ -805,19 +811,26 @@ func (n *Node[P]) keep(c Chunk) { n.keepAt(c.Group, c.Index, c) }
 
 // keepAt is keep with c stored as chunk i of g: a group it projects into (R4).
 func (n *Node[P]) keepAt(g GroupID, i uint32, c Chunk) {
-	if n.store != nil {
-		n.store.Put(g, i, c)
-	} else {
-		if n.chunks[g] == nil {
-			n.chunks[g] = map[uint32]Chunk{}
-		}
-		n.chunks[g][i] = c
-	}
+	n.storeAt(g, i, c)
 	mid := n.host.ChunkID(c)
 	n.ids[mid] = true
 	if n.seen != nil {
 		n.seen.MarkSeen(mid)
 	}
+}
+
+// storeAt stores c as chunk i of g and records nothing of its id: a chunk the node rebuilt, which
+// decode_group stores without mark_seen (seacast.md §4.6's options), so that a copy of it another
+// node pushes is validated and forwarded on the node's other axes.
+func (n *Node[P]) storeAt(g GroupID, i uint32, c Chunk) {
+	if n.store != nil {
+		n.store.Put(g, i, c)
+		return
+	}
+	if n.chunks[g] == nil {
+		n.chunks[g] = map[uint32]Chunk{}
+	}
+	n.chunks[g][i] = c
 }
 
 // chunk is chunk i of g, if the node stores it.
@@ -887,6 +900,12 @@ func (n *Node[P]) dutyFor(t TypeID) Duty {
 }
 
 // indexCount is g's index count, 0 for a type the node doesn't run.
+// invalid says whether the node dropped g: its decode failed (drop_group).
+func (n *Node[P]) invalid(g GroupID) bool {
+	s := n.m.Lookup(g)
+	return s != nil && s.State == Invalid
+}
+
 func (n *Node[P]) indexCount(g GroupID) int {
 	if t, ok := n.objectType(g); ok {
 		return t.IndexCount(g)

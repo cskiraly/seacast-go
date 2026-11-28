@@ -123,6 +123,7 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 			continue
 		}
 		ce.Store(g, x.Index, x.Chunk, false)
+		n.claim(g, x.Index)
 		ce.ServeStanding(g, x.Index)
 		ce.ServeWaitingProbe(g, x.Index)
 		for _, y := range ce.Project(x.Chunk) {
