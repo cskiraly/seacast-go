@@ -207,16 +207,18 @@ type nodeDeferEnv[P cmp.Ordered] struct{ nodeTieEnv[P] }
 
 func (e nodeDeferEnv[P]) Verify(c Chunk) Verdict { return nodeChunkEnv[P](e.nodeTieEnv).Verify(c) }
 
-// nodeReleaseEnv is a release's ReleaseEnv for the gate of the root that commits committed. The park
-// and the last resort's count are the node's Promises and LastResorts, and the offer table is its
-// own. A dropped offer closes the peer's promise; the recovery is the node's retry.
+// nodeReleaseEnv is a release's ReleaseEnv for the gate of a root, which commits the groups commits
+// says: the payload's bid one group, a validated header its cell groups. The park and the last
+// resort's count are the node's Promises and LastResorts, and the offer table is its own. A dropped
+// offer closes the peer's promise; the recovery is the node's retry.
 type nodeReleaseEnv[P cmp.Ordered] struct {
-	n         *Node[P]
-	committed GroupID
+	n       *Node[P]
+	commits func(GroupID) bool
 }
 
 func (e nodeReleaseEnv[P]) Expired(g GroupID) bool  { return e.n.expired[g] }
-func (e nodeReleaseEnv[P]) Commits(g GroupID) bool  { return g == e.committed }
+func (e nodeReleaseEnv[P]) Commits(g GroupID) bool  { return e.commits(g) }
+func (e nodeReleaseEnv[P]) Live(uint64) bool        { return true } // no slots: an expiry ends a group
 func (e nodeReleaseEnv[P]) LiftPark(p P, g GroupID) { e.n.promises.Unpark(p, g) }
 func (e nodeReleaseEnv[P]) IndexCount(g GroupID) (uint32, bool) {
 	return nodeTieEnv[P]{e.n}.IndexCount(g)

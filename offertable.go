@@ -212,3 +212,17 @@ func (o *Offers[P]) unlist(q P) {
 		delete(o.listed, q)
 	}
 }
+
+// Groups is the groups of which some peer has an offer that in selects, in order.
+func (o *Offers[P]) Groups(in func(GroupID) bool) []GroupID {
+	var gs []GroupID
+	for _, m := range o.offered {
+		for g := range m {
+			if in(g) && !slices.Contains(gs, g) {
+				gs = append(gs, g)
+			}
+		}
+	}
+	slices.Sort(gs)
+	return gs
+}

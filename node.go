@@ -97,6 +97,11 @@ type Node[P cmp.Ordered] struct {
 	expired map[GroupID]bool
 	lives   map[GroupID]uint64
 	op      uint64
+	// kept is the attempts of the copies Admit kept for their gate, by id; gates is the openings
+	// whose kept copies the host resumes, until FinishGate, numbered by gateSeq.
+	kept    map[string]Attempt[P]
+	gates   map[uint64]gateOpening
+	gateSeq uint64
 	// now is the time of the event the node is in.
 	now time.Time
 	// hooks are a test's views into the node's work.
@@ -147,6 +152,9 @@ const (
 	nrRejected
 	nrIgnored
 	nrDelivered
+	nrKept
+	nrTied
+	nrReleased
 	nrRules
 )
 
@@ -507,14 +515,14 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 	}
 }
 
-// BlockInstalled is the gate's opening for root (seacast-lite.md §4.2's on_block_installed),
-// through OpenGate: committed is the group the root commits, and every group under the root is
-// released. The copies kept resume level 1 at once, so nothing is left to finish.
-func (n *Node[P]) BlockInstalled(now time.Time, root [32]byte, committed GroupID) {
+// BlockInstalled is the gate's opening for root (seacast-lite.md §4.2's on_block_installed):
+// committed is the group the root commits, and every group under the root is released. The copies
+// Frame kept resume level 1 at once; those of the host's pipeline come back to the host (GateWork).
+func (n *Node[P]) BlockInstalled(now time.Time, root [32]byte, committed GroupID) GateWork[P] {
 	n.now = now
 	n.count(nrGate)
-	OpenGate(nodeGateEnv[P]{nodeReleaseEnv[P]{n, committed}}, &n.pending, &n.ties, root,
-		func(GroupID) bool { return true }, []GroupID{committed})
+	commits := func(g GroupID) bool { return g == committed }
+	return n.openGate(root, commits, func(GroupID) bool { return true }, []GroupID{committed})
 }
 
 // upkeep is the relations' upkeep for the payload at a heartbeat (§4.1's maintain_relations).

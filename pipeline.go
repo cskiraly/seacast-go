@@ -97,18 +97,21 @@ func (n *Node[P]) Admit(now time.Time, end End, c Chunk, id string) (Admission, 
 	if !ok {
 		return AdmitDrop, a
 	}
-	return n.admit(p, c, id, false), a
+	return n.admit(a, c, false), a
 }
 
-// admit is Admit's checks: validated skips the seen check, as the host's second admission does.
-func (n *Node[P]) admit(p P, c Chunk, id string, validated bool) Admission {
+// admit is Admit's checks on a's copy c: validated skips the seen check, as the host's second
+// admission does. A copy kept keeps its attempt, for the host to resume it at its gate's opening.
+func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
+	p, id := a.Peer, a.ID
 	if n.expired[c.Group] {
 		n.count(nrExpiredDropped)
 		return AdmitDrop
 	}
-	env := nodeChunkEnv[P]{n}
+	tied := n.ties.Tied(p, c.Group, c.Index)
 	if n.pending.Has(id) {
-		env.Tie(p, c) // another copy of one that waits: its sender too
+		nodeChunkEnv[P]{n}.Tie(p, c) // another copy of one that waits: its sender too
+		n.countTie(p, c, tied)
 		return AdmitTiedOnly
 	}
 	if n.authenticable(c.Group) {
@@ -123,10 +126,102 @@ func (n *Node[P]) admit(p P, c Chunk, id string, validated bool) Admission {
 		return AdmitContinue // the gate opened meanwhile
 	}
 	n.count(nrDefer)
+	n.countTie(p, c, tied)
 	if n.pending.Of(p) > kept {
+		n.count(nrKept)
+		if n.kept == nil {
+			n.kept = map[string]Attempt[P]{}
+		}
+		n.kept[id] = a
 		return AdmitKept
 	}
 	return AdmitTiedOnly
+}
+
+// countTie counts p's tie for c's chunk where it is new: p was not tied for it before (tied).
+func (n *Node[P]) countTie(p P, c Chunk, tied bool) {
+	if !tied && n.ties.Tied(p, c.Group, c.Index) {
+		n.count(nrTied)
+	}
+}
+
+// GateToken names a gate's opening whose kept copies the host resumes, until FinishGate ends it. The
+// zero token names none.
+type GateToken struct{ id uint64 }
+
+// KeptCopy is a copy the node kept while its gate was shut, with the attempt Admit stamped on it.
+type KeptCopy[P comparable] struct {
+	Attempt Attempt[P]
+	Chunk   Chunk
+}
+
+// GateWork is what a gate's opening leaves the host: the copies of its pipeline the node kept, in
+// the order they came, to resume through the pipeline after Admit (the seen check, validation,
+// PreDeliver and Delivered), and the token that finishes the opening once they are resumed
+// (FinishGate). With no such copy the opening is finished already, and the token is zero.
+type GateWork[P comparable] struct {
+	Token  GateToken
+	Copies []KeptCopy[P]
+}
+
+// gateOpening is an opening whose kept copies the host resumes: what FinishGate releases.
+type gateOpening struct {
+	root          [32]byte
+	commits, gate func(GroupID) bool
+	groups        []GroupID
+}
+
+// openGate opens root's gate for the groups gate selects, of which commits says which the root
+// commits: the copies kept for them leave the store in the order they came. Those Frame kept resume
+// level 1 at once; those of the host's pipeline go back to the host, and the rest of the opening
+// waits for FinishGate. Without them it runs now (ReleaseGate).
+func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, groups []GroupID) GateWork[P] {
+	env := nodeGateEnv[P]{nodeReleaseEnv[P]{n, commits}}
+	var work GateWork[P]
+	for _, w := range n.pending.Resume(root, gate) {
+		a, ok := n.kept[w.ID]
+		if !ok {
+			env.Resume(w) // a copy Frame kept: the node's own level 1
+			continue
+		}
+		delete(n.kept, w.ID) // of a live group: Expire drops the copies of its group
+		n.count(nrReleased)
+		work.Copies = append(work.Copies, KeptCopy[P]{Attempt: a, Chunk: w.Chunk})
+	}
+	if len(work.Copies) == 0 {
+		ReleaseGate(env, &n.ties, root, gate, groups)
+		return work
+	}
+	n.gateSeq++
+	if n.gates == nil {
+		n.gates = map[uint64]gateOpening{}
+	}
+	n.gates[n.gateSeq] = gateOpening{root: root, commits: commits, gate: gate, groups: groups}
+	work.Token = GateToken{n.gateSeq}
+	return work
+}
+
+// HeaderValidated is on_header_validated for root (seacast.md §4.2): the gates of root's cell
+// groups open, those the registry now finds authenticable, and the header commits each of them. The
+// kept copies go as at BlockInstalled; the groups whose ledger is retried are root's offered ones.
+func (n *Node[P]) HeaderValidated(now time.Time, root [32]byte) GateWork[P] {
+	n.now = now
+	n.count(nrGate)
+	gate := func(g GroupID) bool { return g.Type() != TypePayload && g.Key() == root && n.authenticable(g) }
+	return n.openGate(root, gate, gate, n.offers.Groups(gate))
+}
+
+// FinishGate ends the opening tok names, once the host resumed its kept copies: the ties release,
+// and the asks that came before the gate and the ledger of each group follow (ReleaseGate). A token
+// finished already, or the zero token, does nothing.
+func (n *Node[P]) FinishGate(now time.Time, tok GateToken) {
+	n.now = now
+	o, ok := n.gates[tok.id]
+	if !ok {
+		return
+	}
+	delete(n.gates, tok.id)
+	ReleaseGate(nodeGateEnv[P]{nodeReleaseEnv[P]{n, o.commits}}, &n.ties, o.root, o.gate, o.groups)
 }
 
 // Duplicate is the node's word on a later copy of a seen id, at the host's seen decision. The copy
@@ -172,7 +267,7 @@ func (n *Node[P]) PreDeliver(now time.Time, a Attempt[P], c Chunk) bool {
 		n.count(nrExpiredDropped)
 		return false
 	}
-	return n.admit(a.Peer, c, a.ID, true) == AdmitContinue
+	return n.admit(a, c, true) == AdmitContinue
 }
 
 // Delivered is the host's delivery of a's copy c: on_validated's accept. The id is seen and c fills
@@ -192,8 +287,8 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 // goes with it: its offers, tries and parked asks, its promises and last resorts, what is owed of
 // it and its queued chunks, offers and asks (discard_queued) with the pushes they recorded, its gossip
 // history and paced jobs.
-// The node's chunks and holding of g go too. Its kept copies and ties go at the next heartbeat
-// (drop_stale_waits). An attempt of g's lifetime acts on nothing after.
+// The node's chunks and holding of g go too, and its kept copies and ties (drop_stale_waits, which
+// the spec runs at the next heartbeat). An attempt of g's lifetime acts on nothing after.
 func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.now = now
 	if n.expired[g] {
@@ -204,6 +299,10 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	}
 	n.expired[g] = true
 	n.lives[g]++
+	never := func(GroupID) bool { return false }
+	for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, &n.pending, &n.ties) {
+		delete(n.kept, w.ID)
+	}
 	n.w.noteExpired(g)
 	n.forgetQueued(g)
 	for _, gs := range n.pushed {

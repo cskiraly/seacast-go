@@ -33,6 +33,14 @@ func OpenGate[P cmp.Ordered](env GateEnv[P], pending *Pending[P], ties *Ties[P],
 	for _, w := range pending.Resume(root, gate) {
 		env.Resume(w)
 	}
+	ReleaseGate(env, ties, root, gate, groups)
+}
+
+// ReleaseGate is the gate's opening once its kept copies resumed (OpenGate's second half, which a
+// host that resumes them through its own pipeline runs after them): the ties to the groups gate
+// selects release, and then, for each of groups in turn, the asks that came before the gate are
+// tested and each index of its ledger is retried.
+func ReleaseGate[P cmp.Ordered](env GateEnv[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool, groups []GroupID) {
 	ties.Release(env, root, gate)
 	for _, g := range groups {
 		env.DropOutside(g)
