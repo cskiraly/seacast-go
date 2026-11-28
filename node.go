@@ -45,10 +45,58 @@ type Node[P cmp.Ordered] struct {
 	// m is the group machine; rel the node's relations.
 	m   *Machine[struct{}]
 	rel *Relations[P]
+	// w is the node's writer; ends is each peer's link, and endPeer the peer at each end.
+	w        *Writer
+	ends     map[P]End
+	endPeer  map[End]P
+	nextEnd  uint64
+	nextItem ItemID
 }
 
-// newNode is a node that knows nothing yet.
-func newNode[P cmp.Ordered]() *Node[P] {
+// newNode is a node that knows nothing yet, which sends through w.
+func newNode[P cmp.Ordered](w *Writer) *Node[P] {
 	return &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
-		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P]()}
+		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
+		ends: map[P]End{}, endPeer: map[End]P{}}
+}
+
+// linkUp is a link to p: its end, made known to the writer.
+func (n *Node[P]) linkUp(p P) End {
+	n.nextEnd++
+	e := End{kind: ExchangeLink, number: n.nextEnd, generation: 1}
+	n.ends[p], n.endPeer[e] = e, p
+	n.w.open(e)
+	return e
+}
+
+// linkDown is the link to p closing: its end and what the writer keeps for it go.
+func (n *Node[P]) linkDown(p P) {
+	e, ok := n.ends[p]
+	if !ok {
+		return
+	}
+	delete(n.ends, p)
+	delete(n.endPeer, e)
+	n.w.close(e)
+}
+
+// item is a fresh item id.
+func (n *Node[P]) item() ItemID {
+	n.nextItem++
+	return n.nextItem
+}
+
+// send hands m to p's writer as one entry on its lane (seacast.md §4.11: holdings and JOINs urgent),
+// with marks for a chunk, and returns the receipt.
+func (n *Node[P]) send(p P, m Message, marks ChunkMarks) ItemReceipt {
+	lane := LaneNormal
+	switch m := m.(type) {
+	case Have:
+		if !m.Offer {
+			lane = LaneUrgent
+		}
+	case Join:
+		lane = LaneUrgent
+	}
+	return n.w.enqueueOne(n.ends[p], lane, EntryItem{ID: n.item(), Msg: m, Marks: marks})
 }

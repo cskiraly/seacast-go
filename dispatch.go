@@ -26,8 +26,8 @@ type Writer struct {
 
 	mu       sync.Mutex // the shared facts and the ends map
 	ends     map[End]*writerEnd
-	peerHas  map[End]map[GroupID]*Bits
-	mine     map[GroupID]*Bits
+	peerHas  map[End]groupSet
+	mine     groupSet
 	expired  map[GroupID]bool
 	nextItem ItemID
 	popOrder uint64
@@ -46,7 +46,7 @@ type WriterConfig struct {
 // NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
 func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg WriterConfig) *Writer {
 	w := &Writer{room: room, now: now, post: post, cfg: cfg, ends: map[End]*writerEnd{},
-		peerHas: map[End]map[GroupID]*Bits{}, mine: map[GroupID]*Bits{}, expired: map[GroupID]bool{}}
+		peerHas: map[End]groupSet{}, mine: groupSet{}, expired: map[GroupID]bool{}}
 	if t, ok := room.(TimedRoom); ok {
 		w.timed = t
 	}
@@ -62,10 +62,10 @@ type writerEnd struct {
 	q             Queue // nil while no queue is attached
 	owedRelations []EntryItem
 	owedAnswers   []Chunk
-	owed          map[GroupID]*Bits // offers owed
-	pushed        map[GroupID]*Bits
-	sentTo        map[GroupID]*Bits
-	offeredTo     map[GroupID]*Bits
+	owed          groupSet // offers owed
+	pushed        groupSet
+	sentTo        groupSet
+	offeredTo     groupSet
 	joined        map[TypeID]bool // our JOIN admitted to a queue
 	wake          chan struct{}
 	evicted       []Entry // victims to report once the lock is let go
@@ -74,14 +74,31 @@ type writerEnd struct {
 // ErrStaleQueue is Dispatch's answer for a queue no longer attached.
 var ErrStaleQueue = errors.New("seacast: queue no longer attached")
 
-func groupBits(m map[GroupID]*Bits, g GroupID) *Bits {
+// groupSet is indices by group, each group's bitmap held by value.
+type groupSet map[GroupID]Bits
+
+func (m groupSet) set(g GroupID, i uint32) {
 	b := m[g]
-	if b == nil {
-		b = &Bits{}
+	b.Set(i)
+	m[g] = b
+}
+
+func (m groupSet) clear(g GroupID, i uint32) {
+	if b, ok := m[g]; ok {
+		b.Clear(i)
 		m[g] = b
 	}
-	return b
 }
+
+// or folds enc into g's bitmap and returns the indices newly set.
+func (m groupSet) or(g GroupID, enc []byte) []uint32 {
+	b := m[g]
+	newly := b.Or(enc)
+	m[g] = b
+	return newly
+}
+
+func (m groupSet) has(g GroupID, i uint32) bool { return m[g].Has(i) }
 
 // --- The node's side: ends, queues and facts ---
 
@@ -90,10 +107,10 @@ func (w *Writer) open(end End) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ends[end] == nil {
-		w.ends[end] = &writerEnd{end: end, owed: map[GroupID]*Bits{}, pushed: map[GroupID]*Bits{},
-			sentTo: map[GroupID]*Bits{}, offeredTo: map[GroupID]*Bits{}, joined: map[TypeID]bool{},
+		w.ends[end] = &writerEnd{end: end, owed: make(groupSet, 4), pushed: make(groupSet, 4),
+			sentTo: groupSet{}, offeredTo: make(groupSet, 4), joined: map[TypeID]bool{},
 			wake: make(chan struct{}, 1)}
-		w.peerHas[end] = map[GroupID]*Bits{}
+		w.peerHas[end] = make(groupSet, 4)
 	}
 }
 
@@ -175,7 +192,7 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 		w.mu.Unlock()
 		return
 	}
-	newly := groupBits(m, g).Or(bits.Bytes())
+	newly := m.or(g, bits.Bytes())
 	we := w.ends[end]
 	w.mu.Unlock()
 	if we == nil || len(newly) == 0 {
@@ -193,7 +210,7 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 func (w *Writer) noteHeld(g GroupID, i uint32) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	groupBits(w.mine, g).Set(i)
+	w.mine.set(g, i)
 }
 
 // noteExpired records that g expired: nothing of it is owed or asked from now on.
@@ -220,8 +237,8 @@ func (w *Writer) OfferedTo(end End, g GroupID) Bits {
 	}
 	we.mu.Lock()
 	defer we.mu.Unlock()
-	if b := we.offeredTo[g]; b != nil {
-		return append(Bits(nil), (*b)...)
+	if b := we.offeredTo[g]; len(b) > 0 {
+		return append(Bits(nil), b...)
 	}
 	return nil
 }
@@ -276,9 +293,20 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 		}
 		return out
 	}
-	frags, pos := splitEntry(e)
-	for f, frag := range frags {
-		w.pushFragment(we, frag, pos[f], out.Items)
+	chunks := 0
+	for _, it := range e.Items {
+		if _, ok := it.chunk(); ok {
+			chunks++
+		}
+	}
+	if chunks <= 1 { // one fragment, the entry itself
+		e.Fragment = 1
+		w.pushFragment(we, e, nil, out.Items)
+	} else {
+		frags, pos := splitEntry(e)
+		for f, frag := range frags {
+			w.pushFragment(we, frag, pos[f], out.Items)
+		}
 	}
 	reports := w.takeEvicted(we)
 	we.mu.Unlock()
@@ -287,6 +315,31 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 		w.post(end, r)
 	}
 	return out
+}
+
+// enqueueOne is Enqueue of an entry of one item, with its one receipt: the node's own sends, without
+// the receipts' slice.
+func (w *Writer) enqueueOne(end End, lane Lane, it EntryItem) ItemReceipt {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	rec := [1]ItemReceipt{{Item: it.ID, QueueResult: QueueResult{Fate: Discarded, Cause: CauseMissingQueue}}}
+	if we == nil {
+		return rec[0]
+	}
+	we.mu.Lock()
+	if we.q == nil {
+		we.mu.Unlock()
+		return rec[0]
+	}
+	w.pushFragment(we, Entry{Fragment: 1, Lane: lane, Items: []EntryItem{it}}, nil, rec[:])
+	reports := w.takeEvicted(we)
+	we.mu.Unlock()
+	we.signal()
+	for _, r := range reports {
+		w.post(end, r)
+	}
+	return rec[0]
 }
 
 // splitEntry is the library's push of a logical entry: one chunk per fragment, the other items on
@@ -324,21 +377,28 @@ func splitEntry(e Entry) ([]Entry, [][]int) {
 	return frags, pos
 }
 
-// pushFragment pushes one fragment under we's lock and writes its items' receipts. A relation
-// behind an owed one joins the owed relations without a try (seacast.md §4.1's send_relation).
+// pushFragment pushes one fragment under we's lock and writes its items' receipts; pos maps the
+// fragment's items to the logical entry's, nil when they are the same. A relation behind an owed one
+// joins the owed relations without a try (seacast.md §4.1's send_relation).
 func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemReceipt) {
+	at := func(j int) int {
+		if pos == nil {
+			return j
+		}
+		return pos[j]
+	}
 	if len(we.owedRelations) > 0 {
 		kept := frag.Items[:0:0]
 		var keptPos []int
 		for j, it := range frag.Items {
 			if it.relation() {
 				we.owedRelations = append(we.owedRelations, it)
-				rec[pos[j]].Fragment = frag.Fragment
-				rec[pos[j]].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseBehindOwed, Recovery: RecoverOwedRelation}
+				rec[at(j)].Fragment = frag.Fragment
+				rec[at(j)].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseBehindOwed, Recovery: RecoverOwedRelation}
 				continue
 			}
 			kept = append(kept, it)
-			keptPos = append(keptPos, pos[j])
+			keptPos = append(keptPos, at(j))
 		}
 		frag.Items, pos = kept, keptPos
 		if len(frag.Items) == 0 {
@@ -352,13 +412,13 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 		w.recoverEvicted(we, v)
 	}
 	for j, it := range frag.Items {
-		rec[pos[j]].Fragment = frag.Fragment
+		rec[at(j)].Fragment = frag.Fragment
 		if res.Stored {
-			rec[pos[j]].QueueResult = QueueResult{Fate: Queued}
+			rec[at(j)].QueueResult = QueueResult{Fate: Queued}
 			w.admitted(we, it)
 			continue
 		}
-		rec[pos[j]].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseFull, Recovery: w.recoverRefused(we, it)}
+		rec[at(j)].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseFull, Recovery: w.recoverRefused(we, it)}
 	}
 }
 
@@ -366,10 +426,8 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 // and our JOIN's admitted bit.
 func (w *Writer) admitted(we *writerEnd, it EntryItem) {
 	if c, ok := it.chunk(); ok && it.Marks&MarkPush != 0 {
-		groupBits(we.pushed, c.Group).Set(c.Index)
-		if b := we.owed[c.Group]; b != nil {
-			b.Clear(c.Index)
-		}
+		we.pushed.set(c.Group, c.Index)
+		we.owed.clear(c.Group, c.Index)
 	}
 	if j, ok := it.Msg.(Join); ok {
 		we.joined[j.ObjectType] = true
@@ -396,7 +454,7 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 		return RecoverOwedRelation
 	case Have:
 		if m.Offer && w.live(m.Group) {
-			groupBits(we.owed, m.Group).Or(m.Bits.Bytes())
+			we.owed.or(m.Group, m.Bits.Bytes())
 			return RecoverOwedOffer
 		}
 		return RecoverNone
@@ -410,13 +468,11 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 // unpush takes index i of g out of what was pushed to we's peer, and owes it as an offer when the
 // push's marks say the peer is one to offer it to and g is live (seacast.md §5.2's unpush).
 func (w *Writer) unpush(we *writerEnd, marks ChunkMarks, g GroupID, i uint32) Recovery {
-	if b := we.pushed[g]; b != nil {
-		b.Clear(i)
-	}
+	we.pushed.clear(g, i)
 	if marks&MarkOweOffer == 0 || !w.live(g) {
 		return RecoverUnpushed
 	}
-	groupBits(we.owed, g).Set(i)
+	we.owed.set(g, i)
 	return RecoverOwedOffer
 }
 
@@ -499,7 +555,8 @@ type Report struct {
 	At          time.Time
 	Queue       QueueRef
 	PopOrder    uint64
-	Entries     []EntryID
+	Entry       EntryID   // the batch written, or not
+	Entries     []EntryID // the entries evicted
 	Evicted     []Entry
 	EvictedAsks []AskItem
 	// RelationEvicted: the queue evicted a JOIN, GRAFT or PRUNE, which it must not.
@@ -606,7 +663,7 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
 		q.Unlock()
 		out := w.filter(we, entry)
 		var flights []Flight
-		if c := out.chunkItem(); c >= 0 {
+		if c := out.chunkItem(); c >= 0 && need > 0 {
 			ch, _ := out.Items[c].chunk()
 			flights = []Flight{{Item: out.Items[c].ID, Group: ch.Group, Index: ch.Index, Bytes: need, Marks: out.Items[c].Marks}}
 		}
@@ -706,7 +763,7 @@ func (w *Writer) pick(q Queue, ks []int) int {
 		c, _ := e.Items[e.chunkItem()].chunk()
 		h := 0
 		for _, m := range w.peerHas {
-			if b := m[c.Group]; b != nil && b.Has(c.Index) {
+			if m.has(c.Group, c.Index) {
 				h++
 			}
 		}
@@ -721,48 +778,44 @@ func (w *Writer) pick(q Queue, ks []int) int {
 // peer reaches its threshold without is unpushed [c12], and an ask for a chunk the node holds, or of
 // a group past its lifetime, is dropped. Control rides on and survives.
 func (w *Writer) filter(we *writerEnd, e Entry) Entry {
-	out := Entry{ID: e.ID, Fragment: e.Fragment, Lane: e.Lane}
 	w.mu.Lock()
 	has := w.peerHas[we.end]
+	kept := e.Items[:0] // in place: the entry left the queue
 	for _, it := range e.Items {
 		if c, ok := it.chunk(); ok {
 			solicited := it.Marks&MarkSolicited != 0
-			if w.cfg.Cancel && has[c.Group] != nil && has[c.Group].Has(c.Index) {
+			if w.cfg.Cancel && has.has(c.Group, c.Index) {
 				continue
 			}
-			if w.cfg.Project && !solicited && w.projected(we, has, c.Group) {
-				w.mu.Unlock()
-				w.unpush(we, it.Marks, c.Group, c.Index)
-				w.mu.Lock()
-				continue
+			if w.cfg.Project {
+				if !solicited && w.projected(we, has, c.Group) {
+					w.mu.Unlock()
+					w.unpush(we, it.Marks, c.Group, c.Index)
+					w.mu.Lock()
+					continue
+				}
+				we.sentTo.set(c.Group, c.Index)
 			}
-			groupBits(we.sentTo, c.Group).Set(c.Index)
 		}
 		if a := it.Ask; a != nil {
-			if w.expired[a.Group] || (w.mine[a.Group] != nil && w.mine[a.Group].Has(a.Index)) {
+			if w.expired[a.Group] || w.mine.has(a.Group, a.Index) {
 				continue
 			}
 		}
-		out.Items = append(out.Items, it)
+		kept = append(kept, it)
 	}
 	w.mu.Unlock()
-	return out
+	e.Items = kept
+	return e
 }
 
 // projected is [c12], under w.mu: the peer reaches g's threshold with what it holds and what is on
 // its way, FAN_IN copies counted for each sent and not held.
-func (w *Writer) projected(we *writerEnd, has map[GroupID]*Bits, g GroupID) bool {
+func (w *Writer) projected(we *writerEnd, has groupSet, g GroupID) bool {
 	if w.cfg.Need == nil {
 		return false
 	}
-	var h, s Bits
-	if b := has[g]; b != nil {
-		h = *b
-	}
-	if b := we.sentTo[g]; b != nil {
-		s = *b
-	}
-	return Projected(h, s, w.cfg.Need(g), w.cfg.FanIn)
+	return Projected(has[g], we.sentTo[g], w.cfg.Need(g), w.cfg.FanIn)
 }
 
 // finish adds the owed offers to e (with_owed), records the offers that leave (noted), and makes the
@@ -783,18 +836,11 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 	w.mu.Lock()
 	has := w.peerHas[we.end]
 	for _, g := range gs {
-		var pushed, held Bits
-		if b := we.pushed[g]; b != nil {
-			pushed = *b
-		}
-		if b := has[g]; b != nil {
-			held = *b
-		}
 		var carry []uint32
 		if hasChunk && carried == g {
 			carry = []uint32{carriedIdx}
 		}
-		b := OwedOffer(*we.owed[g], pushed, held, carry)
+		b := OwedOffer(we.owed[g], we.pushed[g], has[g], carry)
 		delete(we.owed, g)
 		if b.Count() > 0 {
 			e.Items = append(e.Items, EntryItem{Msg: Have{Group: g, Bits: b, Offer: true}})
@@ -809,7 +855,7 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 	w.mu.Unlock()
 	for _, it := range e.Items {
 		if h, ok := it.Msg.(Have); ok && h.Offer {
-			groupBits(we.offeredTo, h.Group).Or(h.Bits.Bytes())
+			we.offeredTo.or(h.Group, h.Bits.Bytes())
 		}
 	}
 	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights}, true
@@ -828,7 +874,7 @@ func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 // the node. A batch that was not written opens no promise.
 func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	w.room.Writing(q, false)
-	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entries: []EntryID{b.Entry.ID}, Chunks: b.flights}
+	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entry: b.Entry.ID, Chunks: b.flights}
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
 	} else {

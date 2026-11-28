@@ -374,7 +374,7 @@ func TestWriterEviction(t *testing.T) {
 	r.w.noteExpired("h")
 	r.w.Enqueue(e, Entry{ID: 7, Lane: LaneUrgent, Items: []EntryItem{holdingOf(7, g)}}) // evicts g/3
 	r.w.Enqueue(e, Entry{ID: 8, Lane: LaneUrgent, Items: []EntryItem{holdingOf(8, g)}}) // evicts h/1
-	if we.owed["h"] != nil && we.owed["h"].Count() > 0 {
+	if we.owed["h"].Count() > 0 {
 		t.Fatalf("an expired group's push owed: %v", we.owed["h"])
 	}
 	if !we.owed[g].Has(3) {
@@ -384,7 +384,7 @@ func TestWriterEviction(t *testing.T) {
 		r.poll(q)
 	}
 	r.w.Enqueue(e, Entry{ID: 9, Items: []EntryItem{pushOf(9, g, 3)}})
-	if we.owed[g] != nil && we.owed[g].Has(3) {
+	if we.owed[g].Has(3) {
 		t.Fatal("a push of g/3 left its owed offer")
 	}
 
@@ -470,7 +470,7 @@ func TestWriterNextToSend(t *testing.T) {
 	// and neither: an offer of 4 alone.
 	we := r.w.ends[e]
 	we.mu.Lock()
-	groupBits(we.owed, g).Set(6)
+	we.owed.set(g, 6)
 	we.mu.Unlock()
 	var six Bits
 	six.Set(6)
@@ -479,7 +479,7 @@ func TestWriterNextToSend(t *testing.T) {
 		t.Fatalf("an offer of nothing: %q", describe(b.Entry))
 	}
 	we.mu.Lock()
-	groupBits(we.owed, g).Set(4)
+	we.owed.set(g, 4)
 	we.mu.Unlock()
 	if b, ok := r.poll(q); !ok || describe(b.Entry) != "offer:g[4]" {
 		t.Fatalf("owed offers on their own: %q %v", describe(b.Entry), ok)

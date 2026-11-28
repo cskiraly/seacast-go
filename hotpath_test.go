@@ -123,6 +123,9 @@ func hotAllocs(t *testing.T, c hotCase) uint64 {
 }
 
 func TestHotPathAllocs(t *testing.T) {
+	if raceOn {
+		t.Skip("the race detector's instrumentation allocates")
+	}
 	var b strings.Builder
 	b.WriteString("# Allocations per frame handled on the hot path (hotpath_test.go): the case, then its allocations.\n")
 	got := map[string]uint64{}

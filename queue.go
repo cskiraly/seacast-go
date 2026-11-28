@@ -20,7 +20,11 @@ type Queue interface {
 // NewQueue is the library's queue: capacity places over both lanes, refused when full, nothing
 // evicted. wireSize prices an entry for the byte room; nil prices every entry at zero.
 func NewQueue(capacity int, wireSize func(End, Entry) int) Queue {
-	return &boundedQueue{capacity: capacity, wireSize: wireSize}
+	q := &boundedQueue{capacity: capacity, wireSize: wireSize}
+	for l := range q.lanes {
+		q.lanes[l] = make([]Entry, 0, min(capacity, 8))
+	}
+	return q
 }
 
 type boundedQueue struct {

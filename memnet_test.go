@@ -78,6 +78,42 @@ type memNode struct {
 	net        *memNet
 	events     []Event
 	faults     []memFault // what the node's score would be told, in order
+	// refs is the queue attached to each link's end, which flush writes from.
+	refs map[int]QueueRef
+}
+
+// memQueueCap is a link's queue: room for anything a test sends, so no send is refused.
+const memQueueCap = 1 << 20
+
+// send is the node's send of m to p through its writer, written to the stream at once: the writer's
+// queue is flushed after each send, so the frames go out in the order the rules sent them.
+func (n *memNode) send(p int, m Message) { n.sendMarked(p, m, 0) }
+
+// sendMarked is send with a chunk's marks.
+func (n *memNode) sendMarked(p int, m Message, marks ChunkMarks) {
+	n.Node.send(p, m, marks)
+	n.flush(p)
+}
+
+// flush writes every entry the writer has for p to the stream, in the order it hands them out.
+func (n *memNode) flush(p int) {
+	ref := n.refs[p]
+	for {
+		b, ok, err := n.w.Poll(ref)
+		if err != nil {
+			n.net.t.Fatalf("node %d to %d: %v", n.id, p, err)
+		}
+		if !ok {
+			return
+		}
+		b, mode := n.w.Finalize(ref, b)
+		if mode == WriteBytes {
+			for _, it := range b.Entry.Items {
+				n.net.send(n.id, p, it.Msg)
+			}
+		}
+		n.w.Done(ref, b, WriteOK, n.net.now)
+	}
 }
 
 // The core's state that the tests read goes through these accessors. When the state moves into the
@@ -171,14 +207,19 @@ func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
 		now: memNow}
 	for i := range n {
-		net.nodes = append(net.nodes, &memNode{Node: newNode[int](), id: i, forward: forward[i],
-			asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{}, net: net})
+		clock := func() time.Time { return net.now }
+		w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock, func(End, Report) {}, WriterConfig{})
+		net.nodes = append(net.nodes, &memNode{Node: newNode[int](w), id: i, forward: forward[i],
+			asked: map[GroupID]*Bits{}, store: map[GroupID]map[uint32]Chunk{}, seen: map[string]bool{}, net: net,
+			refs: map[int]QueueRef{}})
 	}
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
 			net.streams[d] = &bytes.Buffer{}
 			net.order = append(net.order, d)
-			net.nodes[d[0]].links = append(net.nodes[d[0]].links, d[1])
+			n := net.nodes[d[0]]
+			n.links = append(n.links, d[1])
+			n.refs[d[1]] = n.w.attach(n.linkUp(d[1]), NewQueue(memQueueCap, nil))
 		}
 	}
 	if _, test := t.(*testing.T); test {
@@ -264,6 +305,8 @@ func (net *memNet) closeLink(a, b int) {
 		n := net.nodes[d[0]]
 		n.links = slices.DeleteFunc(n.links, func(p int) bool { return p == d[1] })
 		n.gone(d[1])
+		n.linkDown(d[1])
+		delete(n.refs, d[1])
 	}
 }
 
@@ -304,7 +347,7 @@ func (n *memNode) holding(g GroupID) Have {
 func (n *memNode) sendHolding(g GroupID, to []int) {
 	h := n.holding(g)
 	for _, p := range to {
-		n.net.send(n.id, p, h)
+		n.send(p, h)
 	}
 }
 
@@ -365,10 +408,18 @@ func (net *memNet) chunkID(c Chunk) string {
 	return id
 }
 
+// answer is an answer to p's ask: recorded as pushed, as every chunk sent to p is, and marked an
+// answer for the writer.
+func (n *memNode) answer(p int, c Chunk) {
+	e, _ := n.pushed.Entry(p, c.Group)
+	e.Bits.Set(c.Index)
+	n.sendMarked(p, c, MarkSolicited)
+}
+
 func (n *memNode) push(p int, c Chunk) {
 	e, _ := n.pushed.Entry(p, c.Group)
 	e.Bits.Set(c.Index)
-	n.net.send(n.id, p, c)
+	n.sendMarked(p, c, MarkPush)
 }
 
 // publish is the source: its holding first, then each chunk to one link, striped, or with the
@@ -392,7 +443,7 @@ func (n *memNode) publish(chunks []Chunk) {
 			if b, ok := o.Lead(s.Peer, s.Index); ok {
 				n.net.rule(ruleSourceLead)
 				_, done := OriginClaims(b, n.net.n)
-				n.net.send(n.id, s.Peer, Have{Group: g, Bits: b, Complete: done})
+				n.send(s.Peer, Have{Group: g, Bits: b, Complete: done})
 			}
 			n.net.rule(rule)
 			n.push(s.Peer, chunks[s.Index])
@@ -487,7 +538,7 @@ func (n *memNode) onMessage(from int, m Message) {
 		answer, _ := OnWant(memWantEnv{n}, n.peers, n.served, from, m)
 		for _, i := range answer {
 			n.net.rule(ruleServe)
-			n.push(from, n.store[m.Group][i])
+			n.answer(from, n.store[m.Group][i])
 		}
 	default:
 		n.net.t.Fatalf("node %d: %T, which no rule here sends", n.id, m)
@@ -645,7 +696,7 @@ func (net *memNet) checkTimers() {
 // want sends p one WANT of w's indices of g. With the net's retry each arms the retry for when the
 // window has closed, and opens a promise, with its timer, unless one is open to p for the chunk.
 func (n *memNode) want(p int, g GroupID, w Bits) {
-	n.net.send(n.id, p, Want{Group: g, Bits: w})
+	n.send(p, Want{Group: g, Bits: w})
 	if !n.net.retry {
 		return
 	}
@@ -791,7 +842,7 @@ func (n *memNode) ask(g GroupID) bool {
 	for _, p := range n.links {
 		if w := wants[p]; w != nil {
 			n.net.rule(ruleAsk)
-			n.net.send(n.id, p, Want{Group: g, Bits: *w})
+			n.send(p, Want{Group: g, Bits: *w})
 		}
 	}
 	return len(wants) > 0
@@ -911,7 +962,7 @@ func (e memChunkEnv) Forward(from int, c Chunk, _ []Projection) {
 	for _, p := range offer {
 		if b := OfferBits(n.peers, n.pushed, p, c.Group, one, nil); len(b) > 0 {
 			n.net.rule(ruleOffer)
-			n.net.send(n.id, p, Have{Group: c.Group, Bits: b, Offer: true})
+			n.send(p, Have{Group: c.Group, Bits: b, Offer: true})
 		}
 	}
 	n.remember(c)
@@ -1030,7 +1081,7 @@ func (e memHoldEnv) OriginAcked(g GroupID, i uint32) {
 	var b Bits
 	b.Set(i)
 	for _, p := range offer {
-		e.n.net.send(e.n.id, p, Have{Group: g, Bits: b, Offer: true})
+		e.n.send(p, Have{Group: g, Bits: b, Offer: true})
 	}
 }
 func (e memHoldEnv) NoteClaim(p int, _ GroupID) {
@@ -1173,7 +1224,7 @@ func (e memGossipEnv) Gossiped(GroupID) bool       { return true }
 func (e memGossipEnv) Interest(int, GroupID) *Bits { return nil }
 func (e memGossipEnv) Announce(p int, g GroupID, b Bits) {
 	e.n.net.rule(ruleGossip)
-	e.n.net.send(e.n.id, p, Have{Group: g, Bits: b, Offer: true})
+	e.n.send(p, Have{Group: g, Bits: b, Offer: true})
 }
 
 // memRelEnv is the relations' RelationEnv for a memNode: the payload only, its one family, at
@@ -1198,7 +1249,7 @@ func (e memRelEnv) OurJoin(t TypeID) Join {
 	}
 	return Join{ObjectType: t, ForkDigest: memDigest, Interest: InterestAll, Duty: d, Colours: memRelParams.M}
 }
-func (e memRelEnv) Send(p int, m Message, _ bool) bool { e.n.net.send(e.n.id, p, m); return true }
+func (e memRelEnv) Send(p int, m Message, _ bool) bool { e.n.send(p, m); return true }
 func (e memRelEnv) HasRoom(int) bool                   { return true }
 func (e memRelEnv) Wake(int)                           {}
 func (e memRelEnv) FamiliesWithDuty(TypeID) []FamilyID {
