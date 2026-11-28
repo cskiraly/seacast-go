@@ -31,7 +31,8 @@ type ftHeld struct {
 func newFTPipe(r *ftRig, limit int) *ftPipe {
 	p := &ftPipe{r: r, topic: "seg/col/0", limit: limit, seen: map[string]bool{}, counts: map[string]int{}}
 	names := map[nodeRule]string{nrDelivered: "accepted", nrRejected: "rejected", nrIgnored: "ignored",
-		nrExpiredDropped: "expired-dropped", nrDupUnacked: "dup-unacked", nrDupAcked: "dup-acked"}
+		nrExpiredDropped: "expired-dropped", nrDupUnacked: "dup-unacked", nrDupAcked: "dup-acked",
+		nrKept: "pending", nrTied: "tied", nrReleased: "released"}
 	r.n.hooks.rule = func(nr nodeRule) {
 		if s, ok := names[nr]; ok {
 			p.counts[s]++
@@ -226,5 +227,90 @@ func TestNodeExpireDropsStore(t *testing.T) {
 	r.n.Expire(r.now, g)
 	if len(s.dropped) != 1 || s.dropped[0] != g {
 		t.Fatalf("the host's store dropped %v, want the expired group", s.dropped)
+	}
+}
+
+// TestForkTraceKeptResumed: the gate of B's column group G1 is shut. B's chunk 0 is kept and B tied,
+// and B's offer of chunk 1 waits for the gate. When the header validates, the kept copy comes back
+// to the host, which resumes it (no validator: delivered at once). The gate's finish then releases
+// B, and the ledger asks B for chunk 1, after the holding the delivery queued.
+func TestForkTraceKeptResumed(t *testing.T) {
+	cfg := askRigCfg()
+	cfg.Duty, cfg.ForkDigest, cfg.PendingPerPeer = DutyForward, [4]byte{1, 2, 3, 4}, 4
+	cfg.RelationParams = RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	r := newFTRig(t, cfg, "B", 8)
+	r.n.cfg.Relations = true
+	r.count, r.types, r.gateShut = 4, []TypeID{TypeColumn}, true
+	r.frame("B", Join{ObjectType: TypeColumn, ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward,
+		Colours: 1})
+	r.run()
+	r.rec.lines = nil // the JOINs are the scene's setting, not its case
+	r.rec.detail = true
+	p := newFTPipe(r, 0)
+	root := [32]byte{1}
+	g := NewGroupID(TypeColumn, root, 0)
+	p.recv("B", cell(g, 0, nil))
+	p.note("after chunk 0", "pending", "tied")
+	r.rec.line("B's offer of chunk 1 handed to S")
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	p.note("before the header", "pending", "tied")
+	r.gateShut = false
+	work := r.n.HeaderValidated(r.now, root)
+	for _, k := range work.Copies { // the host's pipeline after Admit: no validator, so delivered at once
+		if r.n.PreDeliver(r.now, k.Attempt, k.Chunk) {
+			r.rec.line("deliver %s", p.msg(k.Chunk))
+			r.n.Delivered(r.now, k.Attempt, k.Chunk)
+		}
+	}
+	r.n.FinishGate(r.now, work.Token)
+	p.flush()
+	r.rec.line("S holds chunk 0 %v", r.n.mine.Held(g, 0))
+	p.note("after", "pending", "released", "accepted")
+	ftCheck(t, "kept-resumed", r.rec)
+}
+
+// TestNodeExpireDropsWaits: a copy kept for its gate, and its sender's tie, go when the group
+// expires (drop_stale_waits, seacast-lite.md §4.2), so the gate's opening after has none to resume.
+func TestNodeExpireDropsWaits(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, Config{PendingPerPeer: 4}, func() Queue { return NewQueue(8, nil) }, "p")
+	r.gateShut = true
+	r.n.Known(r.now, g)
+	c := rigChunk(g, 0)
+	if adm, _ := r.n.Admit(r.now, r.n.ends["p"], c, r.ChunkID(c)); adm != AdmitKept {
+		t.Fatalf("the copy with its gate shut: %v, want kept", adm)
+	}
+	r.n.Expire(r.now, g)
+	if r.n.pending.Has(r.ChunkID(c)) || r.n.ties.Tied("p", g, 0) || len(r.n.kept) != 0 {
+		t.Fatalf("after expiry: kept %v, tied %v, attempts %d", r.n.pending.Has(r.ChunkID(c)), r.n.ties.Tied("p", g, 0),
+			len(r.n.kept))
+	}
+	r.gateShut = false
+	if work := r.n.BlockInstalled(r.now, g.Key(), g); len(work.Copies) != 0 || work.Token != (GateToken{}) {
+		t.Fatalf("the gate's opening after expiry: %+v", work)
+	}
+}
+
+// TestNodeLateAttemptAfterExpiry is KA-6's second case: a chunk's attempt began before its group
+// expired, and its delivery comes after, with the group known again by then. Nothing happens: no
+// mark of the id, no fill, no acknowledgement and no forward; the group of the new lifetime is
+// untouched.
+func TestNodeLateAttemptAfterExpiry(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p", "q")
+	r.n.Known(r.now, g)
+	c := rigChunk(g, 0)
+	id := r.ChunkID(c)
+	adm, a := r.n.Admit(r.now, r.n.ends["p"], c, id)
+	if adm != AdmitContinue {
+		t.Fatalf("admission %v", adm)
+	}
+	r.n.Expire(r.now, g)
+	r.n.Known(r.now, g) // the same id, while it is known as expired
+	r.n.Delivered(r.now, a, c)
+	_, marked := r.n.ids[id]
+	if marked || r.n.mine.Held(g, 0) || r.queued("p") != "" || r.queued("q") != "" {
+		t.Fatalf("a late delivery: id marked %v, held %v, queued to p %q, to q %q", marked, r.n.mine.Held(g, 0),
+			r.queued("p"), r.queued("q"))
 	}
 }
