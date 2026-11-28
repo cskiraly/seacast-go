@@ -1,0 +1,5 @@
+# Allocations per frame handled on the hot path (hotpath_test.go): the case, then its allocations.
+chunk 77
+holding 12
+offer 38
+want 31

@@ -142,7 +142,7 @@ func (n *memNode) fault(p int, f Fault) {
 // memNet is the nodes, their streams (from, to) and the group's level 1: the chunks the source
 // published, against which a chunk is checked, as a commitment would check it.
 type memNet struct {
-	t       *testing.T
+	t       testing.TB
 	nodes   []*memNode
 	streams map[[2]int]*bytes.Buffer
 	order   [][2]int
@@ -192,9 +192,11 @@ type memNet struct {
 	// fired is the timers run, in order, and delivered the frames delivered since the last one.
 	fired     []memFired
 	delivered int
+	// noTimerBaseline: the test has no timer baseline to check (a network built for a measurement).
+	noTimerBaseline bool
 }
 
-func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
+func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
 		now: memNow}
 	for i := range n {
@@ -211,11 +213,13 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 			net.nodes[d[0]].links = append(net.nodes[d[0]].links, d[1])
 		}
 	}
-	t.Cleanup(func() {
-		if !t.Failed() {
-			net.checkTimers()
-		}
-	})
+	if _, test := t.(*testing.T); test {
+		t.Cleanup(func() {
+			if !t.Failed() && !net.noTimerBaseline {
+				net.checkTimers()
+			}
+		})
+	}
 	return net
 }
 
