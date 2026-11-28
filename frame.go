@@ -3,6 +3,7 @@ package seacast
 import (
 	"cmp"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -86,12 +87,26 @@ type IncomingFrame[P cmp.Ordered] struct {
 	open bool
 	// framed says whether the frame was counted against the offer-bearing frames.
 	framed bool
-	// asks and answers are the reply's, in abuf and cbuf while they fit.
+	// asks and answers are the reply's, in abuf and cbuf while they fit; keys are what the staged
+	// path's answers answered, in kbuf while they fit.
 	asks    []AskItem
 	answers []Chunk
-	abuf    [8]AskItem
-	cbuf    [8]Chunk
+	keys    []answerKey
+	// askID is the id of the ask serve tests, while it tests it: Held's.
+	askID string
+	abuf  [8]AskItem
+	cbuf  [8]Chunk
+	kbuf  [8]answerKey
 }
+
+// answerKey is what one answer of the staged path answered: an id asked, or an index asked by index.
+type answerKey struct {
+	id   string
+	cell chunkKey
+}
+
+// took says whether the frame answered k.
+func (fr *IncomingFrame[P]) took(k answerKey) bool { return slices.Contains(fr.keys, k) }
 
 // Begin opens a frame from the peer at end. The frame before it must have ended.
 func (n *Node[P]) Begin(now time.Time, end End) *IncomingFrame[P] {
@@ -102,7 +117,7 @@ func (n *Node[P]) Begin(now time.Time, end End) *IncomingFrame[P] {
 	n.now = now
 	p, ok := n.endPeer[end]
 	fr.n, fr.end, fr.p, fr.live, fr.open, fr.framed = n, end, p, ok, true, false
-	fr.asks, fr.answers = fr.abuf[:0], fr.cbuf[:0]
+	fr.asks, fr.answers, fr.keys = fr.abuf[:0], fr.cbuf[:0], fr.kbuf[:0]
 	return fr
 }
 
@@ -216,8 +231,9 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 }
 
 // Asks serves the frame's asks, one occurrence each, in order (on_want for each index asked). A
-// stock ask is the host's, which serves it and hands its answer to End. A chunk asked twice is
-// counted twice and answered once.
+// stock ask is the host's, which serves it and hands its answer to End. Each occurrence is served
+// and counted; the reply keeps one answer per id asked, or per index for an ask by index, so an id
+// asked twice is answered once, and two ids of one cell are answered both.
 func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 	fr.check()
 	if !fr.live {
@@ -227,14 +243,22 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 		if a.Stock {
 			continue
 		}
-		c, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe)
-		if ok && !fr.answered(c.Group, c.Index) {
+		c, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
+		if !ok {
+			continue
+		}
+		k := answerKey{cell: chunkKey{a.Cell.Group, a.Cell.Index}}
+		if a.WireID != "" && !a.ByIndex {
+			k = answerKey{id: a.WireID}
+		}
+		if !fr.took(k) {
+			fr.keys = append(fr.keys, k)
 			fr.answers = append(fr.answers, c)
 		}
 	}
 }
 
-// answered says whether the frame's reply answers index i of g.
+// answered says whether the frame's reply answers a copy whose own cell is index i of g.
 func (fr *IncomingFrame[P]) answered(g GroupID, i uint32) bool {
 	for _, a := range fr.answers {
 		if a.Group == g && a.Index == i {
@@ -248,18 +272,30 @@ func (fr *IncomingFrame[P]) answered(g GroupID, i uint32) bool {
 // probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), counted against
 // the retransmission limit whether the cache or the store has it, the host's serve policy on its
 // wire topic and that limit. It says whether the chunk is answered, and then counts it served.
-func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe bool) (Chunk, bool) {
+// With once (the spec profile), a copy the frame answered already is not answered again and not
+// counted (seacast.md §4.5: an id once a frame). The copy's own cell stands for its id: the store
+// holds one chunk a cell, and a chunk's id is its own cell's and its content's (ChunkID), which the
+// frame need not hash.
+func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (Chunk, bool) {
 	n, p := fr.n, fr.p
 	env := nodeWantEnv[P]{n}
 	if !wantGroup(env, p, g) {
 		return Chunk{}, false
 	}
+	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
+	fr.askID = ""
 	if v != wantAnswer && v != wantProbeAnswer {
 		return Chunk{}, false
 	}
 	c, count, fromStore, ok := n.fetch(fr.end, g, i, id)
 	if !ok {
+		return Chunk{}, false
+	}
+	if once && fr.answered(c.Group, c.Index) {
+		if v == wantProbeAnswer {
+			env.ServeProbe(p, g, i) // (R5) the probe's exemption, on the answer already chosen
+		}
 		return Chunk{}, false
 	}
 	if n.cfg.Retransmissions > 0 {

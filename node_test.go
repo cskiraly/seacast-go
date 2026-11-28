@@ -28,6 +28,10 @@ type nodeRig struct {
 	// reports the node was given, whose promises are the host's.
 	armed     []rigTimer
 	stockAsks int
+	// gateShut closes every group's gate: level 1 defers each chunk. threshold, when set, is the
+	// groups' threshold below their count.
+	gateShut  bool
+	threshold int
 }
 
 // rigTimer is a timer the node armed: its kind, when it is due and what it runs.
@@ -113,8 +117,8 @@ func (r *nodeRig) OfferDraw(k int) int                        { return k - 1 }
 func (r *nodeRig) GossipSample(ps []string, k int) []string   { return ps[:k] }
 func (r *nodeRig) RelationSample(ps []string, k int) []string { return ps[:k] }
 
-// rigReg is the payload alone: r.count indices, complete at all of them, every chunk valid and every
-// gate open.
+// rigReg is the payload alone: r.count indices, complete at all of them (or at r.threshold), every
+// chunk valid and every gate open (or every gate shut).
 type rigReg struct{ r *nodeRig }
 type rigType struct{ r *nodeRig }
 
@@ -124,10 +128,20 @@ func (g rigReg) Type(t TypeID) (ObjectType, bool) {
 	}
 	return rigType(g), true
 }
-func (t rigType) IndexCount(GroupID) int     { return t.r.count }
-func (t rigType) Threshold(GroupID) int      { return t.r.count }
-func (t rigType) Verify(Chunk) Verdict       { return VerdictAccept }
-func (t rigType) Authenticable(GroupID) bool { return true }
+func (t rigType) IndexCount(GroupID) int { return t.r.count }
+func (t rigType) Threshold(GroupID) int {
+	if t.r.threshold > 0 {
+		return t.r.threshold
+	}
+	return t.r.count
+}
+func (t rigType) Verify(Chunk) Verdict {
+	if t.r.gateShut {
+		return VerdictDefer
+	}
+	return VerdictAccept
+}
+func (t rigType) Authenticable(GroupID) bool { return !t.r.gateShut }
 
 func rigGroup(k byte) GroupID { return NewGroupID(TypePayload, [32]byte{k}, 0) }
 

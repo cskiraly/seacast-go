@@ -44,7 +44,16 @@ func (e nodeEnv[P]) DecodeAtK(GroupID) bool                    { return false }
 func (e nodeEnv[P]) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
 func (e nodeEnv[P]) KnownAt(GroupID) (time.Time, bool)         { return time.Time{}, false }
 func (e nodeEnv[P]) Expired(GroupID) bool                      { return false }
-func (e nodeEnv[P]) DropQueuedAsks(GroupID)                    {}
+
+// DropQueuedAsks is stop_pull at the writers: g's asks still queued leave every queue, a probe's
+// excepted, and the node's records of them go.
+func (e nodeEnv[P]) DropQueuedAsks(g GroupID) {
+	for _, d := range e.n.w.dropQueuedAsks(g) {
+		if p, ok := e.n.endPeer[d.end]; ok {
+			e.n.unqueue(p, d.ask)
+		}
+	}
+}
 func (e nodeEnv[P]) ClosePromises(g GroupID) {
 	e.n.promises.CloseGroup(g)
 	e.n.forgetQueued(g)
@@ -168,18 +177,29 @@ func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
 func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) { e.n.open[g] = true }
 
 // nodeTieEnv is tie's TieEnv: the group's root is its key, and every chunk names slot 0, which stays
-// live. A tie closes the sender's promise in the node's Promises.
+// live. A tie closes the sender's promise in the node's Promises, and takes the node's asks of the
+// chunk to the sender out of its queue.
 type nodeTieEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeTieEnv[P]) Root(c Chunk) [32]byte                   { return c.Group.Key() }
-func (e nodeTieEnv[P]) Slot(Chunk) uint64                       { return 0 }
-func (e nodeTieEnv[P]) Expired(GroupID) bool                    { return false }
-func (e nodeTieEnv[P]) Live(uint64) bool                        { return true }
-func (e nodeTieEnv[P]) Admitted(P, GroupID) bool                { return true }
-func (e nodeTieEnv[P]) ClosePromiseOf(g GroupID, i uint32, p P) { e.n.promises.CloseFrom(g, i, p) }
+func (e nodeTieEnv[P]) Root(c Chunk) [32]byte    { return c.Group.Key() }
+func (e nodeTieEnv[P]) Slot(Chunk) uint64        { return 0 }
+func (e nodeTieEnv[P]) Expired(GroupID) bool     { return false }
+func (e nodeTieEnv[P]) Live(uint64) bool         { return true }
+func (e nodeTieEnv[P]) Admitted(P, GroupID) bool { return true }
 func (e nodeTieEnv[P]) IndexCount(g GroupID) (uint32, bool) {
 	c := e.n.indexCount(g)
 	return uint32(c), c > 0 // lint:ignore uintcast -- a group's index count.
+}
+
+// ClosePromiseOf closes p's promise for chunk i of g at a tie: p's copy waits for its root. Its asks
+// of the chunk still queued leave its queue (filter_entry's tied_to_root), and the node's record of an
+// ask written goes too, so its report opens no promise.
+func (e nodeTieEnv[P]) ClosePromiseOf(g GroupID, i uint32, p P) {
+	e.n.promises.CloseFrom(g, i, p)
+	delete(e.n.queued, askKey[P]{chunkKey{g, i}, p})
+	if end, ok := e.n.ends[p]; ok {
+		e.n.w.dropTiedAsks(end, g, i)
+	}
 }
 
 // nodeDeferEnv is defer's DeferEnv: a tie's reads, and level 1 the type's.
@@ -274,9 +294,18 @@ func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool      { return false }
 func (e nodeWantEnv[P]) AdmittedGroup(P, GroupID) bool        { return true }
 func (e nodeWantEnv[P]) ServeLimit(GroupID) int               { return e.n.cfg.ServeLimit }
 func (e nodeWantEnv[P]) Fault(p P, f Fault)                   { e.n.fault(p, f) }
-func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool        { _, ok := e.n.chunk(g, i); return ok }
 func (e nodeWantEnv[P]) ProbeOfClaim(P, GroupID, uint32) bool { return false }
 func (e nodeWantEnv[P]) ServeProbe(P, GroupID, uint32)        {}
+
+// Held is the store's chunk i of g, or, for an ask by id (the frame's askID), the host's message
+// cache's copy under the id: the fetch that follows looks the cache up, once, since its lookup
+// counts a retransmission.
+func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool {
+	if _, ok := e.n.chunk(g, i); ok {
+		return true
+	}
+	return e.n.fr.askID != "" && e.n.cache != nil
+}
 
 // nodeOfferEnv is on_offer's OfferEnv: nothing waits for a start delay, nothing may be pulled while
 // its gate is closed, and the ties, the promises, the IHAVE limits and what they hold back are the

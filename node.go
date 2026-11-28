@@ -302,9 +302,9 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 		}
 		for _, i := range w.Bits.Indices() {
 			if fr.answered(w.Group, i) {
-				continue // §4.5: answered once a frame
+				continue // §4.5: an index is answered once a frame
 			}
-			if c, ok := fr.serve(w.Group, i, "", w.Probe); ok {
+			if c, ok := fr.serve(w.Group, i, "", w.Probe, true); ok { // and an id once
 				fr.answers = append(fr.answers, c)
 			}
 		}

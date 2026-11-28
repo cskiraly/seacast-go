@@ -314,6 +314,35 @@ func TestFrameStages(t *testing.T) {
 			t.Fatalf("served %d, want 2", n)
 		}
 	})
+	t.Run("cache-only", func(t *testing.T) {
+		r, auth := newFTRigAuth(t, 4)
+		g := rigGroup(1)
+		c := rigChunk(g, 0)
+		id := r.ChunkID(c)
+		auth.cached[id] = c // the host's cache has the copy, the store has not
+		fr := r.n.Begin(r.now, r.n.ends["B"])
+		fr.Asks([]WireAsk{{WireID: id, Cell: Projection{Group: g, Index: 0}}})
+		fr.End(HostParts{})
+		if got := fmt.Sprint(r.rec.lines); got != "[admit msg:a]" {
+			t.Fatalf("lines %s, want the cache's answer", got)
+		}
+	})
+	t.Run("two-ids-one-cell", func(t *testing.T) {
+		r, auth := newFTRigAuth(t, 4)
+		g := rigGroup(1)
+		c := rigChunk(g, 0)
+		r.n.keep(c)
+		other := c
+		other.Ref = Topic("seg/col/1") // the cell's copy on another topic, under an id of its own
+		auth.cached["id-a"], auth.cached["id-b"] = c, other
+		fr := r.n.Begin(r.now, r.n.ends["B"])
+		fr.Asks([]WireAsk{{WireID: "id-a", Cell: Projection{Group: g, Index: 0}},
+			{WireID: "id-b", Cell: Projection{Group: g, Index: 0}}})
+		fr.End(HostParts{})
+		if got := fmt.Sprint(r.rec.lines); got != "[admit msg:a admit msg:a]" { // one chunk an entry
+			t.Fatalf("lines %s, want an answer for each id", got)
+		}
+	})
 }
 
 type pullFunc func(End, OfferCandidate) bool

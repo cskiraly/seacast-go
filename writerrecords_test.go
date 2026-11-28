@@ -76,3 +76,44 @@ func TestWriterLiveProbes(t *testing.T) {
 		t.Fatalf("the dropped probe's report: %v, live %v", rep.Kind, live(rep))
 	}
 }
+
+// TestWriterDropQueuedAsks: at a group's completion the node's asks of it leave every queue, but a
+// probe's; the host's asks stay, and an entry keeps what else it carries. The asks taken are
+// returned with their ends.
+func TestWriterDropQueuedAsks(t *testing.T) {
+	const g, h = GroupID("g"), GroupID("h")
+	probe := askOf(3, g, 2)
+	probe.Ask.Ask.Flags.Probe = true
+	stock := EntryItem{ID: 4, Ask: &AskItem{Item: 4, Ask: WireAsk{WireID: "m", Stock: true, Cell: Projection{Group: g, Index: 3}}}}
+	queued := func(q Queue) string {
+		q.Lock()
+		defer q.Unlock()
+		var parts []string
+		for _, l := range [...]Lane{LaneUrgent, LaneNormal} {
+			for k := range q.Len(l) {
+				parts = append(parts, describe(q.At(l, k)))
+			}
+		}
+		return strings.Join(parts, " | ")
+	}
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	q1, q2 := NewQueue(8, nil), NewQueue(8, nil)
+	e1, _ := r.end(1, q1)
+	e2, _ := r.end(2, q2)
+	r.w.Enqueue(e1, Entry{ID: 1, Items: []EntryItem{askOf(1, g, 0), askOf(2, h, 0)}})
+	r.w.Enqueue(e1, Entry{ID: 2, Items: []EntryItem{probe, stock}})
+	r.w.Enqueue(e2, Entry{ID: 3, Items: []EntryItem{askOf(5, g, 1)}})
+	taken := map[ItemID]End{}
+	for _, d := range r.w.dropQueuedAsks(g) {
+		taken[d.ask.Item] = d.end
+	}
+	if got, want := queued(q1), "ask:h/0 | ask:g/2 ask:g/3"; got != want {
+		t.Errorf("queued to 1: %q, want %q", got, want)
+	}
+	if got := queued(q2); got != "" {
+		t.Errorf("queued to 2: %q, want nothing", got)
+	}
+	if len(taken) != 2 || taken[1] != e1 || taken[5] != e2 {
+		t.Errorf("asks taken: %v", taken)
+	}
+}

@@ -68,6 +68,49 @@ func TestNodeLateWriteReport(t *testing.T) {
 	}
 }
 
+// TestNodeTiedAskOpensNoPromise: the peer's copy arrives while its gate is closed and waits in a
+// tie. An ask of the chunk written before, whose report the node takes after, opens no promise: the
+// peer answered, and its copy waits for the gate. An ask still queued leaves the queue unwritten
+// (filter_entry's tied_to_root).
+func TestNodeTiedAskOpensNoPromise(t *testing.T) {
+	g := rigGroup(1)
+	setup := func(t *testing.T) *nodeRig {
+		r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B")
+		r.n.Known(r.now, g)
+		r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+		return r
+	}
+	tie := func(r *nodeRig) {
+		r.gateShut = true
+		r.n.Frame(r.now, r.n.ends["B"], Frame{rigChunk(g, 0)})
+		if !r.n.ties.Tied("B", g, 0) {
+			r.t.Fatal("B's copy, deferred, is not tied")
+		}
+		r.written()
+	}
+	t.Run("written", func(t *testing.T) {
+		r := setup(t)
+		b, ok := r.pop("B")
+		if !ok || describe(b.Entry) != "ask:"+string(g)+"/0" {
+			t.Fatalf("the ask's pop %q %v", describe(b.Entry), ok)
+		}
+		b, _ = r.n.w.Finalize(r.refs["B"], b)
+		r.n.w.Done(r.refs["B"], b, WriteOK, r.now) // the report waits
+		tie(r)
+		if r.n.promises.Promised("B", g, 0) || r.promiseTimers() != 0 {
+			t.Fatalf("a promise opened for a copy that waits in a tie: promised %v, timers %d",
+				r.n.promises.Promised("B", g, 0), r.promiseTimers())
+		}
+	})
+	t.Run("queued", func(t *testing.T) {
+		r := setup(t)
+		tie(r)
+		if q := r.queued("B"); strings.Contains(q, "ask:") || r.n.outstanding("B", g, 0) {
+			t.Fatalf("after the tie: queued to B %q, outstanding %v", q, r.n.outstanding("B", g, 0))
+		}
+	})
+}
+
 // TestNodeQueuedAskOutstanding: past the window and its slack, the retry finds the first ask still
 // queued, outstanding, and asks nobody: the peer is the chunk's only announcer.
 func TestNodeQueuedAskOutstanding(t *testing.T) {
@@ -171,8 +214,9 @@ func TestNodeLastResortFullQueue(t *testing.T) {
 }
 
 // TestNodeQueuedAskDroppedUnwritten: an ask that leaves without a write and without an eviction
-// leaves the node's record of it too: a settled probe taken out at the write, and the asks of a
-// group whose promises close. Neither is outstanding after.
+// leaves the node's record of it too: a settled probe taken out at the write, the asks of a group
+// whose promises close, and those of a group that completes, which leave the queue as well. None is
+// outstanding after.
 func TestNodeQueuedAskDroppedUnwritten(t *testing.T) {
 	g := rigGroup(1)
 	t.Run("settled probe", func(t *testing.T) {
@@ -207,6 +251,19 @@ func TestNodeQueuedAskDroppedUnwritten(t *testing.T) {
 		nodeEnv[string]{r.n}.ClosePromises(g)
 		if r.n.outstanding("B", g, 0) {
 			t.Fatal("an ask of a group whose promises closed is still outstanding")
+		}
+	})
+	t.Run("group complete", func(t *testing.T) {
+		r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B", "C")
+		r.count, r.threshold = 2, 1
+		r.n.Known(r.now, g)
+		r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+		if q := r.queued("B"); !strings.Contains(q, "ask:") {
+			t.Fatalf("queued to B: %q, want the ask of index 1", q)
+		}
+		r.frame("C", rigChunk(g, 0)) // g completes at its threshold
+		if q := r.queued("B"); strings.Contains(q, "ask:") || r.n.outstanding("B", g, 1) {
+			t.Fatalf("after g completed: queued to B %q, outstanding %v", q, r.n.outstanding("B", g, 1))
 		}
 	})
 }

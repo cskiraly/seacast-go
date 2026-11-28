@@ -95,3 +95,35 @@ func TestNodeHoldingToWriter(t *testing.T) {
 		}
 	})
 }
+
+// projStore holds one chunk under several cells, as a store of projections does.
+type projStore struct {
+	c     Chunk
+	cells map[chunkKey]bool
+}
+
+func (s projStore) Put(GroupID, uint32, Chunk) {}
+func (s projStore) Get(g GroupID, i uint32) (Chunk, bool) {
+	if s.cells[chunkKey{g, i}] {
+		return s.c, true
+	}
+	return Chunk{}, false
+}
+func (s projStore) Drop(GroupID) {}
+
+// TestNodeFrameAnswersAnIDOnce: two indices a frame's WANTs ask that resolve to one chunk are
+// answered once, and counted once (seacast.md §4.5: an id is answered once a frame).
+func TestNodeFrameAnswersAnIDOnce(t *testing.T) {
+	g, h := rigGroup(1), rigGroup(2)
+	c := rigChunk(g, 0)
+	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.store = projStore{c, map[chunkKey]bool{{g, 0}: true, {h, 0}: true}}
+	r.n.Known(r.now, g)
+	r.n.Known(r.now, h)
+	r.frame("B", Want{Group: g, Bits: bitsOf(0)}, Want{Group: h, Bits: bitsOf(0)})
+	got := r.drain("B", map[GroupID]string{g: "g", h: "h"})
+	served := r.n.served.Of(g, "B") + r.n.served.Of(h, "B")
+	if len(got) != 1 || served != 1 {
+		t.Fatalf("written %q, served %d: want one answer, counted once", got, served)
+	}
+}

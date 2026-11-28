@@ -1232,12 +1232,6 @@ func dataWaits(q Queue) bool {
 // queue, and the offers and answers owed of g go; its holdings stay. It returns the entries it
 // changed. A writer waiting for room keeps waiting.
 func (w *Writer) discardQueued(g GroupID) int {
-	w.mu.Lock()
-	ends := make([]*writerEnd, 0, len(w.ends))
-	for _, we := range w.ends {
-		ends = append(ends, we)
-	}
-	w.mu.Unlock()
 	of := func(it EntryItem) bool {
 		switch m := it.Msg.(type) {
 		case Chunk:
@@ -1248,34 +1242,112 @@ func (w *Writer) discardQueued(g GroupID) int {
 		return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Cell.Group == g
 	}
 	n := 0
-	for _, we := range ends {
+	for _, we := range w.endList() {
 		we.mu.Lock()
 		delete(we.owed, g)
 		delete(we.pushed, g) // its pushes queued go unwritten
 		we.owedAnswers = slices.DeleteFunc(we.owedAnswers, func(c Chunk) bool { return c.Group == g })
-		if q := we.q; q != nil {
-			q.Lock()
-			for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
-				for k := q.Len(lane) - 1; k >= 0; k-- {
-					e := q.At(lane, k)
-					kept := slices.DeleteFunc(slices.Clone(e.Items), of)
-					if len(kept) == len(e.Items) {
-						continue
-					}
-					n++
-					if len(kept) == 0 {
-						q.Remove(lane, k)
-					} else {
-						e.Items = kept
-						q.Replace(lane, k, e)
-					}
-				}
-			}
-			q.Unlock()
-		}
+		n += takeQueued(we, of, nil)
 		we.mu.Unlock()
 	}
 	return n
+}
+
+// endList is the writer's ends now.
+func (w *Writer) endList() []*writerEnd {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ends := make([]*writerEnd, 0, len(w.ends))
+	for _, we := range w.ends {
+		ends = append(ends, we)
+	}
+	return ends
+}
+
+// takeQueued takes the items that of names out of we's queue, under we's lock, and passes each to
+// taken when it is set. An entry left with no item leaves the queue; one left with some is replaced
+// by a copy, so an adapter's array is not edited. It returns the entries changed.
+func takeQueued(we *writerEnd, of func(EntryItem) bool, taken func(EntryItem)) int {
+	q := we.q
+	if q == nil {
+		return 0
+	}
+	n := 0
+	q.Lock()
+	defer q.Unlock()
+	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
+		for k := q.Len(lane) - 1; k >= 0; k-- {
+			e := q.At(lane, k)
+			var kept []EntryItem
+			changed := false
+			for j, it := range e.Items {
+				if !of(it) {
+					if changed {
+						kept = append(kept, it)
+					}
+					continue
+				}
+				if !changed {
+					changed = true
+					kept = append(make([]EntryItem, 0, len(e.Items)-1), e.Items[:j]...)
+				}
+				if taken != nil {
+					taken(it)
+				}
+			}
+			if !changed {
+				continue
+			}
+			n++
+			if len(kept) == 0 {
+				q.Remove(lane, k)
+			} else {
+				e.Items = kept
+				q.Replace(lane, k, e)
+			}
+		}
+	}
+	return n
+}
+
+// endAsk is an ask item that was queued to end.
+type endAsk struct {
+	end End
+	ask AskItem
+}
+
+// dropAsks takes the node's asks that drop names out of the queues of ends, unwritten, and returns
+// them. The host's asks stay.
+func dropAsks(ends []*writerEnd, drop func(AskItem) bool) []endAsk {
+	var out []endAsk
+	for _, we := range ends {
+		we.mu.Lock()
+		takeQueued(we, func(it EntryItem) bool {
+			return it.Ask != nil && !it.Ask.Ask.Stock && drop(*it.Ask)
+		}, func(it EntryItem) { out = append(out, endAsk{we.end, *it.Ask}) })
+		we.mu.Unlock()
+	}
+	return out
+}
+
+// dropQueuedAsks is stop_pull at the writers: the node's asks of g leave every queue unwritten, a
+// probe's excepted (gated, seacast.md §4.6, which exempts the probe's asks). It returns the asks
+// taken.
+func (w *Writer) dropQueuedAsks(g GroupID) []endAsk {
+	return dropAsks(w.endList(), func(a AskItem) bool { return a.Ask.Cell.Group == g && !a.Ask.Flags.Probe })
+}
+
+// dropTiedAsks takes the node's asks of chunk i of g out of end's queue, unwritten, a probe's too: the
+// peer's copy of the chunk waits in a tie (filter_entry's tied_to_root, seacast-lite.md §7.2). It
+// returns the asks taken.
+func (w *Writer) dropTiedAsks(end End, g GroupID, i uint32) []endAsk {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return nil
+	}
+	return dropAsks([]*writerEnd{we}, func(a AskItem) bool { return a.Ask.Cell.Group == g && a.Ask.Cell.Index == i })
 }
 
 // queueOwed is queue_owed_relations and the owed answers of next_to_send, under we's lock: owed
