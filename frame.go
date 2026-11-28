@@ -232,8 +232,9 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 
 // Asks serves the frame's asks, one occurrence each, in order (on_want for each index asked). A
 // stock ask is the host's, which serves it and hands its answer to End. Each occurrence is served
-// and counted; the reply keeps one answer per id asked, or per index for an ask by index, so an id
-// asked twice is answered once, and two ids of one cell are answered both.
+// and counted; the reply keeps one answer per id its copy was found under, as Prysm's answer map
+// does: an id asked twice, or asked by its index and by itself, is answered once, and two ids of one
+// cell are answered both. A copy from the store stands for its id by its id cell (idCell).
 func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 	fr.check()
 	if !fr.live {
@@ -243,13 +244,14 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 		if a.Stock {
 			continue
 		}
-		c, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
+		c, id, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
 		if !ok {
 			continue
 		}
-		k := answerKey{cell: chunkKey{a.Cell.Group, a.Cell.Index}}
-		if a.WireID != "" && !a.ByIndex {
-			k = answerKey{id: a.WireID}
+		k := answerKey{id: id}
+		if id == "" {
+			g, i, _ := idCell(c.Group, c.Index)
+			k = answerKey{cell: chunkKey{g, i}}
 		}
 		if !fr.took(k) {
 			fr.keys = append(fr.keys, k)
@@ -268,35 +270,48 @@ func (fr *IncomingFrame[P]) answered(g GroupID, i uint32) bool {
 	return false
 }
 
+// answeredID says whether the frame's reply answers a copy of c's id: one whose id cell is c's
+// (idCell), c's own cell or its twin's in the other orientation.
+func (fr *IncomingFrame[P]) answeredID(c Chunk) bool {
+	g, i, _ := idCell(c.Group, c.Index)
+	for _, a := range fr.answers {
+		if ag, ai, _ := idCell(a.Group, a.Index); ag == g && ai == i {
+			return true
+		}
+	}
+	return false
+}
+
 // serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
 // probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), counted against
 // the retransmission limit whether the cache or the store has it, the host's serve policy on its
-// wire topic and that limit. It says whether the chunk is answered, and then counts it served.
-// With once (the spec profile), a copy the frame answered already is not answered again and not
-// counted (seacast.md §4.5: an id once a frame). The copy's own cell stands for its id: the store
-// holds one chunk a cell, and a chunk's id is its own cell's and its content's (ChunkID), which the
-// frame need not hash.
-func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (Chunk, bool) {
+// wire topic and that limit. It says whether the chunk is answered, and then counts it served; the
+// id is the one the cache found the copy under, empty for a copy from the store. With once (the
+// spec profile), a copy the frame answered already is not answered again and not counted
+// (seacast.md §4.5: an id once a frame). The copy's id cell stands for its id: the store holds one
+// chunk a cell, and a chunk's id is its id cell's and its content's (ChunkID), so a row's copy of a
+// cell and its column's twin are one id, which the frame need not hash.
+func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (Chunk, string, bool) {
 	n, p := fr.n, fr.p
 	env := nodeWantEnv[P]{n}
 	if !wantGroup(env, p, g) {
-		return Chunk{}, false
+		return Chunk{}, "", false
 	}
 	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
 	fr.askID = ""
 	if v != wantAnswer && v != wantProbeAnswer {
-		return Chunk{}, false
+		return Chunk{}, "", false
 	}
-	c, count, fromStore, ok := n.fetch(fr.end, g, i, id)
+	c, cid, count, fromStore, ok := n.fetch(fr.end, g, i, id)
 	if !ok {
-		return Chunk{}, false
+		return Chunk{}, "", false
 	}
-	if once && fr.answered(c.Group, c.Index) {
+	if once && fr.answeredID(c) {
 		if v == wantProbeAnswer {
 			env.ServeProbe(p, g, i) // (R5) the probe's exemption, on the answer already chosen
 		}
-		return Chunk{}, false
+		return Chunk{}, "", false
 	}
 	if n.cfg.Retransmissions > 0 {
 		count = n.serveCount(g, i, p) // the cache's count would let a peer pull the limit from each
@@ -307,11 +322,11 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 			t = n.wireTopics.WireTopic(c)
 		}
 		if !n.servePolicy.AllowServe(fr.end, t) {
-			return Chunk{}, false
+			return Chunk{}, "", false
 		}
 	}
 	if n.cfg.Retransmissions > 0 && count > n.cfg.Retransmissions {
-		return Chunk{}, false
+		return Chunk{}, "", false
 	}
 	if fromStore {
 		n.count(nrServeStore)
@@ -321,7 +336,7 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 		env.ServeProbe(p, g, i)
 	}
 	n.count(nrServe)
-	return c, true
+	return c, cid, true
 }
 
 // serveCount counts an ask of chunk i of g by p that found a copy, and returns its count.
@@ -340,9 +355,9 @@ func (n *Node[P]) serveCount(g GroupID, i uint32, p P) int {
 }
 
 // fetch is the copy of chunk i of g to answer end with: the host's message cache's, by id (the
-// stored chunk's id for an ask by index), with the times it was given end's peer; else the store's,
-// fromStore.
-func (n *Node[P]) fetch(end End, g GroupID, i uint32, id string) (c Chunk, count int, fromStore, ok bool) {
+// stored chunk's id for an ask by index) under that id, with the times it was given end's peer;
+// else the store's, fromStore, with no id.
+func (n *Node[P]) fetch(end End, g GroupID, i uint32, id string) (c Chunk, cid string, count int, fromStore, ok bool) {
 	if n.cache != nil {
 		if id == "" {
 			if s, held := n.chunk(g, i); held {
@@ -351,12 +366,12 @@ func (n *Node[P]) fetch(end End, g GroupID, i uint32, id string) (c Chunk, count
 		}
 		if id != "" {
 			if c, count, ok := n.cache.GetForPeer(end, id); ok {
-				return c, count, false, true
+				return c, id, count, false, true
 			}
 		}
 	}
 	c, ok = n.chunk(g, i)
-	return c, 0, true, ok
+	return c, "", 0, true, ok
 }
 
 // End closes the frame and sends its reply: the node's answers and asks with extra, the host's

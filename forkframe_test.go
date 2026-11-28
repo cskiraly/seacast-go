@@ -353,6 +353,21 @@ func TestFrameStages(t *testing.T) {
 			t.Fatalf("lines %s, want an answer for each id", got)
 		}
 	})
+	t.Run("index-and-id-one-message", func(t *testing.T) {
+		r, auth := newFTRigAuth(t, 4)
+		g := rigGroup(1)
+		c := rigChunk(g, 0)
+		r.n.keep(c)
+		id := r.ChunkID(c)
+		auth.cached[id] = c
+		fr := r.n.Begin(r.now, r.n.ends["B"])
+		fr.Asks([]WireAsk{{ByIndex: true, Cell: Projection{Group: g, Index: 0}},
+			{WireID: id, Cell: Projection{Group: g, Index: 0}}})
+		fr.End(HostParts{})
+		if got := fmt.Sprint(r.rec.lines); got != "[admit msg:a]" { // the fork's answers keyed by the id resolved
+			t.Fatalf("lines %s, want one answer for the message asked by its index and by its id", got)
+		}
+	})
 }
 
 type pullFunc func(End, OfferCandidate) bool

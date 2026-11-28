@@ -267,3 +267,18 @@ func TestNodeQueuedAskDroppedUnwritten(t *testing.T) {
 		}
 	})
 }
+
+// TestNodeOfferAfterCompletion: g completes at its threshold, and then B offers an index the node
+// lacks and asked no one for. Stop-pull holds it back: no ask is queued, and none is outstanding
+// (seacast-lite.md §4.4's gated, [c6]).
+func TestNodeOfferAfterCompletion(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, askRigCfg(), func() Queue { return NewQueue(8, nil) }, "B", "C")
+	r.count, r.threshold = 2, 1
+	r.n.Known(r.now, g)
+	r.frame("C", rigChunk(g, 0)) // g completes at its threshold
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if q := r.queued("B"); strings.Contains(q, "ask:") || r.n.outstanding("B", g, 1) {
+		t.Fatalf("an offer after g completed: queued to B %q, outstanding %v", q, r.n.outstanding("B", g, 1))
+	}
+}

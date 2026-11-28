@@ -32,6 +32,8 @@ type nodeRig struct {
 	// groups' threshold below their count.
 	gateShut  bool
 	threshold int
+	// types are the object types the registry runs besides the payload, alike.
+	types []TypeID
 }
 
 // rigTimer is a timer the node armed: its kind, when it is due and what it runs.
@@ -117,13 +119,13 @@ func (r *nodeRig) OfferDraw(k int) int                        { return k - 1 }
 func (r *nodeRig) GossipSample(ps []string, k int) []string   { return ps[:k] }
 func (r *nodeRig) RelationSample(ps []string, k int) []string { return ps[:k] }
 
-// rigReg is the payload alone: r.count indices, complete at all of them (or at r.threshold), every
-// chunk valid and every gate open (or every gate shut).
+// rigReg is the payload alone, or with r.types: r.count indices, complete at all of them (or at
+// r.threshold), every chunk valid and every gate open (or every gate shut).
 type rigReg struct{ r *nodeRig }
 type rigType struct{ r *nodeRig }
 
 func (g rigReg) Type(t TypeID) (ObjectType, bool) {
-	if t != TypePayload {
+	if t != TypePayload && !slices.Contains(g.r.types, t) {
 		return nil, false
 	}
 	return rigType(g), true

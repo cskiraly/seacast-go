@@ -483,14 +483,26 @@ func ChunkID(c Chunk) (string, error) {
 	if k == KindPayloadChunk {
 		h = sha256.Sum256(ssz)
 	} else {
-		if g.Type() == TypeRow { // the cell's column is its index in the row, and its row the group's
-			if c.Index > 0xffff {
-				return "", errors.New("seacast: a cell's column past a GroupId's index")
-			}
-			g, row = NewGroupID(TypeColumn, g.Key(), uint16(c.Index)), uint32(g.Index())
+		var ok bool
+		if g, row, ok = idCell(g, row); !ok {
+			return "", errors.New("seacast: a cell's column past a GroupId's index")
 		}
 		h = sha256.Sum256(append(clone(c.Data), c.Proof...))
 	}
 	id := binary.LittleEndian.AppendUint32([]byte(g), row)
 	return string(append(id, h[:20]...)), nil
+}
+
+// idCell is the cell that names index i of g in its chunk's id (ChunkID): its own, but a row's cell
+// is named in its column, whose GroupId is the cell's index in the row and whose index is the row's.
+// A row's copy of a cell and its column's twin so share one id cell. ok is false for a row's index
+// past a GroupId's.
+func idCell(g GroupID, i uint32) (GroupID, uint32, bool) {
+	if g.Type() != TypeRow {
+		return g, i, true
+	}
+	if i > 0xffff {
+		return "", 0, false
+	}
+	return NewGroupID(TypeColumn, g.Key(), uint16(i)), uint32(g.Index()), true
 }

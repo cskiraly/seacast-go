@@ -127,3 +127,54 @@ func TestNodeFrameAnswersAnIDOnce(t *testing.T) {
 		t.Fatalf("written %q, served %d: want one answer, counted once", got, served)
 	}
 }
+
+// twinStore holds copies of cells, each under its own cell.
+type twinStore map[chunkKey]Chunk
+
+func (s twinStore) Put(GroupID, uint32, Chunk) {}
+func (s twinStore) Get(g GroupID, i uint32) (Chunk, bool) {
+	c, ok := s[chunkKey{g, i}]
+	return c, ok
+}
+func (s twinStore) Drop(GroupID) {}
+
+// TestNodeFrameAnswersTwinsOnce: the node holds a cell twice, in its row and in its column. The
+// two copies are one id (ChunkID), so a frame that asks for the cell in both is answered once, and
+// counted once (seacast.md §4.5: an id is answered once a frame).
+func TestNodeFrameAnswersTwinsOnce(t *testing.T) {
+	root := key(5)
+	row, col := NewGroupID(TypeRow, root, 3), NewGroupID(TypeColumn, root, 7)
+	inRow, inCol := cell(row, 7, nil), cell(col, 3, nil)
+	if a, b := r0ID(t, inRow), r0ID(t, inCol); a != b {
+		t.Fatal("the twins have two ids")
+	}
+	cfg := Config{Duty: DutyForward, RelationParams: RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2,
+		DOutMax: 3, Symmetric: true}, ForkDigest: [4]byte{1, 2, 3, 4}}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(16, nil) }, "B")
+	r.n.cfg.Relations = true
+	r.count, r.types = 8, []TypeID{TypeRow, TypeColumn}
+	r.n.store = twinStore{{row, 7}: inRow, {col, 3}: inCol}
+	join := Join{ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward, Colours: 1}
+	jr, jc := join, join
+	jr.ObjectType, jc.ObjectType = TypeRow, TypeColumn
+	r.frame("B", jr, jc)
+	if !r.n.joined("B", TypeRow) || !r.n.joined("B", TypeColumn) {
+		t.Fatal("B's link is not joined for rows and columns")
+	}
+	r.n.Known(r.now, row)
+	r.n.Known(r.now, col)
+	r.frame("B", Want{Group: row, Bits: bitsOf(7)}, Want{Group: col, Bits: bitsOf(3)})
+	got := strings.Join(r.drain("B", map[GroupID]string{row: "row", col: "col"}), " | ")
+	served := r.n.served.Of(row, "B") + r.n.served.Of(col, "B")
+	if strings.Count(got, ":answer") != 1 || served != 1 {
+		t.Fatalf("written %q, served %d: want one answer, counted once", got, served)
+	}
+}
+
+func r0ID(t *testing.T, c Chunk) string {
+	id, err := ChunkID(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}

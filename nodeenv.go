@@ -307,18 +307,20 @@ func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool {
 	return e.n.fr.askID != "" && e.n.cache != nil
 }
 
-// nodeOfferEnv is on_offer's OfferEnv: nothing waits for a start delay, nothing may be pulled while
-// its gate is closed, and the ties, the promises, the IHAVE limits and what they hold back are the
+// nodeOfferEnv is on_offer's OfferEnv: nothing waits for a start delay, nothing may be pulled once
+// its group's pull stopped or while its gate is closed, and the ties, the promises, the IHAVE limits and what they hold back are the
 // node's. Its draw is the node's.
 type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeOfferEnv[P]) Expired(GroupID) bool               { return false }
-func (e nodeOfferEnv[P]) IndexCount(g GroupID) int           { return e.n.indexCount(g) }
-func (e nodeOfferEnv[P]) Admitted(P, GroupID) bool           { return true }
-func (e nodeOfferEnv[P]) Deferred(P, Have) bool              { return false }
-func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool         { return true }
-func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool     { return e.n.mine.Held(g, i) }
-func (e nodeOfferEnv[P]) Gated(g GroupID, _ uint32) bool     { return !e.n.authenticable(g) }
+func (e nodeOfferEnv[P]) Expired(GroupID) bool           { return false }
+func (e nodeOfferEnv[P]) IndexCount(g GroupID) int       { return e.n.indexCount(g) }
+func (e nodeOfferEnv[P]) Admitted(P, GroupID) bool       { return true }
+func (e nodeOfferEnv[P]) Deferred(P, Have) bool          { return false }
+func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool     { return true }
+func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
+func (e nodeOfferEnv[P]) Gated(g GroupID, _ uint32) bool {
+	return e.n.stopPull(g) || !e.n.authenticable(g)
+}
 func (e nodeOfferEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
 func (e nodeOfferEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeOfferEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
@@ -350,8 +352,11 @@ func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.T
 func (e nodeRetryEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
 	return e.n.outstanding(p, g, i)
 }
-func (e nodeRetryEnv[P]) StopPull(g GroupID) bool {
-	s := e.n.m.Lookup(g)
+func (e nodeRetryEnv[P]) StopPull(g GroupID) bool { return e.n.stopPull(g) }
+
+// stopPull is stop_pull[g] (seacast-lite.md §6.2): the group machine stopped g's asks.
+func (n *Node[P]) stopPull(g GroupID) bool {
+	s := n.m.Lookup(g)
 	return s != nil && s.StopPull
 }
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
