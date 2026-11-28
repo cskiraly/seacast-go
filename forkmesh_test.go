@@ -15,11 +15,12 @@ import (
 // mesh is empty, as gossipsub's fanout; its gossip goes to the subscribed peers outside the mesh.
 type meshHost struct {
 	*nodeRig
+	topic      Topic
 	mesh, subs map[string]bool
 }
 
 func newMeshHost(r *nodeRig) *meshHost {
-	return &meshHost{nodeRig: r, mesh: map[string]bool{}, subs: map[string]bool{}}
+	return &meshHost{nodeRig: r, topic: "t", mesh: map[string]bool{}, subs: map[string]bool{}}
 }
 
 func (h *meshHost) Scope(GroupID) []string { return slices.Sorted(maps.Keys(h.mesh)) }
@@ -39,14 +40,14 @@ func (h *meshHost) Eligible(TypeID) []string {
 	return out
 }
 
-// subscribe is p's subscription to the topic t, ALL and FORWARD, in the host's table and reported.
+// subscribe is p's subscription to the host's topic, ALL and FORWARD, in its table and reported.
 func (h *meshHost) subscribe(p string, on bool) {
 	if on {
 		h.subs[p] = true
 	} else {
 		delete(h.subs, p)
 	}
-	h.n.Subscribed(h.now, Link{end: h.n.ends[p]}, Subscription{Topic: "t", On: on,
+	h.n.Subscribed(h.now, Link{end: h.n.ends[p]}, Subscription{Topic: h.topic, On: on,
 		Join: Join{ObjectType: TypePayload, Interest: InterestAll, Duty: DutyForward}})
 }
 
@@ -143,3 +144,54 @@ func TestNodeHostMeshRelation(t *testing.T) {
 		t.Fatalf("after the host's mesh dropped p, written to p: %q, want nothing", w)
 	}
 }
+
+// TestForkTraceFrameSubGraftHolding: one RPC from B carries its subscription to S's topic, chunk 1 of
+// a group S published chunk 0 of (so S is its paced source, and its holding names what is
+// acknowledged), a GRAFT and B's holding of chunks 0 and 1. The host takes them in its order: the
+// subscription first, then the chunk through its pipeline (no validator: delivered at once), then the
+// frame's GRAFT, which the host's mesh accepts in silence, then the holding. Chunk 1's delivery sends
+// B nothing, since S's holding acknowledges no chunk yet. B's holding acknowledges chunk 0, and S
+// sends its holding, now {0}, to the topic's mesh, which B joined with its GRAFT.
+func TestForkTraceFrameSubGraftHolding(t *testing.T) {
+	var h *meshHost
+	cfg := Config{Paced: true, RNode: 2}
+	r := newFTRigWith(t, cfg, func(nr *nodeRig) Host { h = newMeshHost(nr); return h }, nil, "B", 8)
+	h.topic = "seg/col/1"
+	r.rec.detail = true
+	g := rigGroup(1)
+	r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0)}})
+	r.run()
+	r.rec.lines = nil // the publish is the scene's setting
+	c := rigChunk(g, 1)
+	holding := Have{Group: g, Bits: bitsOf(0, 1)}
+	r.rec.mark("the case: B's subscription, chunk 1, GRAFT and holding {0 1} of the group on seg/col/1, in one RPC")
+	r.rec.line("before: B in S's mesh on seg/col/1 %v", h.mesh["B"])
+	r.rec.line("recv sub:+seg/col/1 msg:%s graft:1 %s", r.rec.role(c), r.rec.have(holding))
+	r.rec.wire4 = true
+	end := r.n.ends["B"]
+	fr := r.n.Begin(r.now, end)
+	h.subscribe("B", true)
+	if adm, a := r.n.Admit(r.now, end, c, r.ChunkID(c)); adm == AdmitContinue && r.n.PreDeliver(r.now, a, c) {
+		r.rec.line("deliver msg:%s on seg/col/1", r.rec.role(c))
+		r.n.Delivered(r.now, a, c)
+	}
+	h.mesh["B"] = true
+	r.rec.line("mesh: graft on seg/col/1")
+	fr.Relations([]RelationChange{{Key: RelationKey{Topic: h.topic}, Message: Graft{ObjectType: TypePayload},
+		Committed: true}})
+	fr.Holdings([]Have{holding})
+	fr.End(HostParts{})
+	held := r.n.peers.Of("B", g)
+	r.rec.line("after the RPC: B subscribed %v, in S's mesh %v; S's record of B's holding: 0 %v, 1 %v",
+		h.subs["B"], h.mesh["B"], held != nil && held.Bits.Has(0), held != nil && held.Bits.Has(1))
+	r.run()
+	ftCheck(t, "frame-sub-graft-holding", r.rec,
+		ftDiff{At: 5, With: []string{"admit idontwant:[have4:G1{0 1}]"}, Insert: true, Why: partPublished},
+		ftDiff{At: 7, With: []string{"written idontwant:[have4:G1{0 1}]"}, Insert: true, Why: partPublished})
+}
+
+// partPublished is why S's holding grows to {0 1}: the scene's source published one chunk of its
+// group, and B's holding names chunk 1 too. origin_acked acknowledges any index of a group the node
+// publishes, so chunk 1 joins S's holding, which goes to the mesh. The recorded binding acknowledged
+// it too but sent nothing for it, for want of an id of its own for chunk 1.
+const partPublished = "the source published part of its group"

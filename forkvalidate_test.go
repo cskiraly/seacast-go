@@ -376,3 +376,29 @@ func TestNodeLateAttemptAfterExpiry(t *testing.T) {
 			r.queued("p"), r.queued("q"))
 	}
 }
+
+// TestNodeSourceDuplicateNoEmptyHolding: a paced source gets a copy of its own chunk back before
+// any chunk of the group is acknowledged. The copy is acknowledged with the source's holding, which
+// names nothing yet, so nothing is written to the sender. Once B's holding acknowledges the chunk,
+// the next copy is acknowledged with the holding {0}.
+func TestNodeSourceDuplicateNoEmptyHolding(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, Config{Paced: true}, func() Queue { return NewQueue(8, nil) }, "B")
+	c := rigChunk(g, 0)
+	names := map[GroupID]string{g: "g"}
+	r.n.Publish(r.now, PublishInput{Shards: []Chunk{c}})
+	r.drain("B", names)
+	dup := func() []string {
+		_, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
+		r.n.Duplicate(r.now, a, c)
+		return r.drain("B", names)
+	}
+	if w := dup(); len(w) != 0 {
+		t.Fatalf("written to B for a copy before any acknowledgement: %q, want nothing", w)
+	}
+	r.frame("B", Have{Group: g, Bits: bitsOf(0)})
+	r.drain("B", names)
+	if w, want := dup(), "have:g[0]"; !slices.Equal(w, []string{want}) {
+		t.Fatalf("written to B for a copy after the acknowledgement: %q, want %q", w, want)
+	}
+}
