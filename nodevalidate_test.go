@@ -429,3 +429,39 @@ func TestNodeValidatorHeldVerdictGuards(t *testing.T) {
 		t.Error("after chunk 0's verdict: a chunk isn't held, or chunk 1's id is still under validation")
 	}
 }
+
+// TestNodeValidatorExpiryEndsJobs: p's cells at index 0 of columns 0 and 1 wait for their header,
+// and at its validation both go to the Validator, column 0's first. Column 0 then expires, and its
+// job ends with it. The cell's id is no longer under validation, so q's copy of the same cell on row
+// 0, which is live, goes to the Validator and fills the row. Column 1's verdict applies without
+// waiting for column 0's, which acts on nothing when it comes.
+func TestNodeValidatorExpiryEndsJobs(t *testing.T) {
+	r, h := newValRig(t, Config{Duty: DutyForward, PendingPerPeer: 4}, "p", "q")
+	r.types, r.cells, r.count = []TypeID{TypeColumn, TypeRow}, true, 4
+	key := [32]byte{7}
+	a, b, row := NewGroupID(TypeColumn, key, 0), NewGroupID(TypeColumn, key, 1), NewGroupID(TypeRow, key, 0)
+	r.gateShut = true
+	r.frame("p", rigCell(a, 0), rigCell(b, 0))
+	r.gateShut = false
+	r.n.HeaderValidated(r.now, key)
+	if len(h.jobs) != 2 || h.jobs[0].job.Chunk.Group != a {
+		t.Fatalf("jobs at the header: %d, want column 0's and then column 1's", len(h.jobs))
+	}
+	r.n.Expire(r.now, a)
+	r.frame("q", rigCell(row, 0))
+	if len(h.jobs) != 3 {
+		t.Fatalf("q's copy on row 0 after column 0 expired: %d jobs, want a third", len(h.jobs))
+	}
+	h.verdict(2)
+	if !r.n.mine.Held(row, 0) {
+		t.Error("q's copy on row 0 doesn't fill the row")
+	}
+	h.verdict(1)
+	if !r.n.mine.Held(b, 0) {
+		t.Error("column 1's verdict waits for the job of column 0, which expired")
+	}
+	h.verdict(0)
+	if r.n.mine.Held(a, 0) {
+		t.Error("column 0's verdict, after its expiry, filled it")
+	}
+}

@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"cmp"
+	"slices"
 	"time"
 )
 
@@ -142,6 +143,28 @@ func (n *Node[P]) endValidation(op uint64, j validation[P]) {
 	delete(n.validating, op)
 	if n.validatingIDs[j.id] == op {
 		delete(n.validatingIDs, j.id)
+	}
+}
+
+// endValidations ends the jobs of g's chunks at g's expiry (seacast-lite.md §8.1: a group's ids go
+// with it): their ids are no longer under validation, their verdicts are stale, and the gate
+// openings they held up go on without them.
+func (n *Node[P]) endValidations(g GroupID) {
+	var gates []uint64
+	for op, j := range n.validating {
+		if j.chunk.Group != g {
+			continue
+		}
+		n.endValidation(op, j)
+		if o, ok := n.gates[j.gate]; ok && j.gate != 0 {
+			o.order = slices.DeleteFunc(o.order, func(x uint64) bool { return x == op })
+			n.gates[j.gate] = o
+			gates = append(gates, j.gate)
+		}
+	}
+	slices.Sort(gates)
+	for _, id := range slices.Compact(gates) {
+		n.drainGate(id)
 	}
 }
 

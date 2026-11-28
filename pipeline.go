@@ -376,7 +376,8 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 // it and its queued chunks, offers and asks (discard_queued) with the pushes they recorded, its gossip
 // history and paced jobs.
 // The node's chunks and holding of g go too, and its kept copies and ties (drop_stale_waits, which
-// the spec runs at the next heartbeat). An attempt of g's lifetime acts on nothing after.
+// the spec runs at the next heartbeat), and the Validator's jobs of its chunks. An attempt of g's
+// lifetime acts on nothing after.
 func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.now = now
 	if n.expired[g] {
@@ -414,6 +415,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.open, g)
 	delete(n.origin, g)
 	delete(n.met, g)
+	n.endValidations(g)
 }
 
 // forgetIDs drops the node's record of g's ids at g's expiry (seacast-lite.md §8.1: own chunks and
