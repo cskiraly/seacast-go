@@ -87,6 +87,7 @@ func (n *Node[P]) Verified(now time.Time, tok Token, v Verdict) {
 	if j.gate == 0 {
 		n.endValidation(tok.Op, j)
 		n.applyVerdict(j, v)
+		n.releaseDues(j.chunk)
 		return
 	}
 	j.v, j.done = v, true
@@ -111,6 +112,7 @@ func (n *Node[P]) drainGate(id uint64) {
 		o.order = o.order[1:]
 		n.gates[id] = o
 		n.applyVerdict(j, j.v)
+		n.releaseDues(j.chunk)
 	}
 	n.finishGate(id)
 }
@@ -150,21 +152,87 @@ func (n *Node[P]) endValidation(op uint64, j validation[P]) {
 // with it): their ids are no longer under validation, their verdicts are stale, and the gate
 // openings they held up go on without them.
 func (n *Node[P]) endValidations(g GroupID) {
+	for k := range n.heldDues {
+		if k.g == g {
+			delete(n.heldDues, k) // its promises went with it
+		}
+	}
 	var gates []uint64
+	var ended []Chunk
 	for op, j := range n.validating {
 		if j.chunk.Group != g {
 			continue
 		}
 		n.endValidation(op, j)
+		ended = append(ended, j.chunk)
 		if o, ok := n.gates[j.gate]; ok && j.gate != 0 {
 			o.order = slices.DeleteFunc(o.order, func(x uint64) bool { return x == op })
 			n.gates[j.gate] = o
 			gates = append(gates, j.gate)
 		}
 	}
+	for _, c := range ended {
+		n.releaseDues(c)
+	}
 	slices.Sort(gates)
 	for _, id := range slices.Compact(gates) {
 		n.drainGate(id)
+	}
+}
+
+// heldDue is a promise of p's, opened at at, that fell due at due while a copy of its chunk was with
+// the Validator.
+type heldDue[P cmp.Ordered] struct {
+	p       P
+	at, due time.Time
+}
+
+// holdDue keeps p's promise of chunk i of g, opened at at and due now, until the verdicts of the
+// copies of the chunk with the Validator are in, and says whether it did. A copy that passes level 1
+// closes the promise, from anyone (seacast-lite.md's close_promises), and with level 1 at once it
+// does so as it arrives: a copy that came before the due, and passes after it, keeps the promise
+// too. Where no copy passes, the due parks p as it would have, until the same end (releaseDues).
+func (n *Node[P]) holdDue(g GroupID, i uint32, p P, at time.Time) bool {
+	if !n.validatingChunk(g, i) {
+		return false
+	}
+	if n.heldDues == nil {
+		n.heldDues = map[chunkKey][]heldDue[P]{}
+	}
+	k := chunkKey{g, i}
+	n.heldDues[k] = append(n.heldDues[k], heldDue[P]{p: p, at: at, due: n.now})
+	return true
+}
+
+// validatingChunk says whether a copy of chunk i of g, in any group it projects into, is with the
+// Validator, its verdict not yet applied.
+func (n *Node[P]) validatingChunk(g GroupID, i uint32) bool {
+	env := nodeChunkEnv[P]{n}
+	for _, j := range n.validating {
+		if slices.Contains(env.Project(j.chunk), Projection{g, i}) {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseDues runs the dues held for the chunks c projects into, once no copy of them is with the
+// Validator: an accept applied before closed the promise, and Due does nothing; otherwise Due parks
+// the peer from the instant the promise fell due.
+func (n *Node[P]) releaseDues(c Chunk) {
+	if len(n.heldDues) == 0 {
+		return
+	}
+	for _, x := range (nodeChunkEnv[P]{n}).Project(c) {
+		k := chunkKey{x.Group, x.Index}
+		ds := n.heldDues[k]
+		if len(ds) == 0 || n.validatingChunk(x.Group, x.Index) {
+			continue
+		}
+		delete(n.heldDues, k)
+		for _, d := range ds {
+			n.promises.Due(x.Group, x.Index, d.p, d.at, d.due, n.cfg.ParkTTL)
+		}
 	}
 }
 

@@ -93,10 +93,12 @@ type Node[P cmp.Ordered] struct {
 	// worker runs the decodes, nil where the host runs none.
 	worker DecodeWorker
 	// validator runs level 1, nil where the node runs it at once (validate.go); validating is the
-	// jobs it waits for, by number, and validatingIDs the job of each id being validated.
+	// jobs it waits for, by number, validatingIDs the job of each id being validated, and heldDues
+	// the promises that fell due while a copy of their chunk was with it.
 	validator     Validator
 	validating    map[uint64]validation[P]
 	validatingIDs map[string]uint64
+	heldDues      map[chunkKey][]heldDue[P]
 	subs          map[P]map[Topic]Join
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
@@ -1041,8 +1043,12 @@ func (n *Node[P]) Tick(now time.Time) {
 }
 
 // promiseDue is a promise's timer: Due parks p for g if the promise opened at at is still open.
+// While a copy of the chunk is with the Validator, the due waits for its verdict (holdDue).
 func (n *Node[P]) promiseDue(g GroupID, i uint32, p P, at time.Time) {
 	n.count(nrPromise)
+	if n.holdDue(g, i, p, at) {
+		return
+	}
 	n.promises.Due(g, i, p, at, n.now, n.cfg.ParkTTL)
 }
 

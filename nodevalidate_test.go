@@ -3,6 +3,7 @@ package seacast
 import (
 	"slices"
 	"testing"
+	"time"
 )
 
 // Level 1 on the host's Validator (validate.go). Each scene runs twice where it can: with level 1
@@ -463,5 +464,56 @@ func TestNodeValidatorExpiryEndsJobs(t *testing.T) {
 	h.verdict(0)
 	if r.n.mine.Held(a, 0) {
 		t.Error("column 0's verdict, after its expiry, filled it")
+	}
+}
+
+// TestNodeValidatorPromiseWaitsForVerdict: S asks B for chunk 1, and B's copy comes 10 ms before
+// the promise falls due. With level 1 at once the copy closes the promise, and B is never parked.
+// With the Validator the verdict comes 10 ms after the due. The due waits for it: an accept closes
+// the promise as at arrival, and B isn't parked; a reject parks B as the due would have, until the
+// same end.
+func TestNodeValidatorPromiseWaitsForVerdict(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	cfg.ParkTTL = 10 * time.Second
+	c := rigChunk(g, 1)
+	ask := func(r *nodeRig) {
+		r.n.Known(r.now, g)
+		r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+		if got := r.drain("B", nil); !slices.Equal(got, []string{"ask:" + string(g) + "/1"}) {
+			t.Fatalf("written to B: %q, want the ask", got)
+		}
+		r.written()
+		if !r.n.promises.Promised("B", g, 1) {
+			t.Fatal("B's promise of chunk 1 isn't open after the ask's write")
+		}
+		r.advance(cfg.Promise - 10*time.Millisecond)
+		r.frame("B", c)
+	}
+
+	in := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+	ask(in)
+	in.advance(20 * time.Millisecond)
+	if in.n.promises.Parked("B", g, in.now) || !in.n.mine.Held(g, 1) {
+		t.Fatalf("level 1 at once: B parked %v, chunk 1 held %v; want false, true", in.n.promises.Parked("B", g, in.now),
+			in.n.mine.Held(g, 1))
+	}
+
+	for _, reject := range []bool{false, true} {
+		r, h := newValRig(t, cfg, "B")
+		r.reject = func(Chunk) bool { return reject }
+		ask(r)
+		due := r.now.Add(10 * time.Millisecond)
+		r.advance(20 * time.Millisecond)
+		h.verdict(0)
+		parked, until := r.n.promises.Parked("B", g, r.now), r.n.promises.park["B"][g]
+		if reject && (!parked || !until.Equal(due.Add(cfg.ParkTTL))) {
+			t.Errorf("a reject after the due: B parked %v until +%v, want parked until +%v", parked,
+				until.Sub(due), cfg.ParkTTL)
+		}
+		if !reject && (parked || !r.n.mine.Held(g, 1)) {
+			t.Errorf("an accept after the due: B parked %v, chunk 1 held %v; want false, true", parked,
+				r.n.mine.Held(g, 1))
+		}
 	}
 }
