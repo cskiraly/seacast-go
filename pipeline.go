@@ -107,8 +107,13 @@ func (n *Node[P]) Admit(now time.Time, end End, c Chunk, id string) (Admission, 
 // admission does. A copy kept keeps its attempt, for the host to resume it at its gate's opening.
 func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 	p, id := a.Peer, a.ID
-	if n.expired[c.Group] {
+	n.register(c.Group)
+	if n.isExpired(c.Group) {
 		n.count(nrExpiredDropped)
+		return AdmitDrop
+	}
+	if n.future(c.Group) {
+		n.count(nrFuture) // a chunk of a later slot, as a block from a future slot
 		return AdmitDrop
 	}
 	n.refreshHolding(c.Group) // a copy of g seen (HoldTTL)

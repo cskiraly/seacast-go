@@ -494,6 +494,13 @@ func (w *Writer) noteExpired(g GroupID) {
 	delete(w.mine, g)
 }
 
+// forgetExpired drops g's expiry, which the window has passed: the node keeps g out.
+func (w *Writer) forgetExpired(g GroupID) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.expired, g)
+}
+
 func (w *Writer) live(g GroupID) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()

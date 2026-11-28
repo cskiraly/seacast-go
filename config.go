@@ -57,6 +57,9 @@ type Config struct {
 	PendingPerPeer int
 	// HaveTTL is a holding's lifetime in heartbeats (HAVE_TTL).
 	HaveTTL int
+	// LiveWindow is the live window's width in slots (seacast.md §4.2), with the slots the types give
+	// (Slotted) and the node's current slot (AdvanceSlot); zero: no window.
+	LiveWindow uint64
 	// HostHeartbeat: the host runs the node's heartbeat a phase at a time, within its own heartbeat
 	// and at its own pace ticks (Heartbeat), and the node arms none of its own.
 	HostHeartbeat bool

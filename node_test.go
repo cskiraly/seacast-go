@@ -43,6 +43,8 @@ type nodeRig struct {
 	// later, when set, gives the payload level 2 and a later duty (rigLaterType): no decode at K,
 	// and a decode later after its completion if still short then.
 	later time.Duration
+	// slots is the groups' slots the types place (Slotted); a group not in it is not placed.
+	slots map[GroupID]uint64
 }
 
 func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *nodeRig {

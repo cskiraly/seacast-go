@@ -51,7 +51,7 @@ func (e nodeEnv[P]) DecodeLater(g GroupID) (time.Duration, bool) {
 	return 0, false
 }
 func (e nodeEnv[P]) KnownAt(GroupID) (time.Time, bool) { return time.Time{}, false }
-func (e nodeEnv[P]) Expired(g GroupID) bool            { return e.n.expired[g] }
+func (e nodeEnv[P]) Expired(g GroupID) bool            { return e.n.isExpired(g) }
 
 // DropQueuedAsks is stop_pull at the writers: g's asks still queued leave every queue, a probe's
 // excepted, and the node's records of them go.
@@ -117,8 +117,8 @@ type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 func (e nodeChunkEnv[P]) Seen(mid string) bool          { return e.n.isSeen(mid) || e.n.isValidating(mid) }
 func (e nodeChunkEnv[P]) Pending(mid string) bool       { return e.n.pending.Has(mid) }
 func (e nodeChunkEnv[P]) Accepted(mid string) bool      { return e.n.ids[mid].stored }
-func (e nodeChunkEnv[P]) Expired(g GroupID) bool        { return e.n.expired[g] }
-func (e nodeChunkEnv[P]) Live(Chunk) bool               { return true }
+func (e nodeChunkEnv[P]) Expired(g GroupID) bool        { return e.n.isExpired(g) }
+func (e nodeChunkEnv[P]) Live(c Chunk) bool             { return !e.n.future(c.Group) }
 func (e nodeChunkEnv[P]) Fault(p P, f Fault)            { e.n.fault(p, f) }
 func (e nodeChunkEnv[P]) Opened(g GroupID) bool         { return e.n.open[g] }
 func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32) {}
@@ -303,7 +303,7 @@ type nodeTieEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeTieEnv[P]) Root(c Chunk) [32]byte    { return c.Group.Key() }
 func (e nodeTieEnv[P]) Slot(Chunk) uint64        { return 0 }
-func (e nodeTieEnv[P]) Expired(g GroupID) bool   { return e.n.expired[g] }
+func (e nodeTieEnv[P]) Expired(g GroupID) bool   { return e.n.isExpired(g) }
 func (e nodeTieEnv[P]) Live(uint64) bool         { return true }
 func (e nodeTieEnv[P]) Admitted(P, GroupID) bool { return true }
 func (e nodeTieEnv[P]) IndexCount(g GroupID) (uint32, bool) {
@@ -336,7 +336,7 @@ type nodeReleaseEnv[P cmp.Ordered] struct {
 	commits func(GroupID) bool
 }
 
-func (e nodeReleaseEnv[P]) Expired(g GroupID) bool  { return e.n.expired[g] }
+func (e nodeReleaseEnv[P]) Expired(g GroupID) bool  { return e.n.isExpired(g) }
 func (e nodeReleaseEnv[P]) Commits(g GroupID) bool  { return e.commits(g) }
 func (e nodeReleaseEnv[P]) Live(uint64) bool        { return true } // no slots: an expiry ends a group
 func (e nodeReleaseEnv[P]) LiftPark(p P, g GroupID) { e.n.promises.Unpark(p, g) }
@@ -378,7 +378,7 @@ func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
 // to release. A chunk is acknowledged at its source for a group published with Paced.
 type nodeHoldEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeHoldEnv[P]) Expired(g GroupID) bool     { return e.n.expired[g] }
+func (e nodeHoldEnv[P]) Expired(g GroupID) bool     { return e.n.isExpired(g) }
 func (e nodeHoldEnv[P]) IndexCount(g GroupID) int   { return e.n.indexCount(g) }
 func (e nodeHoldEnv[P]) Admitted(P, GroupID) bool   { return true }
 func (e nodeHoldEnv[P]) Joined(p P, t TypeID) bool  { return e.n.joined(p, t) }
@@ -412,7 +412,7 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 type nodeWantEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeWantEnv[P]) Joined(p P, t TypeID) bool       { return e.n.joined(p, t) }
-func (e nodeWantEnv[P]) Expired(g GroupID) bool          { return e.n.expired[g] }
+func (e nodeWantEnv[P]) Expired(g GroupID) bool          { return e.n.isExpired(g) }
 func (e nodeWantEnv[P]) IndexBound(g GroupID) int        { return e.n.indexCount(g) }
 func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool { return false }
 func (e nodeWantEnv[P]) AdmittedGroup(P, GroupID) bool   { return true }
@@ -440,7 +440,7 @@ func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool {
 // node's. Its draw is the node's.
 type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeOfferEnv[P]) Expired(g GroupID) bool         { return e.n.expired[g] }
+func (e nodeOfferEnv[P]) Expired(g GroupID) bool         { return e.n.isExpired(g) }
 func (e nodeOfferEnv[P]) IndexCount(g GroupID) int       { return e.n.indexCount(g) }
 func (e nodeOfferEnv[P]) Admitted(P, GroupID) bool       { return true }
 func (e nodeOfferEnv[P]) Deferred(P, Have) bool          { return false }
@@ -478,7 +478,7 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 type nodeRetryEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
-func (e nodeRetryEnv[P]) Expired(g GroupID) bool        { return e.n.expired[g] }
+func (e nodeRetryEnv[P]) Expired(g GroupID) bool        { return e.n.isExpired(g) }
 func (e nodeRetryEnv[P]) Announcers(g GroupID, i uint32) []P {
 	return e.n.offers.Announcers(g, i, e.n.links, func(P) uint64 { return 0 })
 }
@@ -581,7 +581,7 @@ func (e nodeRelEnv[P]) Announce(p P, t TypeID, fam FamilyID, _ Colour) {
 	n := e.n
 	var gs []GroupID
 	for g := range n.mine {
-		if g.Type() != t || n.expired[g] || n.family(g) != fam {
+		if g.Type() != t || n.isExpired(g) || n.family(g) != fam {
 			continue
 		}
 		if grp := n.m.Lookup(g); grp != nil && grp.State == Invalid {

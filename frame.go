@@ -164,7 +164,8 @@ func (fr *IncomingFrame[P]) Chunks(cs []Chunk) {
 func (fr *IncomingFrame[P]) chunk(c Chunk) {
 	n := fr.n
 	n.count(nrAccept)
-	if !n.expired[c.Group] {
+	n.register(c.Group)
+	if !n.isExpired(c.Group) {
 		n.refreshHolding(c.Group) // a copy of g seen (HoldTTL)
 	}
 	OnChunk(nodeChunkEnv[P]{n}, n.asks, fr.p, c, n.host.ChunkID(c))
@@ -279,6 +280,7 @@ func (fr *IncomingFrame[P]) RecordOffer(o Offer) []OfferCandidate {
 func (fr *IncomingFrame[P]) recordOffer(h Have) []uint32 {
 	n := fr.n
 	n.count(nrOffered)
+	n.register(h.Group)
 	if !n.cfg.AskOnOffer {
 		if !ValidHave(h, n.indexCount(h.Group)) {
 			n.fault(fr.p, FaultInvalidOffer)
@@ -398,6 +400,7 @@ func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 // does, on the answer it keeps.
 func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (c Chunk, cid string, probed, ok bool) {
 	n, p := fr.n, fr.p
+	n.register(g)
 	env := nodeWantEnv[P]{n}
 	if !wantGroup(env, p, g) {
 		return Chunk{}, "", false, false

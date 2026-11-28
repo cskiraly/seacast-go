@@ -130,7 +130,7 @@ func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 		case VerdictDefer:
 			return
 		case VerdictReject:
-			if n.expired[j.chunk.Group] {
+			if n.isExpired(j.chunk.Group) {
 				return
 			}
 			n.markSeen(j.chunk.Group, j.id)

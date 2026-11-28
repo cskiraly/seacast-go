@@ -122,6 +122,11 @@ type Node[P cmp.Ordered] struct {
 	expired map[GroupID]bool
 	lives   map[GroupID]uint64
 	op      uint64
+	// slot is the node's current slot, once slotKnown (AdvanceSlot), and regSlot the slot the node
+	// met each group at, for the live window (LiveWindow).
+	slot      uint64
+	slotKnown bool
+	regSlot   map[GroupID]uint64
 	// kept is the attempts of the copies Admit kept for their gate, by id; gates is the openings
 	// whose kept copies the host resumes, until FinishGate, numbered by gateSeq. met is the groups
 	// whose closed gate something met: a copy deferred, or an offer held back (GroupKnown).
@@ -200,6 +205,9 @@ const (
 	nrClaimVerified
 	nrProbeKept
 	nrProbeServed
+	nrSlotRegress
+	nrWindowExpired
+	nrFuture
 	nrRules
 )
 
@@ -552,7 +560,10 @@ type PublishResult struct {
 // first entry the scheduler yields for it.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
-	if len(in.Shards) == 0 || n.expired[in.Shards[0].Group] {
+	if len(in.Shards) > 0 {
+		n.register(in.Shards[0].Group)
+	}
+	if len(in.Shards) == 0 || n.isExpired(in.Shards[0].Group) {
 		return PublishResult{} // publish: an expired group is not taken up again
 	}
 	r := n.cfg.SourceR
