@@ -341,8 +341,9 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 // Asks serves the frame's asks, one occurrence each, in order (on_want for each index asked). A
 // stock ask is the host's, which serves it and hands its answer to End. Each occurrence is served
 // and counted; the reply keeps one answer per id its copy was found under, as Prysm's answer map
-// does: an id asked twice, or asked by its index and by itself, is answered once, and two ids of one
-// cell are answered both. A copy from the store stands for its id by its id cell (idCell). A probe's
+// does: an id asked twice, or asked by its index and by itself, is answered once, and so are two
+// ids of one cell the node holds, which fetch resolves to the held chunk's id; two ids of a cell it
+// doesn't hold are answered both. A copy from the store stands for its id by its id cell (idCell). A probe's
 // cap and exemption go with the answer the reply keeps, which can be the copy of an earlier ask: a
 // cell's twin, fetched through the cell's other group, has the same id.
 func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
@@ -469,18 +470,18 @@ func (n *Node[P]) serveCount(g GroupID, i uint32, p P) int {
 	return m[p]
 }
 
-// fetch is the copy of chunk i of g to answer end with: the host's message cache's, by id (the
-// stored chunk's id for an ask by index) under that id, with the times it was given end's peer;
-// else the store's, fromStore, with no id.
+// fetch is the copy of chunk i of g to answer end with: the host's message cache's, by id under that
+// id, with the times it was given end's peer; else the store's, fromStore, with no id. When the node
+// holds the index, the id is its stored chunk's, whether the ask came by index or by any id
+// (seacast-lite.md §4.5's resolve: our id at that index), so two asks of one held chunk find their
+// copy under one id.
 func (n *Node[P]) fetch(end End, g GroupID, i uint32, id string) (c Chunk, cid string, count int, fromStore, ok bool) {
 	if n.invalid(g) {
 		return Chunk{}, "", 0, false, false // resolve returns nothing for a group the node dropped
 	}
 	if n.cache != nil {
-		if id == "" {
-			if s, held := n.chunk(g, i); held {
-				id = n.host.ChunkID(s)
-			}
+		if s, held := n.chunk(g, i); held {
+			id = n.host.ChunkID(s)
 		}
 		if id != "" {
 			if c, count, ok := n.cache.GetForPeer(end, id); ok {

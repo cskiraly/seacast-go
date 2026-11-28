@@ -338,19 +338,41 @@ func TestFrameStages(t *testing.T) {
 		}
 	})
 	t.Run("two-ids-one-cell", func(t *testing.T) {
+		for _, held := range []bool{true, false} {
+			r, auth := newFTRigAuth(t, 4)
+			g := rigGroup(1)
+			c := rigChunk(g, 0)
+			if held {
+				r.n.keep(c)
+			}
+			other := c
+			other.Ref = Topic("seg/col/1") // the cell's copy on another topic, under an id of its own
+			auth.cached["id-a"], auth.cached["id-b"] = c, other
+			fr := r.n.Begin(r.now, r.n.ends["B"])
+			fr.Asks([]WireAsk{{WireID: "id-a", Cell: Projection{Group: g, Index: 0}},
+				{WireID: "id-b", Cell: Projection{Group: g, Index: 0}}})
+			fr.End(HostParts{})
+			want := "[admit msg:a admit msg:a]" // not held: each id's copy from the cache, one chunk an entry
+			if held {
+				want = "[admit msg:a]" // held: both resolve to the held chunk's id (seacast-lite.md §4.5)
+			}
+			if got := fmt.Sprint(r.rec.lines); got != want {
+				t.Fatalf("held %v: lines %s, want %s", held, got, want)
+			}
+		}
+	})
+	t.Run("index-and-other-id", func(t *testing.T) {
 		r, auth := newFTRigAuth(t, 4)
 		g := rigGroup(1)
 		c := rigChunk(g, 0)
 		r.n.keep(c)
-		other := c
-		other.Ref = Topic("seg/col/1") // the cell's copy on another topic, under an id of its own
-		auth.cached["id-a"], auth.cached["id-b"] = c, other
+		auth.cached[r.ChunkID(c)] = c
 		fr := r.n.Begin(r.now, r.n.ends["B"])
-		fr.Asks([]WireAsk{{WireID: "id-a", Cell: Projection{Group: g, Index: 0}},
-			{WireID: "id-b", Cell: Projection{Group: g, Index: 0}}})
+		fr.Asks([]WireAsk{{ByIndex: true, Cell: Projection{Group: g, Index: 0}},
+			{WireID: "uncached", Cell: Projection{Group: g, Index: 0}}}) // another id of the index, as a forged offer taught
 		fr.End(HostParts{})
-		if got := fmt.Sprint(r.rec.lines); got != "[admit msg:a admit msg:a]" { // one chunk an entry
-			t.Fatalf("lines %s, want an answer for each id", got)
+		if got := fmt.Sprint(r.rec.lines); got != "[admit msg:a]" {
+			t.Fatalf("lines %s, want one answer for the index asked by itself and by another id", got)
 		}
 	})
 	t.Run("index-and-id-one-message", func(t *testing.T) {
