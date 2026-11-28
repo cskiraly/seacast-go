@@ -91,9 +91,13 @@ type writerEnd struct {
 	wake          chan struct{}
 	// urgent interrupts a room's wait (RoomWait) when an entry is queued on the urgent lane; grant
 	// is the room's grant the writer holds for its next normal selection.
-	urgent  chan struct{}
-	grant   Grant
-	evicted []Entry // victims to report once the lock is let go
+	urgent chan struct{}
+	grant  Grant
+	// settled is our probes of the peer settled since they were asked, by the cell they ask: Finalize
+	// takes them out of a write (seacast.md §4.6, R5). exempt is our answers to the peer's probe,
+	// which pass the cancel of a chunk the peer holds once (seacast.md filter_entry).
+	settled, exempt groupSet
+	evicted         []Entry // victims to report once the lock is let go
 	// unpushed is the pushes unpushed after their admission, by eviction or projection, to report
 	// once the lock is let go; droppedAsks is the asks evicted or retired whose report the node has
 	// not taken (askDropped).
@@ -327,6 +331,37 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 	if attached {
 		w.room.Release(ref, g, idx, w.now())
 	}
+}
+
+// settleProbe records that our probe of index i of g to end's peer is settled: a write takes it out.
+func (w *Writer) settleProbe(end End, g GroupID, i uint32) {
+	if we := w.endOfEnd(end); we != nil {
+		we.mu.Lock()
+		if we.settled == nil {
+			we.settled = groupSet{}
+		}
+		we.settled.set(g, i)
+		we.mu.Unlock()
+	}
+}
+
+// exemptAnswer records that our answer of index i of g to end's peer answers its probe: the answer
+// passes the cancel of a chunk the peer holds, once, and the pop of a solicited copy spends it.
+func (w *Writer) exemptAnswer(end End, g GroupID, i uint32) {
+	if we := w.endOfEnd(end); we != nil {
+		we.mu.Lock()
+		if we.exempt == nil {
+			we.exempt = groupSet{}
+		}
+		we.exempt.set(g, i)
+		we.mu.Unlock()
+	}
+}
+
+func (w *Writer) endOfEnd(end End) *writerEnd {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.ends[end]
 }
 
 // noteHeld records that the node holds index i of g: a queued ask for it is dropped at dispatch.
@@ -930,6 +965,16 @@ func (r Report) WrittenAsks(f func(AskItem)) {
 	}
 }
 
+// LiveProbes calls f with each of our probes the report's write carried, in order: those not
+// settled when the write was finalized, whose wait starts at the write (seacast.md §4.6, R5).
+func (r Report) LiveProbes(f func(AskItem)) {
+	for _, it := range r.Written {
+		if isProbe(it) {
+			f(*it.Ask)
+		}
+	}
+}
+
 // Dispatch is the next entry to write to q's end (seacast.md §4.11's next_to_send): owed relations
 // and an owed answer queued first while there is room, the urgent lane, owed offers on their own
 // when the normal lane is empty, then the normal entry chosen (§4.12) with its room taken, filtered.
@@ -1293,8 +1338,12 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 	for _, it := range e.Items {
 		if c, ok := it.chunk(); ok {
 			solicited := it.Marks&MarkSolicited != 0
-			if w.cfg.Cancel && has.has(c.Group, c.Index) {
+			exempt := solicited && we.exempt.has(c.Group, c.Index) // our answer to the peer's probe
+			if w.cfg.Cancel && !exempt && has.has(c.Group, c.Index) {
 				continue
+			}
+			if exempt {
+				we.exempt.clear(c.Group, c.Index) // spent by the answer written, once
 			}
 			if w.cfg.Project {
 				if !solicited && w.projected(we, has, c.Group) {
@@ -1373,14 +1422,42 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights}, true
 }
 
-// Finalize is the batch as it is written, just before encoding: SkipWrite when nothing is left.
+// Finalize is the batch as it is written, just before encoding and after any delay: our probes
+// settled since the pop are taken out, and SkipWrite says nothing is left, with no write to report.
 func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
+	b.Entry.Items = w.dropSettled(q, b.Entry.Items)
 	if len(b.Entry.Items) == 0 {
 		return b, SkipWrite
 	}
 	w.room.Writing(q, true)
 	return b, WriteBytes
 }
+
+// dropSettled is items without our probes settled since they were asked (seacast.md §4.6's
+// probe_settled), a copy when it drops one; the other asks and items stay.
+func (w *Writer) dropSettled(q QueueRef, items []EntryItem) []EntryItem {
+	if !slices.ContainsFunc(items, isProbe) {
+		return items
+	}
+	we := w.endOf(q)
+	if we == nil {
+		return items
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	if len(we.settled) == 0 {
+		return items
+	}
+	settled := func(it EntryItem) bool {
+		return isProbe(it) && we.settled.has(it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index)
+	}
+	if !slices.ContainsFunc(items, settled) {
+		return items
+	}
+	return slices.DeleteFunc(slices.Clone(items), settled)
+}
+
+func isProbe(it EntryItem) bool { return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Flags.Probe }
 
 // Done is the transport's outcome for b: the room's pending write clears, and the report goes to
 // the node. A batch that was not written opens no promise.
