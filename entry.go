@@ -1,5 +1,7 @@
 package seacast
 
+import "time"
+
 // What the node hands its writer, and what the writer answers. One logical entry (a reply, a push,
 // a relation) holds items: a chunk, an offer, an ask, a relation, a holding, or a binding's own
 // constituent. The writer pushes it to the end's queue as one or more physical entries, the
@@ -214,9 +216,22 @@ type ItemReceipt struct {
 }
 
 // Admitted is the writer's answer for one logical entry: a receipt for each of its items, in the
-// order the items were given.
+// order the items were given. RPCOK says whether the entry was admitted: each fragment the writer
+// split it into was stored. Through a FragmentPusher it is the binding's answer for its scheduled
+// RPC, and the answer of put for one fragment is that push's Stored, so that a fragment with no
+// protocol item that takes a place reads as admitted. Simulated is the asks a FragmentPusher's
+// injected loss took at the send, in send order: the node takes each as written at its instant.
 type Admitted struct {
-	Items []ItemReceipt
+	Items     []ItemReceipt
+	RPCOK     bool
+	Simulated []LocalWrite
+}
+
+// LocalWrite is the asks a binding's loss took at their send, at At: written, as far as the node
+// can tell, and lost on the wire. Their receipts are Discarded, with CauseLoss.
+type LocalWrite struct {
+	At   time.Time
+	Asks []AskItem
 }
 
 // PushResult is a queue's answer to one physical push. Stored says the entry took a place, even if

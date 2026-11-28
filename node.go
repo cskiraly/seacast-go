@@ -476,10 +476,26 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, ex
 	}
 	a := n.w.Enqueue(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
 	n.noteQueued(p, items, a.Items)
+	n.simulated(p, a.Simulated)
 	if n.hooks.sent != nil {
 		n.hooks.sent(p, held)
 	}
 	n.armRetries(asks)
+}
+
+// simulated takes the asks a binding's loss took at their send as written to p at each instant, in
+// order (Admitted.Simulated): each is one of the node's asks of p, and opens its promise as a written
+// ask does. A probe among them starts nothing: its wait starts at a write of its bytes.
+func (n *Node[P]) simulated(p P, lws []LocalWrite) {
+	for _, lw := range lws {
+		for _, a := range lw.Asks {
+			if a.Ask.Stock {
+				continue // the host's, whose promise is its own
+			}
+			n.noteAsked(p, a.Ask.Cell.Group, a.Ask.Cell.Index)
+			n.askWritten(p, a, lw.At, n.cfg.Retry)
+		}
+	}
 }
 
 // want asks p for chunk i of g: the retry's ask, an entry of its own.
@@ -635,20 +651,20 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 		// still kept it queued: not if its chunk came meanwhile (close_promises). A report from a
 		// queue no longer the end's opens none: the stream it was written to was replaced, and the
 		// ask may never have reached the peer.
+		// An ask the queue's loss took at the pop was written, lost on the wire, as far as the node
+		// can tell (AskLoss).
 		open := r.Kind == ReportWritten && n.cfg.Retry && n.w.isCurrent(r.Queue)
 		at := r.At
-		r.WrittenAsks(func(a AskItem) {
+		written := func(a AskItem) {
 			if a.Ask.Stock {
 				return // the host's, whose promise is its own
 			}
-			if !n.unqueue(p, a) || !open || a.Ask.Flags.Probe {
-				return // a probe's promise is its own (probeWritten)
+			if n.unqueue(p, a) {
+				n.askWritten(p, a, at, open)
 			}
-			g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
-			if n.promises.Open(g, i, p, at) {
-				n.after(TimerPromise, max(0, n.cfg.Promise-now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
-			}
-		})
+		}
+		r.WrittenAsks(written)
+		r.lostAsks(written)
 		r.LiveProbes(func(a AskItem) { n.probeWritten(p, a.Ask.Cell.Group, a.Ask.Cell.Index, at) })
 	case ReportEvicted, ReportRetired:
 		if r.RelationEvicted {
@@ -663,6 +679,18 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 		n.unpushedLate(p, end, r.Unpushed)
 	case ReportUnpushed:
 		n.unpushedLate(p, end, r.Unpushed)
+	}
+}
+
+// askWritten is our ask a of p written at at. With open, it opens its promise, PROMISE after the
+// write; a probe's promise is its own (probeWritten).
+func (n *Node[P]) askWritten(p P, a AskItem, at time.Time, open bool) {
+	if !open || a.Ask.Flags.Probe {
+		return
+	}
+	g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
+	if n.promises.Open(g, i, p, at) {
+		n.after(TimerPromise, max(0, n.cfg.Promise-n.now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 	}
 }
 

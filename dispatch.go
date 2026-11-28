@@ -51,9 +51,20 @@ type writerHooks struct {
 // itself: a size limit, one frame per slot, a loss it injects. Enqueue hands it the whole entry, on
 // the producer's goroutine and outside the peer lock. put pushes one fragment under the peer lock,
 // recovers what the queue refuses as Enqueue does, and answers the fragment's items in order.
-// PushParts answers every item of e in e's order, with its cause for each item it drops itself.
+// PushParts answers every item of e in e's order, with its cause for each item it drops itself,
+// whether its scheduled RPC was admitted (RPCOK), and the asks its loss took at the send
+// (Simulated).
 type FragmentPusher interface {
 	PushParts(e Entry, put func(Entry) Admitted) Admitted
+}
+
+// AskLoss is an optional Queue whose loss takes asks at their pop, standing for the wire: a
+// binding's injected loss, drawn at the pop when an ask's promise starts at its write. LoseAsk is
+// asked for each ask of a popped batch, in order, after the owed offers join it, under the peer
+// lock. A lost ask goes out in no bytes, and the batch's write accounts for it all the same
+// (Report.AccountedAsks). When the loss leaves nothing to write, Finalize says LostOnly.
+type AskLoss interface {
+	LoseAsk(end End, a AskItem) bool
 }
 
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
@@ -541,11 +552,14 @@ func (w *Writer) Enqueue(end End, e Entry) Admitted {
 	}
 	if chunks <= 1 { // one fragment, the entry itself
 		e.Fragment = 1
-		w.pushFragment(we, e, nil, out.Items)
+		out.RPCOK = w.pushFragment(we, e, nil, out.Items)
 	} else {
 		frags, pos := splitEntry(e)
+		out.RPCOK = true
 		for f, frag := range frags {
-			w.pushFragment(we, frag, pos[f], out.Items)
+			if !w.pushFragment(we, frag, pos[f], out.Items) {
+				out.RPCOK = false // the conjunction across the splits
+			}
 		}
 	}
 	reports := w.takeEvicted(we)
@@ -603,14 +617,14 @@ func (w *Writer) pushParts(we *writerEnd, ref QueueRef, fp FragmentPusher, e Ent
 			we.signal() // what it recovered is owed now: the queue attached writes it
 			return out
 		}
-		w.pushFragment(we, f, nil, rec)
+		stored := w.pushFragment(we, f, nil, rec)
 		reports := w.takeEvicted(we)
 		we.mu.Unlock()
 		we.signal()
 		for _, r := range reports {
 			w.post(we.end, r)
 		}
-		return Admitted{Items: rec}
+		return Admitted{Items: rec, RPCOK: stored}
 	}
 	got := fp.PushParts(e, put)
 	if len(got.Items) != len(out.Items) {
@@ -781,8 +795,9 @@ func splitEntry(e Entry) ([]Entry, [][]int) {
 
 // pushFragment pushes one fragment under we's lock and writes its items' receipts; pos maps the
 // fragment's items to the logical entry's, nil when they are the same. A relation behind an owed one
-// joins the owed relations without a try (seacast.md §4.1's send_relation).
-func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemReceipt) {
+// joins the owed relations without a try (seacast.md §4.1's send_relation). It says whether the
+// queue stored the fragment: false, too, when nothing was left to push.
+func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemReceipt) bool {
 	at := func(j int) int {
 		if pos == nil {
 			return j
@@ -804,7 +819,7 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 		}
 		frag.Items, pos = kept, keptPos
 		if len(frag.Items) == 0 {
-			return
+			return false
 		}
 	}
 	we.q.Lock()
@@ -825,6 +840,7 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 		}
 		rec[at(j)].QueueResult = QueueResult{Fate: QueueFull, Cause: CauseFull, Recovery: w.recoverRefused(we, it)}
 	}
+	return res.Stored
 }
 
 // admitted is an item's admission: a push recorded as pushed, withdrawing any offer owed of it,
@@ -1002,20 +1018,28 @@ func (w *Writer) takeEvicted(we *writerEnd) []Report {
 
 // --- Dispatch ---
 
-// Batch is one popped entry on its way to the transport.
+// Batch is one popped entry on its way to the transport. lost is the asks the queue's loss took at
+// the pop (AskLoss), and popped the entry's items as popped, before the loss, when it took any;
+// lostOnly says Finalize found nothing but lost asks.
 type Batch struct {
-	Entry   Entry
-	queue   QueueRef
-	pop     uint64
-	flights []Flight
+	Entry    Entry
+	queue    QueueRef
+	pop      uint64
+	flights  []Flight
+	lost     []EntryItem
+	popped   []EntryItem
+	lostOnly bool
 }
 
-// WriteMode is Finalize's answer: write the batch's bytes, or nothing.
+// WriteMode is Finalize's answer: write the batch's bytes, or nothing. LostOnly is nothing to write
+// but asks the queue's loss took at the pop: the binding writes nothing and reports the write with
+// Done at the instant it would have written, which accounts for them.
 type WriteMode uint8
 
 const (
 	WriteBytes WriteMode = iota + 1
 	SkipWrite
+	LostOnly
 )
 
 // WriteOutcome is the transport's answer for a batch.
@@ -1068,6 +1092,9 @@ type Report struct {
 	Chunks  []Flight
 	// settled is the probes among Written that settled between Finalize and the write's end.
 	settled []ItemID
+	// lost and popped are the batch's asks the queue's loss took at the pop, and its items as
+	// popped, before the loss (Batch).
+	lost, popped []EntryItem
 }
 
 // WrittenAsks calls f with each ask the report's write carried, in order.
@@ -1076,6 +1103,36 @@ func (r Report) WrittenAsks(f func(AskItem)) {
 		if it.Ask != nil {
 			f(*it.Ask)
 		}
+	}
+}
+
+// AccountedAsks calls f with each ask a successful write accounts for, in the order of the pop:
+// those its bytes carried and those the queue's loss took at the pop (AskLoss), which count as
+// written and lost on the wire. A failed report accounts for none.
+func (r Report) AccountedAsks(f func(AskItem)) {
+	if r.Kind != ReportWritten {
+		return
+	}
+	if len(r.lost) == 0 {
+		r.WrittenAsks(f)
+		return
+	}
+	for _, it := range r.popped {
+		if it.Ask == nil {
+			continue
+		}
+		id := it.ID
+		of := func(x EntryItem) bool { return x.ID == id }
+		if slices.ContainsFunc(r.lost, of) || slices.ContainsFunc(r.Written, of) {
+			f(*it.Ask)
+		}
+	}
+}
+
+// lostAsks calls f with each ask the queue's loss took at the batch's pop, in order.
+func (r Report) lostAsks(f func(AskItem)) {
+	for _, it := range r.lost {
+		f(*it.Ask)
 	}
 }
 
@@ -1672,7 +1729,15 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 			e.Items = append(e.Items, EntryItem{Msg: Have{Group: g, Bits: b, Offer: true}})
 		}
 	}
-	if len(e.Items) == 0 {
+	// The queue's loss takes its asks now, after the owed work joined (rpc_queue's finishPopLocked):
+	// a batch it leaves with nothing but lost asks still goes to the binding, to account for them.
+	var lost, popped []EntryItem
+	if l, ok := we.q.(AskLoss); ok && len(e.Items) > 0 {
+		w.mu.Unlock()
+		e.Items, lost, popped = loseAsks(l, we.end, e.Items)
+		w.mu.Lock()
+	}
+	if len(e.Items) == 0 && len(lost) == 0 {
 		w.mu.Unlock()
 		return Batch{}, false
 	}
@@ -1684,11 +1749,34 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 			we.offeredTo.or(h.Group, h.Bits.Bytes(), nil)
 		}
 	}
-	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights}, true
+	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights, lost: lost, popped: popped}, true
+}
+
+// loseAsks is items without the asks l's loss takes, in order, the asks it took, and items as they
+// were when it took any. A batch it takes nothing from is left as it is.
+func loseAsks(l AskLoss, end End, items []EntryItem) (kept, lost, popped []EntryItem) {
+	for k, it := range items {
+		lose := it.Ask != nil && l.LoseAsk(end, *it.Ask)
+		switch {
+		case lose:
+			if lost == nil {
+				kept = append(make([]EntryItem, 0, len(items)-1), items[:k]...)
+			}
+			lost = append(lost, it)
+		case lost != nil:
+			kept = append(kept, it)
+		}
+	}
+	if lost == nil {
+		return items, nil, nil
+	}
+	return kept, lost, items
 }
 
 // Finalize is the batch as it is written, just before encoding and after any delay: our probes
 // settled since the pop are taken out, and SkipWrite says nothing is left, with no write to report.
+// LostOnly says nothing is left but the asks the queue's loss took at the pop: nothing is written,
+// and the binding reports the write with Done at its instant.
 func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 	var dropped []EntryItem
 	b.Entry.Items, dropped = w.dropSettled(q, b.Entry.Items)
@@ -1697,6 +1785,10 @@ func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 			Written: dropped})
 	}
 	if len(b.Entry.Items) == 0 {
+		if len(b.lost) > 0 {
+			b.lostOnly = true
+			return b, LostOnly
+		}
 		return b, SkipWrite
 	}
 	w.room.Writing(q, true)
@@ -1741,11 +1833,13 @@ func (w *Writer) dropSettled(q QueueRef, items []EntryItem) (kept, dropped []Ent
 func isProbe(it EntryItem) bool { return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Flags.Probe }
 
 // Done is the transport's outcome for b: the room's pending write clears, and the report goes to
-// the node. A batch that was not written opens no promise.
+// the node. A batch that was not written opens no promise. A LostOnly batch set no pending write.
 func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
-	w.room.Writing(q, false)
+	if !b.lostOnly {
+		w.room.Writing(q, false)
+	}
 	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entry: b.Entry.ID, Chunks: b.flights,
-		Written: b.Entry.Items}
+		Written: b.Entry.Items, lost: b.lost, popped: b.popped}
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
 	} else if slices.ContainsFunc(b.Entry.Items, isProbe) {

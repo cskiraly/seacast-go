@@ -157,13 +157,15 @@ func (r *ftRec) have(h Have) string {
 // the limit, the first fragment put even if no chunk fits, and the other items in fragments of
 // their own after them; a chunk over the limit is dropped. Without a limit it is the library's
 // split, one chunk per fragment and the other items on the first. lost drops an item at admission,
-// as an injected loss, with no line.
+// as an injected loss, with no line; popLost takes an ask at its pop, as the recorded binding's
+// IWANT class loss does under promises at the write (AskLoss).
 type ftQueue struct {
 	Queue
-	rec   *ftRec
-	cap   int
-	limit int
-	lost  func(EntryItem) bool
+	rec     *ftRec
+	cap     int
+	limit   int
+	lost    func(EntryItem) bool
+	popLost func(AskItem) bool
 	// owedAnswers, unpushed and owedOffers count the recoveries of this queue's refusals: answers
 	// owed, pushes unpushed, and offers owed (a refused offer, or an unpushed chunk owed as one).
 	owedAnswers, unpushed, owedOffers int
@@ -174,6 +176,8 @@ func newFTQueue(rec *ftRec, capacity int) *ftQueue {
 	q.Queue = NewQueue(capacity, func(_ End, e Entry) int { return ftSize(e.Items) })
 	return q
 }
+
+func (q *ftQueue) LoseAsk(_ End, a AskItem) bool { return q.popLost != nil && q.popLost(a) }
 
 // aside sets the queue's storage aside, leaving it empty, until back puts it back. The recorded
 // binding's missing queue was a lookup that missed while the queue kept what it held; a detached

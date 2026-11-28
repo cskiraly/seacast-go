@@ -130,7 +130,9 @@ func (n *Node[P]) sendProbe(q P, g GroupID, i uint32) bool {
 	e := Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{{ID: ask.Item, Ask: &ask}}}
 	var rec []ItemReceipt
 	if n.w.whole(end) {
-		rec = n.w.Enqueue(end, e).Items
+		a := n.w.Enqueue(end, e)
+		rec = a.Items
+		n.simulated(q, a.Simulated)
 	} else {
 		rec = n.receipts(1)
 		n.w.enqueueEntry(end, e, rec)

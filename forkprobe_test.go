@@ -30,10 +30,6 @@ func unsized(t *testing.T, name string, at int) ftDiff {
 	return ftDiff{At: at, With: []string{l[:k]}, Why: sized}
 }
 
-// lostOnly is why a loss at the pop shows no report: Finalize's LostOnly, which accounts at the
-// simulated write for the asks the binding's loss took at the pop, is B0's.
-const lostOnly = "Finalize's LostOnly, B0's"
-
 // probeAsk is our probe of index i of g, as the node will send it (its rule comes later).
 func probeAsk(item ItemID, g GroupID, i uint32) AskItem {
 	return AskItem{Item: item, Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: i}, Flags: WantFlags{Probe: true}},
@@ -42,10 +38,11 @@ func probeAsk(item ItemID, g GroupID, i uint32) AskItem {
 
 // writeHeld is the binding's write of b after its send delay, with outcome: finalized, written, and
 // the write's report read as the recorded binding's write hooks read it, before its trace's written
-// line: the asks it reports, and the probes it notifies as written.
+// line: the asks it accounts for, and the probes it notifies as written. A batch of asks all lost at
+// the pop (LostOnly) is reported at the write's instant, with nothing written.
 func (r *ftRig) writeHeld(b Batch, outcome WriteOutcome) {
 	b, mode := r.n.w.Finalize(r.refs[r.peer], b)
-	if mode != WriteBytes {
+	if mode == SkipWrite {
 		return
 	}
 	r.n.w.Done(r.refs[r.peer], b, outcome, r.now)
@@ -54,7 +51,7 @@ func (r *ftRig) writeHeld(b Batch, outcome WriteOutcome) {
 			continue
 		}
 		var asks, probes []string
-		rep.r.WrittenAsks(func(a AskItem) { asks = append(asks, r.rec.ask(a.Ask)) })
+		rep.r.AccountedAsks(func(a AskItem) { asks = append(asks, r.rec.ask(a.Ask)) })
 		rep.r.LiveProbes(func(a AskItem) { probes = append(probes, r.rec.ask(a.Ask)) })
 		if len(asks) > 0 {
 			r.rec.line("the write reports asks [%s]", strings.Join(asks, " "))
@@ -63,7 +60,7 @@ func (r *ftRig) writeHeld(b Batch, outcome WriteOutcome) {
 			r.rec.line("probes notified written [%s]", strings.Join(probes, " "))
 		}
 	}
-	if outcome == WriteOK {
+	if mode == WriteBytes && outcome == WriteOK {
 		r.rec.line("written %s", r.rec.entry(b.Entry))
 	}
 	r.written()
@@ -74,7 +71,8 @@ func (r *ftRig) writeHeld(b Batch, outcome WriteOutcome) {
 // ask, the write goes without it. The trace records what is written, the asks the write reports
 // and the probes it notifies as written. In probe-write-fails the write fails instead: nothing is
 // reported. In probe-lost and probe-settled-lost the binding's IWANT class loss takes every ask at
-// the pop, and nothing is written.
+// the pop (AskLoss): nothing is written, and the write accounts for the lost probe at its instant
+// (LostOnly), with no probe notified as written.
 func TestForkTraceProbeSettled(t *testing.T) {
 	for _, c := range []struct {
 		name                       string
@@ -95,12 +93,8 @@ func TestForkTraceProbeSettled(t *testing.T) {
 			}
 		}},
 		{name: "probe-write-fails", fail: true, diffs: func(t *testing.T, name string) []ftDiff { return []ftDiff{unsized(t, name, 2)} }},
-		{name: "probe-lost", lose: true, diffs: func(t *testing.T, name string) []ftDiff {
-			return []ftDiff{{At: 1, Why: lostOnly}}
-		}},
-		{name: "probe-settled-lost", settle: true, lose: true, diffs: func(t *testing.T, name string) []ftDiff {
-			return []ftDiff{{At: 2, Why: lostOnly}}
-		}},
+		{name: "probe-lost", lose: true},
+		{name: "probe-settled-lost", settle: true, lose: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := newFTRig(t, Config{}, "B", 8)
@@ -112,6 +106,9 @@ func TestForkTraceProbeSettled(t *testing.T) {
 			if c.beside {
 				a := indexAsk(r.n.item(), gb, 1)
 				items = append(items, EntryItem{ID: a.Item, Ask: &a})
+			}
+			if c.lose {
+				r.q.popLost = func(AskItem) bool { return true }
 			}
 			r.n.w.Enqueue(r.n.ends["B"], Entry{ID: r.n.entry(), Lane: LaneNormal, Items: items})
 			b, ok := r.pop("B")
@@ -126,7 +123,6 @@ func TestForkTraceProbeSettled(t *testing.T) {
 				r.rec.line("S's outgoing stream to B reset during the send delay")
 			}
 			switch {
-			case c.lose: // every ask lost on the wire at the pop: nothing to write
 			case c.fail:
 				r.writeHeld(b, WriteFailed)
 				r.n.DetachQueue(r.now, r.refs["B"])

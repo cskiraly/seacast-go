@@ -240,10 +240,10 @@ func (r *nodeRig) pop(p string) (Batch, bool) {
 	return b, ok
 }
 
-// done writes b and gives the node its report.
+// done writes b and gives the node its report; a batch of lost asks only is reported unwritten.
 func (r *nodeRig) done(p string, b Batch) {
 	b, mode := r.n.w.Finalize(r.refs[p], b)
-	if mode == WriteBytes {
+	if mode == WriteBytes || mode == LostOnly {
 		r.n.w.Done(r.refs[p], b, WriteOK, r.now)
 	}
 	r.written()
