@@ -213,6 +213,18 @@ func (n *Node[P]) HeaderValidated(now time.Time, root [32]byte) GateWork[P] {
 	return n.openGate(root, gate, gate, n.offers.Groups(gate))
 }
 
+// GroupKnown is g's shape known: its type learned g's index count and threshold, and answers them
+// from now on (as the gossipsub binding's payload type notes a group's shape before it tells its
+// router). What named an index of g the count has not goes (drop_beyond), and then g's gate opens,
+// as at on_header_validated for g alone: its kept copies go back in GateWork.
+func (n *Node[P]) GroupKnown(now time.Time, g GroupID) GateWork[P] {
+	n.now = now
+	n.dropBeyond(g)
+	n.count(nrGate)
+	gate := func(x GroupID) bool { return x == g && n.authenticable(x) }
+	return n.openGate(g.Key(), gate, gate, n.offers.Groups(gate))
+}
+
 // FinishGate ends the opening tok names, once the host resumed its kept copies: the ties release,
 // and the asks that came before the gate and the ledger of each group follow (ReleaseGate). A token
 // finished already, or the zero token, does nothing.

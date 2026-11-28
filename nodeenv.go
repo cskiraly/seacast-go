@@ -225,8 +225,37 @@ func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
 	}
 }
 
-// Open opens g at its first valid chunk: open_group. The node keeps nothing beyond its group yet.
-func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) { e.n.open[g] = true }
+// Open opens g at its first valid chunk: open_group, then drop_beyond. The node keeps nothing else
+// of the group's opening yet.
+func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) {
+	e.n.open[g] = true
+	e.n.dropBeyond(g)
+}
+
+// dropBeyond is drop_beyond(g) once g's count is known: what named an index of g the count has not
+// goes (DropBeyond), and the source's acknowledgements of such an index too (Origin.DropBeyond).
+func (n *Node[P]) dropBeyond(g GroupID) {
+	c := n.indexCount(g)
+	if c <= 0 {
+		return
+	}
+	k := uint32(c) // lint:ignore uintcast -- a group's index count.
+	DropBeyond(nodeBeyondEnv[P]{n}, &n.offers, &n.asks, &n.ties, g, k)
+	if o := n.origin[g]; o != nil {
+		o.DropBeyond(k)
+	}
+}
+
+// nodeBeyondEnv is drop_beyond's BeyondEnv: an ask of the chunk leaves every link's queue, and the
+// chunk's promises close as at its arrival.
+type nodeBeyondEnv[P cmp.Ordered] struct{ n *Node[P] }
+
+func (e nodeBeyondEnv[P]) Unqueue(g GroupID, i uint32) {
+	for _, p := range e.n.links {
+		e.n.w.dropTiedAsks(e.n.ends[p], g, i)
+	}
+}
+func (e nodeBeyondEnv[P]) ClosePromises(g GroupID, i uint32) { nodeChunkEnv[P](e).ClosePromises(g, i) }
 
 // nodeTieEnv is tie's TieEnv: the group's root is its key, and every chunk names slot 0, which stays
 // live. A tie closes the sender's promise in the node's Promises, and takes the node's asks of the
