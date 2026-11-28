@@ -36,6 +36,21 @@ type PushQuery struct {
 	Repair bool
 }
 
+// MeshBeyond is an optional part of a Mesh: the peers pushed chunk q.Index of q.Group beyond the
+// push budget, whatever they hold, as gossipsub pushes every message to the direct and floodsub
+// peers of its topic.
+type MeshBeyond[P cmp.Ordered] interface {
+	Beyond(q PushQuery) []P
+}
+
+// beyond is the host's peers beyond the push budget for q (MeshBeyond), none without them.
+func (n *Node[P]) beyond(q PushQuery) []P {
+	if b, ok := n.mesh.(MeshBeyond[P]); ok {
+		return b.Beyond(q)
+	}
+	return nil
+}
+
 // Subscription is a subscription the host committed on a link: the peer's subscription to Topic,
 // with its effective JOIN while On.
 type Subscription struct {

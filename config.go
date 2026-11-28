@@ -60,6 +60,12 @@ type Config struct {
 	// PushRebuilt: the chunks a decode rebuilt are pushed to the repair targets (push_rebuilt,
 	// seacast.md §4.6). DropTombstones: a failed decode expires its group as well as dropping it.
 	PushRebuilt, DropTombstones bool
+	// ForwardPerID: a copy accepted is forwarded under each id it comes with, also where its chunk was
+	// held before, as gossipsub forwards every message it delivers. SenderInForward: a relay's sender
+	// stays a candidate of its forward, where it may take a place of the push budget, and is then
+	// neither pushed nor offered the chunk. OwnFirst: the source's pushes carry MarkOwn, which the
+	// writer sends first (seacast.md §4.12, own_chunk).
+	ForwardPerID, SenderInForward, OwnFirst bool
 	// LiveWindow is the live window's width in slots (seacast.md §4.2), with the slots the types give
 	// (Slotted) and the node's current slot (AdvanceSlot); zero: no window.
 	LiveWindow uint64

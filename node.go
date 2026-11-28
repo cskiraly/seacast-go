@@ -211,6 +211,9 @@ const (
 	nrRepairPush
 	nrRepairNoInterest
 	nrRepairNotShort
+	nrForwardSender
+	nrForwardBeyond
+	nrSourceBeyond
 	nrFuture
 	nrRules
 )
@@ -576,9 +579,33 @@ func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	}
 	admitted := n.publish(in.Shards, func(g GroupID) ([][]P, []SourceSend[P]) {
 		count := uint32(len(in.Shards)) // lint:ignore uintcast -- a group's chunk count.
-		return SourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
+		targets, sends := SourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
+		return n.withBeyond(g, targets, sends)
 	}, nrSourcePlan, in.Scheduler)
 	return PublishResult{PeersAdmitted: admitted}
+}
+
+// withBeyond adds to the source's plan for g the host's peers beyond the push budget (MeshBeyond),
+// after each chunk's targets chosen, and orders the sends again (CopyOrder).
+func (n *Node[P]) withBeyond(g GroupID, targets [][]P, sends []SourceSend[P]) ([][]P, []SourceSend[P]) {
+	if _, ok := n.mesh.(MeshBeyond[P]); !ok {
+		return targets, sends
+	}
+	added := false
+	for k := range targets {
+		i := uint32(k) // lint:ignore uintcast -- a chunk index, below the group's count.
+		for _, p := range n.beyond(PushQuery{Group: g, Index: i, Source: true}) {
+			if !slices.Contains(targets[k], p) {
+				n.count(nrSourceBeyond)
+				targets[k] = append(targets[k], p)
+				added = true
+			}
+		}
+	}
+	if !added {
+		return targets, sends
+	}
+	return targets, CopyOrder(targets)
 }
 
 // publish is Publish with the choice of whom each chunk goes to, the rule that counts its pushes and
@@ -609,12 +636,16 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		}
 		n.sendHolding(g, to)
 	}
+	marks := MarkPush | MarkOweOffer
+	if n.cfg.OwnFirst {
+		marks |= MarkOwn
+	}
 	if sched != nil {
 		for _, s := range sends {
 			n.count(r)
 			if end, up := n.ends[s.Peer]; up {
 				c := chunks[s.Index]
-				it := EntryItem{ID: n.item(), Msg: c, Marks: MarkPush | MarkOweOffer}
+				it := EntryItem{ID: n.item(), Msg: c, Marks: marks}
 				sched.Add(end, n.host.ChunkID(c), Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{it}})
 			}
 		}
@@ -630,7 +661,7 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 			}
 		}
 		n.count(r)
-		if n.push(s.Peer, chunks[s.Index]) && !slices.Contains(admitted, s.Peer) {
+		if n.pushMarked(s.Peer, chunks[s.Index], marks) && !slices.Contains(admitted, s.Peer) {
 			admitted = append(admitted, s.Peer)
 		}
 	}

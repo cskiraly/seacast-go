@@ -94,6 +94,12 @@ type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
+// everyID is a ChunkEnv that forwards a copy accepted under a new id also where its chunk was held
+// before: OnValidated then acts on every axis the copy projects into, not only the new ones.
+type everyID interface {
+	forwardEveryID() bool
+}
+
 // validateStarter is a ChunkEnv that may run level 1 off its goroutine: startValidate takes c, under
 // mid, from p, and true says it did, so that OnChunk goes no further. keepCopy is told of p's copy c
 // of an id seen or under validation, neither stored nor waiting: a copy whose id is under validation
@@ -164,6 +170,9 @@ func OnValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 	}
 	var acting []Projection
 	forward := false
+	if e, ok := env.(everyID); ok && e.forwardEveryID() {
+		fresh = proj
+	}
 	for _, x := range fresh {
 		if env.Expired(x.Group) || env.Invalid(x.Group) {
 			continue

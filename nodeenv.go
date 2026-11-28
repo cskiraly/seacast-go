@@ -130,6 +130,7 @@ func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)        { e.n.m.CheckCompleti
 func (e nodeChunkEnv[P]) Scope(g GroupID) []P              { return e.n.scope(g) }
 func (e nodeChunkEnv[P]) MarkSeen(string)                  { panic("seacast: the node marks an id with its group") }
 func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string) { e.n.markSeen(g, mid) }
+func (e nodeChunkEnv[P]) forwardEveryID() bool             { return e.n.cfg.ForwardPerID }
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty              { return e.n.dutyFor(g.Type()) }
 
 // ProbeAnswer is probe_answer: p's copy of chunk i of g, accepted or a duplicate (probeAnswer).
@@ -189,8 +190,10 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 }
 
 // Forward pushes c to the peers Forward chooses, among every link, the node's out-pushees with its
-// relations, or the host's pool on a host mesh, within each peer's interest, and offers it to the
-// rest, less what OfferBits drops. c joins the gossip's history.
+// relations, or the host's pool on a host mesh, within each peer's interest, and to the host's peers
+// beyond the budget (MeshBeyond), and offers it to the rest, less what OfferBits drops; never to the
+// sender, which with SenderInForward may still take a place of the budget. c joins the gossip's
+// history.
 func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
 	n := e.n
 	for _, x := range acting { // on each axis the arrival acts on, with its own type (R4)
@@ -214,15 +217,33 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 	case n.cfg.Relations: // each type's one family and, at M = 1, its one colour
 		pushers, rule = n.rel.OutPushees(g.Type(), 0, 0), nrForwardRel
 	}
-	push, offer := Forward(n.peers, n.pushed, g, i, from, pushers, n.rNode(g.Type()),
+	sender := from
+	if n.cfg.SenderInForward {
+		var none P
+		sender = none // a candidate, skipped below
+	}
+	push, offer := Forward(n.peers, n.pushed, g, i, sender, pushers, n.rNode(g.Type()),
 		func(p P) bool { return n.wantsPush(p, g, i) }, n.draws.PushChoice(g, i))
 	for _, p := range push {
+		if p == from {
+			n.count(nrForwardSender) // its place of the budget taken
+			continue
+		}
 		n.count(rule)
 		n.push(p, c)
+	}
+	for _, p := range n.beyond(PushQuery{Group: g, Index: i}) {
+		if p != from && !slices.Contains(push, p) {
+			n.count(nrForwardBeyond)
+			n.push(p, c)
+		}
 	}
 	var one Bits
 	one.Set(i)
 	for _, p := range offer {
+		if p == from {
+			continue
+		}
 		if b := OfferBits(n.peers, n.pushed, p, g, one, nil); len(b) > 0 {
 			n.count(nrOffer)
 			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
