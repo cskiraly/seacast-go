@@ -57,6 +57,7 @@ const (
 	rulePace          memRule = "with the net's paced gossip, a heartbeat queues a job for each link drawn through the core's PaceHeartbeat, and a tick every HEARTBEAT / 16, armed from the first job queued while any waits, runs the core's OnPaceTick: the first job still fresh and to a link is offered, one a tick; this counts the ticks"
 	ruleAsk           memRule = "on a quiet network, a node not complete, whose gate is open, asks each missing index of the first link not tied for it whose holding has it, if the core's MayAsk allows: once, as the binding's clock stands still"
 	ruleServe         memRule = "a WANT goes through the core's OnWant: no index outside, every group admitted, no probe, SERVE_LIMIT the net's; each index it answers is pushed, recorded as pushed"
+	ruleServeStore    memRule = "an answer not from the host's message cache (the net has none): from the node's store"
 	ruleFault         memRule = "a chunk failing level 1, a holding or an offer failing ValidHave, and an ask for an index the asker's holding has are each a Fault against the sender, and otherwise ignored"
 )
 
@@ -118,7 +119,7 @@ func (net *memNet) config(n *memNode) Config {
 // for p go to the stream at once, so the frames go out in the order the rules sent them.
 func (n *memNode) sent(p int, asks []AskItem) {
 	for _, a := range asks {
-		n.noteAsked(a.Group, a.Index)
+		n.noteAsked(a.Ask.Cell.Group, a.Ask.Cell.Index)
 	}
 	n.flush(p)
 }
@@ -140,12 +141,13 @@ func (n *memNode) flush(p int) {
 			wants := make([]Want, 0, 1)
 			for _, it := range b.Entry.Items {
 				if a := it.Ask; a != nil {
-					k := slices.IndexFunc(wants, func(w Want) bool { return w.Group == a.Group })
+					g := a.Ask.Cell.Group
+					k := slices.IndexFunc(wants, func(w Want) bool { return w.Group == g })
 					if k < 0 {
-						wants = append(wants, Want{Group: a.Group})
+						wants = append(wants, Want{Group: g})
 						k = len(wants) - 1
 					}
-					wants[k].Bits.Set(a.Index)
+					wants[k].Bits.Set(a.Ask.Cell.Index)
 					continue
 				}
 				n.net.send(n.id, p, it.Msg)
@@ -349,7 +351,7 @@ var memRules = [nrRules]memRule{
 	nrForward: ruleForward, nrForwardRel: ruleForwardRel, nrOffer: ruleOffer, nrOffered: ruleOffered,
 	nrPeerHas: rulePeerHas, nrRetry: ruleRetry, nrPromise: rulePromise, nrLastResort: ruleLastResort,
 	nrAskParked: ruleAskParked, nrHoldBack: ruleHoldBack, nrHeartbeat: ruleHeartbeat, nrGossip: ruleGossip,
-	nrPace: rulePace, nrServe: ruleServe,
+	nrPace: rulePace, nrServe: ruleServe, nrServeStore: ruleServeStore,
 }
 
 func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {

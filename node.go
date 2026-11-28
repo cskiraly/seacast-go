@@ -70,6 +70,14 @@ type Node[P cmp.Ordered] struct {
 	chunks map[GroupID]map[uint32]Chunk
 	draws  Draws[P]
 	timers Timers
+	// cache, wireTopics, servePolicy and pullPolicy are the host's authorities on answers and asks,
+	// nil where it has none (frame.go).
+	cache       MessageCache
+	wireTopics  WireTopics
+	servePolicy ServePolicy
+	pullPolicy  RequestPolicy
+	// fr is the frame open between Begin and End.
+	fr IncomingFrame[P]
 	// open is the groups known: open from the start (Known).
 	open map[GroupID]bool
 	// now is the time of the event the node is in.
@@ -115,6 +123,7 @@ const (
 	nrGossip
 	nrPace
 	nrServe
+	nrServeStore
 	nrRules
 )
 
@@ -137,6 +146,10 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	if t, ok := host.(Timers); ok {
 		n.timers = t
 	}
+	n.cache, _ = host.(MessageCache)
+	n.wireTopics, _ = host.(WireTopics)
+	n.servePolicy, _ = host.(ServePolicy)
+	n.pullPolicy, _ = host.(RequestPolicy)
 	return n
 }
 
@@ -219,16 +232,19 @@ func (n *Node[P]) Known(now time.Time, g GroupID) {
 	n.open[g] = true
 }
 
-// Frame is one frame from the peer at end (§4's on_frame): its JOINs, then its chunks, then its
-// offers, which make asks, then its asks, which make answers, then its GRAFTs and PRUNEs, then its
-// holdings, and one response (respond). An offer for a type the link has not joined is ignored;
-// without AskOnOffer an offer is only checked (ValidHave). The node keeps none of f.
+// Frame is one frame from the peer at end (§4's on_frame), through the frame's stages (Begin): its
+// JOINs, then its chunks, then its offers, which make asks, then its asks, which make answers, then
+// its GRAFTs and PRUNEs, then its holdings, and one response (End). The frame counts once against
+// the offer-bearing frames if an offer's type is one the link has joined; each offer's candidates
+// are drawn and selected in turn, so the next sees the limits the last left. Without AskOnOffer an
+// offer is only checked (ValidHave). The node keeps none of f.
 func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
-	n.now = now
-	p, ok := n.endPeer[end]
-	if !ok {
+	fr := n.Begin(now, end)
+	defer fr.End(HostParts{})
+	if !fr.live {
 		return
 	}
+	p := fr.p
 	ms := []Message(f)
 	for _, m := range ms {
 		if j, ok := m.(Join); ok {
@@ -241,44 +257,34 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			OnChunk(nodeChunkEnv[P]{n}, &n.asks, p, c, n.host.ChunkID(c))
 		}
 	}
-	var abuf [8]AskItem
-	asks := abuf[:0]
-	framed := false
+	if n.cfg.AskOnOffer {
+		for _, m := range ms {
+			if h, ok := m.(Have); ok && h.Offer && n.joined(p, h.Group.Type()) {
+				fr.OfferLimits(true) // §4.3's limits count the offer-bearing frames
+				break
+			}
+		}
+	}
 	for _, m := range ms {
 		h, ok := m.(Have)
 		if !ok || !h.Offer {
 			continue
 		}
-		n.count(nrOffered)
-		if !n.cfg.AskOnOffer {
-			if !ValidHave(h, n.indexCount(h.Group)) {
-				n.fault(p, FaultInvalidOffer)
-			}
-			continue
-		}
-		if !n.joined(p, h.Group.Type()) {
-			continue
-		}
-		if !framed { // §4.3's limits count the offer-bearing frames
-			n.ihave.Frame(p)
-			framed = true
-		}
-		for _, i := range OnOffer(nodeOfferEnv[P]{n}, &n.asks, p, h, n.now, n.cfg.Window) {
-			asks = append(asks, AskItem{Item: n.item(), Group: h.Group, Index: i, Purpose: AskOnOffer})
+		idx := fr.recordOffer(h)
+		drawOrder(idx, nodeOfferEnv[P]{n})
+		for _, i := range idx {
+			fr.selectChunk(OfferCandidate{Cell: Projection{Group: h.Group, Index: i}})
 		}
 	}
-	var buf [8]Chunk
-	answers := buf[:0]
 	for _, m := range ms {
 		w, ok := m.(Want)
-		if !ok {
+		if !ok || !wantGroup(nodeWantEnv[P]{n}, p, w.Group) {
 			continue
 		}
-		idx, _ := OnWant(nodeWantEnv[P]{n}, n.peers, n.served, p, w)
-		for _, i := range idx {
-			n.count(nrServe)
-			c, _ := n.chunk(w.Group, i)
-			answers = append(answers, c)
+		for _, i := range w.Bits.Indices() {
+			if c, ok := fr.serve(w.Group, i, "", w.Probe); ok {
+				fr.answers = append(fr.answers, c)
+			}
 		}
 	}
 	for _, m := range ms {
@@ -296,7 +302,6 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			n.w.notePeerHas(end, h.Group, h.Bits)
 		}
 	}
-	n.respond(p, asks, answers)
 }
 
 // respond is seacast-lite.md §4.1's respond: each answer an entry of its own, recorded as pushed and
@@ -309,7 +314,7 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 	}
 	end := n.ends[p]
 	if n.w.whole(end) {
-		n.respondWhole(p, end, asks, answers)
+		n.respondWhole(p, end, asks, answers, HostParts{})
 		return
 	}
 	// ctl is the asks' items, with a place first for the answer they ride on; held is the asks
@@ -351,10 +356,14 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 }
 
 // respondWhole is respond as one logical entry, the answers first and the asks after them, for a
-// queue that splits its own fragments (seacast.md §4's one reply), or for no queue.
-func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk) {
+// queue that splits its own fragments (seacast.md §4's one reply), for no queue, or for a reply
+// with the host's parts: its answers before the node's, its controls last.
+func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, extra HostParts) {
 	held := append([]AskItem(nil), asks...)
-	items := make([]EntryItem, 0, len(answers)+len(held))
+	items := make([]EntryItem, 0, len(extra.Answers)+len(answers)+len(held)+len(extra.Controls))
+	for _, w := range extra.Answers {
+		items = append(items, EntryItem{ID: n.item(), Wire: w})
+	}
 	for _, c := range answers {
 		e, _ := n.pushed.Entry(p, c.Group)
 		e.Bits.Set(c.Index)
@@ -362,6 +371,9 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk) {
 	}
 	for k := range held {
 		items = append(items, EntryItem{ID: held[k].Item, Ask: &held[k]})
+	}
+	for _, w := range extra.Controls {
+		items = append(items, EntryItem{ID: n.item(), Wire: w})
 	}
 	n.w.Enqueue(end, Entry{ID: n.entry(), Lane: LaneNormal, Items: items})
 	if n.hooks.sent != nil {
@@ -372,17 +384,20 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk) {
 
 // want asks p for chunk i of g: the retry's ask, an entry of its own.
 func (n *Node[P]) want(p P, g GroupID, i uint32) {
-	asks := [1]AskItem{{Item: n.item(), Group: g, Index: i, Purpose: AskOnOffer}}
+	asks := [1]AskItem{indexAsk(n.item(), g, i)}
 	n.respond(p, asks[:], nil)
 }
 
-// armRetries arms, with Retry, each ask's retry for when its window has closed.
+// armRetries arms, with Retry, each of the node's asks' retry for when its window has closed.
 func (n *Node[P]) armRetries(asks []AskItem) {
 	if !n.cfg.Retry {
 		return
 	}
 	for _, a := range asks {
-		g, i := a.Group, a.Index
+		if a.Ask.Stock {
+			continue
+		}
+		g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
 		n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retry(g, i) })
 	}
 }
@@ -479,7 +494,10 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 		}
 		at := r.At
 		r.WrittenAsks(func(a AskItem) {
-			g, i := a.Group, a.Index
+			if a.Ask.Stock {
+				return // the host's, whose promise is its own
+			}
+			g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
 			if n.promises.Open(g, i, p, at) {
 				n.after(TimerPromise, max(0, n.cfg.Promise-now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 			}

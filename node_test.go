@@ -27,11 +27,21 @@ type nodeRig struct {
 }
 
 func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *nodeRig {
+	return newNodeRigWith(t, cfg, nil, queue, peers...)
+}
+
+// newNodeRigWith is newNodeRig whose node's host is host(r), when host is set: the rig with
+// authorities of its own.
+func newNodeRigWith(t *testing.T, cfg Config, host func(r *nodeRig) Host, queue func() Queue, peers ...string) *nodeRig {
 	r := &nodeRig{t: t, now: time.Unix(100, 0), refs: map[string]QueueRef{}, count: 8}
 	clock := func() time.Time { return r.now }
 	w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock,
 		func(e End, rep Report) { r.reports = append(r.reports, memReport{e, rep}) }, WriterConfig{})
-	r.n = NewNode[string](cfg, r, w, rigReg{r})
+	var h Host = r
+	if host != nil {
+		h = host(r)
+	}
+	r.n = NewNode[string](cfg, h, w, rigReg{r})
 	for _, p := range peers {
 		r.refs[p] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, p, ConnUnknown, nil).End(), queue())
 	}

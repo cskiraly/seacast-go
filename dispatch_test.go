@@ -84,7 +84,7 @@ func describe(e Entry) string {
 			parts = append(parts, "prune")
 		default:
 			if it.Ask != nil {
-				parts = append(parts, fmt.Sprintf("ask:%s/%d", it.Ask.Group, it.Ask.Index))
+				parts = append(parts, fmt.Sprintf("ask:%s/%d", it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index))
 			}
 		}
 	}
@@ -102,7 +102,8 @@ func pushOf(id ItemID, g GroupID, i uint32) EntryItem {
 }
 
 func askOf(id ItemID, g GroupID, i uint32) EntryItem {
-	return EntryItem{ID: id, Ask: &AskItem{Item: id, Group: g, Index: i, Purpose: AskOnOffer}}
+	a := indexAsk(id, g, i)
+	return EntryItem{ID: id, Ask: &a}
 }
 
 func filler(id ItemID) EntryItem {

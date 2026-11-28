@@ -175,13 +175,33 @@ type OfferEnv[P comparable] interface {
 }
 
 // OnOffer is on_offer: m, an offer from p. It returns the indices to ask of p now, in the order
-// drawn. An offer of an expired group is ignored; one that fails ValidHave is ignored and is a
-// fault; one beyond p's unknown groups is ignored; one within the type's start delay is deferred.
-// Otherwise each index offered that the node wants and doesn't hold goes into the offer table and
-// is a candidate, unless it may not be pulled, p's copy waits for its gate, p is parked for the
-// group (then the last resort), or an ask of it to p is open. The candidates are taken in a random
-// order: over an IHAVE limit each is held back, and otherwise it is asked if MayAsk allows.
+// drawn. The candidates are OfferCandidates', taken in a random order (drawOrder): over an IHAVE
+// limit each is held back, and otherwise it is asked if MayAsk allows.
 func OnOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time.Time, window time.Duration) []uint32 {
+	cands := OfferCandidates(env, p, m)
+	drawOrder(cands, env)
+	g := m.Group
+	var out []uint32
+	for _, i := range cands {
+		if env.OverLimits(p) {
+			env.HoldBack(p, g, i)
+			continue
+		}
+		if asks.MayAsk(g, i, p, now, window) {
+			out = append(out, i)
+			env.Asked(p)
+		}
+	}
+	return out
+}
+
+// OfferCandidates is on_offer up to its draw: m, an offer from p, checked and recorded. It returns
+// the candidates in index order. An offer of an expired group is ignored; one that fails ValidHave
+// is ignored and is a fault; one beyond p's unknown groups is ignored; one within the type's start
+// delay is deferred. Otherwise each index offered that the node wants and doesn't hold goes into
+// the offer table and is a candidate, unless it may not be pulled, p's copy waits for its gate, p
+// is parked for the group (then the last resort), or an ask of it to p is open.
+func OfferCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 	g := m.Group
 	if env.Expired(g) {
 		return nil
@@ -211,20 +231,13 @@ func OnOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time
 		}
 		cands = append(cands, i)
 	}
-	for k := len(cands) - 1; k > 0; k-- {
-		j := env.Intn(k + 1)
-		cands[k], cands[j] = cands[j], cands[k]
+	return cands
+}
+
+// drawOrder puts xs in the random order on_offer takes its candidates in, drawn from r.
+func drawOrder[T any](xs []T, r interface{ Intn(k int) int }) {
+	for k := len(xs) - 1; k > 0; k-- {
+		j := r.Intn(k + 1)
+		xs[k], xs[j] = xs[j], xs[k]
 	}
-	var out []uint32
-	for _, i := range cands {
-		if env.OverLimits(p) {
-			env.HoldBack(p, g, i)
-			continue
-		}
-		if asks.MayAsk(g, i, p, now, window) {
-			out = append(out, i)
-			env.Asked(p)
-		}
-	}
-	return out
 }

@@ -1,0 +1,320 @@
+package seacast
+
+import (
+	"cmp"
+	"math"
+	"time"
+)
+
+// A frame in stages (seacast.md §4's on_frame, as a binding drives it): Begin opens one frame
+// from a peer; OfferLimits, RecordOffer and SelectOffers take its offers under the IHAVE limits;
+// Asks serves its asks; End sends the one reply, with what the host adds to it. Frame is the same
+// stages for one whole frame of the protocol's messages.
+
+// Topic is a binding's name for where a message travels, as a gossipsub topic. The core gives it
+// no meaning: it passes it between the host's authorities.
+type Topic string
+
+// Offer is one offer in a frame, as the binding read it: a protocol offer, Bitmap (a Have, the
+// offer's group and indices), or a stock offer of the message WireID, which the host keeps for
+// itself. A protocol offer of one chunk by its id has both. Topic is where it came.
+type Offer struct {
+	Topic  Topic
+	WireID string
+	Bitmap *Have
+}
+
+// OfferCandidate is one candidate of a frame's offers: chunk Cell of a protocol offer, by its id
+// when WireID is set, or with Stock the stock message WireID. Topic is where its offer came.
+type OfferCandidate struct {
+	WireID string
+	Topic  Topic
+	Stock  bool
+	Cell   Projection
+}
+
+// OfferBudget is what §4.3's limits leave the frame's peer this heartbeat: whether it is over them,
+// and how many more asks it may be sent.
+type OfferBudget struct {
+	Over      bool
+	Remaining int
+}
+
+// HostParts is what the host adds to a frame's reply (End): its own answers, as stock messages,
+// and its own controls, as the PRUNE that refuses a GRAFT on its mesh. Each is a binding's
+// constituent, which the core passes on untouched as an item's Wire: the host's answers first,
+// then the node's answers and asks, then the host's controls.
+type HostParts struct {
+	Answers, Controls []any
+}
+
+func (h HostParts) empty() bool { return len(h.Answers) == 0 && len(h.Controls) == 0 }
+
+// MessageCache is the host's cache of the messages it sent lately (gossipsub's mcache). GetForPeer
+// is the copy of chunk id, if the cache has it, and the times it was given end's peer, this one
+// counted. The node answers from it before its store.
+type MessageCache interface {
+	GetForPeer(end End, id string) (Chunk, int, bool)
+}
+
+// WireTopics is the topic a chunk travels on, as it arrived or was stored: the topic an answer
+// goes out on.
+type WireTopics interface {
+	WireTopic(c Chunk) Topic
+}
+
+// ServePolicy is the host's word on an answer to end on topic, the wire topic of the copy the node
+// would send (the peer filter).
+type ServePolicy interface {
+	AllowServe(end End, topic Topic) bool
+}
+
+// RequestPolicy is the host's word on asking end for candidate c, once the node's own rules let it.
+type RequestPolicy interface {
+	AllowPull(end End, c OfferCandidate) bool
+}
+
+// IncomingFrame is one frame from a peer, in its stages: OfferLimits, then RecordOffer and
+// SelectOffers for its offers, then Asks, then End. The stages run on the node's goroutine, and
+// End closes the frame: the node keeps one frame and opens it again at the next Begin. A frame
+// from an end with no peer takes its stages and does nothing.
+type IncomingFrame[P cmp.Ordered] struct {
+	n    *Node[P]
+	end  End
+	p    P
+	live bool
+	open bool
+	// framed says whether the frame was counted against the offer-bearing frames.
+	framed bool
+	// asks and answers are the reply's, in abuf and cbuf while they fit.
+	asks    []AskItem
+	answers []Chunk
+	abuf    [8]AskItem
+	cbuf    [8]Chunk
+}
+
+// Begin opens a frame from the peer at end. The frame before it must have ended.
+func (n *Node[P]) Begin(now time.Time, end End) *IncomingFrame[P] {
+	fr := &n.fr
+	if fr.open {
+		panic("seacast: Begin before the last frame's End")
+	}
+	n.now = now
+	p, ok := n.endPeer[end]
+	fr.n, fr.end, fr.p, fr.live, fr.open, fr.framed = n, end, p, ok, true, false
+	fr.asks, fr.answers = fr.abuf[:0], fr.cbuf[:0]
+	return fr
+}
+
+func (fr *IncomingFrame[P]) check() {
+	if !fr.open {
+		panic("seacast: a frame's stage after its End")
+	}
+}
+
+// OfferLimits is the frame's budget under §4.3's limits. With countFrame the frame counts once
+// against the peer's offer-bearing frames: on the first call that sets it, whatever its offers
+// turn out to hold.
+func (fr *IncomingFrame[P]) OfferLimits(countFrame bool) OfferBudget {
+	fr.check()
+	n := fr.n
+	if !fr.live {
+		return OfferBudget{Over: true}
+	}
+	if countFrame && !fr.framed {
+		n.ihave.Frame(fr.p)
+		fr.framed = true
+	}
+	if !n.cfg.IHaveLimits {
+		return OfferBudget{Remaining: math.MaxInt}
+	}
+	frames, asked := n.ihave.Counts(fr.p)
+	return OfferBudget{Over: OverIHaveLimits(frames, asked, n.cfg.MaxIHaveMessages, n.cfg.MaxIHaveLength),
+		Remaining: max(0, n.cfg.MaxIHaveLength-asked)}
+}
+
+// RecordOffer records o, a protocol offer of the frame (on_offer up to its draw: OfferCandidates)
+// and returns its candidates in index order. A stock offer has none. The binding draws their order
+// and hands them to SelectOffers.
+func (fr *IncomingFrame[P]) RecordOffer(o Offer) []OfferCandidate {
+	fr.check()
+	if !fr.live || o.Bitmap == nil {
+		return nil
+	}
+	h := *o.Bitmap
+	idx := fr.recordOffer(h)
+	if len(idx) == 0 {
+		return nil
+	}
+	out := make([]OfferCandidate, len(idx))
+	for k, i := range idx {
+		out[k] = OfferCandidate{WireID: o.WireID, Topic: o.Topic, Cell: Projection{Group: h.Group, Index: i}}
+	}
+	return out
+}
+
+// recordOffer is RecordOffer for h: counted as offered; without AskOnOffer only checked
+// (ValidHave), and on a type the link hasn't joined ignored.
+func (fr *IncomingFrame[P]) recordOffer(h Have) []uint32 {
+	n := fr.n
+	n.count(nrOffered)
+	if !n.cfg.AskOnOffer {
+		if !ValidHave(h, n.indexCount(h.Group)) {
+			n.fault(fr.p, FaultInvalidOffer)
+		}
+		return nil
+	}
+	if !n.joined(fr.p, h.Group.Type()) {
+		return nil
+	}
+	return OfferCandidates(nodeOfferEnv[P]{n}, fr.p, h)
+}
+
+// SelectOffers makes the frame's asks of its candidates: the stock messages the host chose to ask,
+// each charged against the IHAVE limits first, then the chunk candidates in the order drawn. Over
+// a limit a chunk is held back; otherwise the host's request policy and MayAsk decide its ask,
+// which is charged. It returns the asks made, which the reply carries (End); the slice is the
+// frame's, valid until End.
+func (fr *IncomingFrame[P]) SelectOffers(selectedStock, drawnChunks []OfferCandidate) []AskItem {
+	fr.check()
+	if !fr.live {
+		return nil
+	}
+	n, from := fr.n, len(fr.asks)
+	for _, s := range selectedStock {
+		n.ihave.Ask(fr.p)
+		fr.asks = append(fr.asks, AskItem{Item: n.item(), Ask: WireAsk{WireID: s.WireID, Stock: true},
+			Purpose: AskOnOffer})
+	}
+	for _, c := range drawnChunks {
+		fr.selectChunk(c)
+	}
+	return fr.asks[from:len(fr.asks):len(fr.asks)]
+}
+
+// selectChunk is on_offer's choice for candidate c, drawn: held back over an IHAVE limit, else
+// asked if the host's request policy and MayAsk let it, by its id when it has one.
+func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
+	n, p := fr.n, fr.p
+	env := nodeOfferEnv[P]{n}
+	g, i := c.Cell.Group, c.Cell.Index
+	if env.OverLimits(p) {
+		env.HoldBack(p, g, i)
+		return
+	}
+	if n.pullPolicy != nil && !n.pullPolicy.AllowPull(fr.end, c) {
+		return
+	}
+	if n.asks.MayAsk(g, i, p, n.now, n.cfg.Window) {
+		a := indexAsk(n.item(), g, i)
+		if c.WireID != "" {
+			a.Ask.WireID, a.Ask.ByIndex = c.WireID, false
+		}
+		fr.asks = append(fr.asks, a)
+		env.Asked(p)
+	}
+}
+
+// Asks serves the frame's asks, one occurrence each, in order (on_want for each index asked). A
+// stock ask is the host's, which serves it and hands its answer to End. A chunk asked twice is
+// counted twice and answered once.
+func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
+	fr.check()
+	if !fr.live {
+		return
+	}
+	for _, a := range asks {
+		if a.Stock {
+			continue
+		}
+		c, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe)
+		if ok && !fr.answered(c) {
+			fr.answers = append(fr.answers, c)
+		}
+	}
+}
+
+func (fr *IncomingFrame[P]) answered(c Chunk) bool {
+	for _, a := range fr.answers {
+		if a.Group == c.Group && a.Index == c.Index {
+			return true
+		}
+	}
+	return false
+}
+
+// serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
+// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), the host's serve
+// policy on its wire topic and the retransmission limit. It says whether the chunk is answered,
+// and then counts it served.
+func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe bool) (Chunk, bool) {
+	n, p := fr.n, fr.p
+	env := nodeWantEnv[P]{n}
+	if !wantGroup(env, p, g) {
+		return Chunk{}, false
+	}
+	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
+	if v != wantAnswer && v != wantProbeAnswer {
+		return Chunk{}, false
+	}
+	c, count, fromStore, ok := n.fetch(fr.end, g, i, id)
+	if !ok {
+		return Chunk{}, false
+	}
+	if n.servePolicy != nil {
+		var t Topic
+		if n.wireTopics != nil {
+			t = n.wireTopics.WireTopic(c)
+		}
+		if !n.servePolicy.AllowServe(fr.end, t) {
+			return Chunk{}, false
+		}
+	}
+	if n.cfg.Retransmissions > 0 && count > n.cfg.Retransmissions {
+		return Chunk{}, false
+	}
+	if fromStore {
+		n.count(nrServeStore)
+	}
+	n.served.Note(g, p)
+	if v == wantProbeAnswer {
+		env.ServeProbe(p, g, i)
+	}
+	n.count(nrServe)
+	return c, true
+}
+
+// fetch is the copy of chunk i of g to answer end with: the host's message cache's, by id (the
+// stored chunk's id for an ask by index), with the times it was given end's peer; else the store's,
+// fromStore.
+func (n *Node[P]) fetch(end End, g GroupID, i uint32, id string) (c Chunk, count int, fromStore, ok bool) {
+	if n.cache != nil {
+		if id == "" {
+			if s, held := n.chunk(g, i); held {
+				id = n.host.ChunkID(s)
+			}
+		}
+		if id != "" {
+			if c, count, ok := n.cache.GetForPeer(end, id); ok {
+				return c, count, false, true
+			}
+		}
+	}
+	c, ok = n.chunk(g, i)
+	return c, 0, true, ok
+}
+
+// End closes the frame and sends its reply: the node's answers and asks with extra, the host's
+// parts, in one logical entry when extra has any (respondWhole), else as respond sends them.
+func (fr *IncomingFrame[P]) End(extra HostParts) {
+	fr.check()
+	n := fr.n
+	if fr.live {
+		if extra.empty() {
+			n.respond(fr.p, fr.asks, fr.answers)
+		} else {
+			n.respondWhole(fr.p, fr.end, fr.asks, fr.answers, extra)
+		}
+	}
+	*fr = IncomingFrame[P]{} // the node keeps none of the frame
+}

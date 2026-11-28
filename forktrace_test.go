@@ -21,14 +21,18 @@ import (
 // roles handed out a, b, … at first sight; an offer ihave:1 and a holding idontwant:1 (one bitmap
 // message each),
 // the asks of an entry iwant:<count>, a GRAFT graft:1, a PRUNE prune:1 and a JOIN sub:+t. With
-// detail, offers and asks show their content (ihave:[have:G1{1 2}], iwant:[want:G1/a]), and the
-// named groups their names (ihave:["filler"]).
+// detail, offers and asks show their content (ihave:[have:G1{1 2}], iwant:[want:G1/0] or a stock
+// ask's iwant:["id"]), and the named groups their names (ihave:["filler"]); with askRoles an ask
+// names its chunk's role (want:G1/a); with topic a chunk its wire topic (msg:a@seg/col/1). A host
+// control (ftCtl) renders as itself.
 type ftRec struct {
-	lines  []string
-	roles  map[chunkKey]string
-	groups map[GroupID]string // a named group's offers render as its name
-	gnames map[GroupID]string // G1, G2, … in order of first sight, with detail
-	detail bool
+	lines    []string
+	roles    map[chunkKey]string
+	groups   map[GroupID]string // a named group's offers render as its name
+	gnames   map[GroupID]string // G1, G2, … in order of first sight, with detail
+	detail   bool
+	askRoles bool
+	topic    func(Chunk) Topic
 }
 
 func newFTRec() *ftRec {
@@ -40,8 +44,9 @@ func (r *ftRec) line(format string, args ...any) {
 }
 func (r *ftRec) mark(s string) { r.lines = append(r.lines, "# "+s) }
 
-func (r *ftRec) role(c Chunk) string {
-	k := chunkKey{c.Group, c.Index}
+func (r *ftRec) role(c Chunk) string { return r.roleOf(chunkKey{c.Group, c.Index}) }
+
+func (r *ftRec) roleOf(k chunkKey) string {
 	if s, ok := r.roles[k]; ok {
 		return s
 	}
@@ -65,7 +70,11 @@ func (r *ftRec) entry(e Entry) string {
 	for _, it := range e.Items {
 		switch m := it.Msg.(type) {
 		case Chunk:
-			parts = append(parts, "msg:"+r.role(m))
+			s := "msg:" + r.role(m)
+			if r.topic != nil {
+				s += "@" + string(r.topic(m))
+			}
+			parts = append(parts, s)
 		case Have:
 			parts = append(parts, r.have(m))
 		case Join:
@@ -75,10 +84,14 @@ func (r *ftRec) entry(e Entry) string {
 		case Prune:
 			parts = append(parts, "prune:1")
 		default:
+			switch w := it.Wire.(type) {
+			case ftHost:
+				parts = append(parts, fmt.Sprintf("ihave:[%q]", string(w)))
+			case ftCtl:
+				parts = append(parts, string(w))
+			}
 			if a := it.Ask; a != nil {
-				asks = append(asks, fmt.Sprintf("want:%s/%d", r.gname(a.Group), a.Index))
-			} else if h, ok := it.Wire.(ftHost); ok {
-				parts = append(parts, fmt.Sprintf("ihave:[%q]", string(h)))
+				asks = append(asks, r.ask(a.Ask))
 			}
 		}
 	}
@@ -93,6 +106,17 @@ func (r *ftRec) entry(e Entry) string {
 		return "empty"
 	}
 	return strings.Join(parts, " ")
+}
+
+func (r *ftRec) ask(a WireAsk) string {
+	if a.Stock {
+		return fmt.Sprintf("%q", a.WireID)
+	}
+	g, i := a.Cell.Group, a.Cell.Index
+	if r.askRoles {
+		return fmt.Sprintf("want:%s/%s", r.gname(g), r.roleOf(chunkKey{g, i}))
+	}
+	return fmt.Sprintf("want:%s/%d", r.gname(g), i)
 }
 
 func (r *ftRec) have(h Have) string {
@@ -757,3 +781,6 @@ func TestForkTracePendingRefused(t *testing.T) {
 // ftHost is a host control: an item of the binding's own, which the node neither owes nor reads.
 // It renders as the recorded binding's stand-in, an IHAVE of its name.
 type ftHost string
+
+// ftCtl is a control of the host's own in a frame's reply (HostParts), rendered as itself.
+type ftCtl string

@@ -65,39 +65,72 @@ type WantEnv[P comparable] interface {
 // the binding's standing asks. Both lists are in index order.
 func OnWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, w Want) (answer, missing []uint32) {
 	g := w.Group
-	if !g.Valid() || !env.Joined(p, g.Type()) || env.Expired(g) {
+	if !wantGroup(env, p, g) {
 		return nil, nil
 	}
-	bound := int64(env.IndexBound(g))
-	claim := peers.Of(p, g)
 	for _, i := range w.Bits.Indices() {
-		if int64(i) >= bound {
-			continue
-		}
-		claimed := claim != nil && claim.Bits.Has(i)
-		if env.Outside(p, g, i) && !claimed {
-			continue
-		}
-		if !env.AdmittedGroup(p, g) {
-			continue
-		}
-		flagged := w.Probe && env.ProbeOfClaim(p, g, i)
-		if claimed && !flagged {
-			env.Fault(p, FaultAskedClaimed)
-			continue
-		}
-		if served.Limited(g, p, env.ServeLimit(g)) {
-			continue
-		}
-		if !env.Held(g, i) {
+		v := wantIndex(env, peers, served, p, g, i, w.Probe)
+		switch v {
+		case wantMissing:
 			missing = append(missing, i)
-			continue
+		case wantAnswer, wantProbeAnswer:
+			served.Note(g, p)
+			if v == wantProbeAnswer {
+				env.ServeProbe(p, g, i)
+			}
+			answer = append(answer, i)
 		}
-		served.Note(g, p)
-		if flagged {
-			env.ServeProbe(p, g, i)
-		}
-		answer = append(answer, i)
 	}
 	return answer, missing
+}
+
+// wantGroup is on_want's test of the group an ask of p names: a type the link has joined, a group
+// not expired.
+func wantGroup[P comparable](env WantEnv[P], p P, g GroupID) bool {
+	return g.Valid() && env.Joined(p, g.Type()) && !env.Expired(g)
+}
+
+// wantVerdict is on_want's verdict on one index asked.
+type wantVerdict uint8
+
+const (
+	// wantIgnored: not answered, and not missing.
+	wantIgnored wantVerdict = iota
+	// wantMissing: the node lacks it.
+	wantMissing
+	// wantAnswer: it is answered; wantProbeAnswer: answered as p's probe of our claim.
+	wantAnswer
+	wantProbeAnswer
+)
+
+// wantIndex is on_want for index i of g, in a group wantGroup let through, asked by p, marked a
+// probe when probe is set. The caller counts an answer in served, and then gives the probe's
+// answer (ServeProbe).
+func wantIndex[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, g GroupID, i uint32, probe bool) wantVerdict {
+	if int64(i) >= int64(env.IndexBound(g)) {
+		return wantIgnored
+	}
+	claim := peers.Of(p, g)
+	claimed := claim != nil && claim.Bits.Has(i)
+	if env.Outside(p, g, i) && !claimed {
+		return wantIgnored
+	}
+	if !env.AdmittedGroup(p, g) {
+		return wantIgnored
+	}
+	flagged := probe && env.ProbeOfClaim(p, g, i)
+	if claimed && !flagged {
+		env.Fault(p, FaultAskedClaimed)
+		return wantIgnored
+	}
+	if served.Limited(g, p, env.ServeLimit(g)) {
+		return wantIgnored
+	}
+	if !env.Held(g, i) {
+		return wantMissing
+	}
+	if flagged {
+		return wantProbeAnswer
+	}
+	return wantAnswer
 }

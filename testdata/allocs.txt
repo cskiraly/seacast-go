@@ -2,4 +2,4 @@
 chunk 88
 holding 14
 offer 39
-want 33
+want 32

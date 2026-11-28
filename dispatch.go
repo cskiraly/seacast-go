@@ -970,8 +970,8 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 				we.sentTo.set(c.Group, c.Index)
 			}
 		}
-		if a := it.Ask; a != nil {
-			if w.expired[a.Group] || w.mine.has(a.Group, a.Index) {
+		if a := it.Ask; a != nil && !a.Ask.Stock {
+			if g, i := a.Ask.Cell.Group, a.Ask.Cell.Index; w.expired[g] || w.mine.has(g, i) {
 				continue
 			}
 		}

@@ -40,13 +40,31 @@ const (
 	AskWant
 )
 
-// AskItem is one ask: one index of one group, asked of one peer.
+// AskItem is one ask of one peer: the node's ask of one index of one group, or with Ask.Stock the
+// host's ask of a stock message, which the node only carries (SelectOffers).
 type AskItem struct {
 	Item    ItemID
-	Group   GroupID
-	Index   uint32
+	Ask     WireAsk
 	Purpose AskPurpose
-	Probe   bool
+}
+
+// WireAsk is one ask as the wire carries it: chunk Cell by its id (WireID) or, with ByIndex, by its
+// group and index; with Stock, the stock message WireID, which the host serves.
+type WireAsk struct {
+	WireID         string
+	ByIndex, Stock bool
+	Cell           Projection
+	Flags          WantFlags
+}
+
+// WantFlags are an ask's flags on the wire: Probe marks the probe of the receiver's claim (§4.6, R5).
+type WantFlags struct {
+	Probe bool
+}
+
+// indexAsk is the node's ask of index i of g, by index, on an offer.
+func indexAsk(item ItemID, g GroupID, i uint32) AskItem {
+	return AskItem{Item: item, Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: i}}, Purpose: AskOnOffer}
 }
 
 // EntryItem is one item of an entry. Msg is the protocol message the item carries; for an ask, Ask
