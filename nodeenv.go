@@ -48,17 +48,17 @@ func (e nodeEnv[P]) DropQueuedAsks(GroupID)                    {}
 func (e nodeEnv[P]) ClosePromises(g GroupID)                   { e.n.promises.CloseGroup(g) }
 func (e nodeEnv[P]) SendHolding(g GroupID)                     { e.n.sendHolding(g, e.n.scope(g)) }
 func (e nodeEnv[P]) DropGroup(g GroupID) {
-	DropGroup(nodeDropEnv{}, &e.n.history, &e.n.pace, g)
+	DropGroup(nodeDropEnv{e.n.w}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(GroupID, uint64) (int, bool) { return 0, false }
 func (e nodeEnv[P]) JudgeProbe(GroupID)                      {}
 func (e nodeEnv[P]) SettleByClaims(GroupID) bool             { return false }
 
-// nodeDropEnv is drop_group's DropGroupEnv. No type decodes yet, so no group fails and drop_group
-// never runs: the writer's queues keep what they hold.
-type nodeDropEnv struct{}
+// nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic. No type decodes
+// yet, so no group fails and drop_group does not run yet.
+type nodeDropEnv struct{ w *Writer }
 
-func (nodeDropEnv) DiscardQueued(GroupID) {}
+func (e nodeDropEnv) DiscardQueued(g GroupID) { e.w.discardQueued(g) }
 
 // nodeChunkEnv is on_chunk's ChunkEnv. Level 1 is the type's, and a chunk whose gate is closed is
 // deferred in the node's Pending, its sender tied through its Ties. A chunk fills its own group at

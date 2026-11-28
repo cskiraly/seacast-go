@@ -89,7 +89,11 @@ type writerEnd struct {
 	offeredTo     groupSet
 	joined        map[TypeID]bool // our JOIN admitted to a queue
 	wake          chan struct{}
-	evicted       []Entry // victims to report once the lock is let go
+	// urgent interrupts a room's wait (RoomWait) when an entry is queued on the urgent lane; grant
+	// is the room's grant the writer holds for its next normal selection.
+	urgent  chan struct{}
+	grant   Grant
+	evicted []Entry // victims to report once the lock is let go
 	// unpushed is the pushes unpushed after their admission, by eviction or projection, to report
 	// once the lock is let go; droppedAsks is the asks evicted or retired whose report the node has
 	// not taken (askDropped).
@@ -147,7 +151,7 @@ func (w *Writer) open(end End) {
 	if w.ends[end] == nil {
 		w.ends[end] = &writerEnd{end: end, owed: make(groupSet, 4), pushed: make(groupSet, 4),
 			sentTo: groupSet{}, offeredTo: make(groupSet, 4), joined: map[TypeID]bool{},
-			wake: make(chan struct{}, 1)}
+			wake: make(chan struct{}, 1), urgent: make(chan struct{}, 1)}
 		w.peerHas[end] = make(groupSet, 4)
 	}
 }
@@ -165,8 +169,11 @@ func (w *Writer) attach(end End, q Queue) QueueRef {
 	old, oldQ := we.ref, we.q
 	we.ref, we.q = ref, q
 	reports := w.retire(we, old, oldQ)
+	held := we.grant
+	we.grant = nil
 	we.mu.Unlock()
 	if oldQ != nil {
+		w.giveBack(old, held)
 		w.room.Close(old)
 	}
 	for _, r := range reports {
@@ -190,12 +197,15 @@ func (w *Writer) detach(ref QueueRef) {
 	we.mu.Lock()
 	cur := we.ref == ref && we.q != nil
 	var reports []Report
+	var held Grant
 	if cur {
 		reports = w.retire(we, ref, we.q)
 		we.q = nil
+		held, we.grant = we.grant, nil
 	}
 	we.mu.Unlock()
 	if cur {
+		w.giveBack(ref, held)
 		w.room.Close(ref)
 		we.signal()
 	}
@@ -261,11 +271,29 @@ func (w *Writer) close(end End) {
 	we.mu.Lock()
 	ref, had := we.ref, we.q != nil
 	we.q = nil
+	held := we.grant
+	we.grant = nil
 	we.mu.Unlock()
 	if had {
+		w.giveBack(ref, held)
 		w.room.Close(ref)
 	}
 	we.signal()
+}
+
+// giveBack returns a grant the writer held and did not use, once.
+func (w *Writer) giveBack(ref QueueRef, g Grant) {
+	if g != nil {
+		w.room.Settle(ref, g, nil, w.now())
+	}
+}
+
+// signalUrgent ends a room's wait for an urgent entry (Dispatch).
+func (we *writerEnd) signalUrgent() {
+	select {
+	case we.urgent <- struct{}{}:
+	default:
+	}
 }
 
 func (we *writerEnd) signal() {
@@ -639,6 +667,9 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 	for _, v := range res.Evicted {
 		w.recoverEvicted(we, v)
 	}
+	if res.Stored && frag.Lane == LaneUrgent {
+		we.signalUrgent() // a room's wait ends for it (Dispatch)
+	}
 	for j, it := range frag.Items {
 		rec[at(j)].Fragment = frag.Fragment
 		if res.Stored {
@@ -904,15 +935,25 @@ func (r Report) WrittenAsks(f func(AskItem)) {
 // when the normal lane is empty, then the normal entry chosen (§4.12) with its room taken, filtered.
 // Owed offers ride on what leaves. It waits for work or room until ctx ends.
 //
-// The dispatchers of an end's queues, old and new, wait for the same wake. One whose queue was
-// replaced may take the wake meant for the queue now attached: it passes the wake on as it leaves.
+// A room whose Before waits (a binding's hose) is waited on without locks, for a grant, an urgent
+// entry or ctx's end. The writer then starts again from the owed work and the urgent lane, and keeps
+// a grant for its next normal selection; a grant that comes after the queue left goes back once.
+//
+// The dispatchers of an end's queues, old and new, wait for the same wake and the same urgent
+// signal. One whose queue was replaced may take a signal meant for the queue now attached: it
+// passes the signal on as it leaves.
 func (w *Writer) Dispatch(ctx context.Context, q QueueRef) (Batch, error) {
-	var woke *writerEnd // the end whose wake this dispatch took last
+	var woke, wokeUrgent *writerEnd // the end whose wake, or urgent signal, this dispatch took last
 	for {
-		b, state, err := w.next(q)
+		b, state, wait, err := w.next(q)
 		if err != nil {
-			if woke != nil && errors.Is(err, ErrStaleQueue) {
-				woke.signal()
+			if errors.Is(err, ErrStaleQueue) {
+				if woke != nil {
+					woke.signal()
+				}
+				if wokeUrgent != nil {
+					wokeUrgent.signalUrgent()
+				}
 			}
 			return b, err
 		}
@@ -926,7 +967,23 @@ func (w *Writer) Dispatch(ctx context.Context, q QueueRef) (Batch, error) {
 		if we == nil {
 			return Batch{}, ErrStaleQueue
 		}
-		woke = nil
+		woke, wokeUrgent = nil, nil
+		if wait != nil {
+			g, urgent, err := wait(ctx, we.urgent)
+			if err != nil {
+				return Batch{}, err
+			}
+			if urgent {
+				wokeUrgent = we
+			}
+			if g != nil && !w.hold(we, q, g) {
+				if urgent {
+					we.signalUrgent()
+				}
+				return Batch{}, ErrStaleQueue
+			}
+			continue
+		}
 		select {
 		case <-we.wake:
 			woke = we
@@ -937,10 +994,25 @@ func (w *Writer) Dispatch(ctx context.Context, q QueueRef) (Batch, error) {
 }
 
 // Poll is Dispatch without the wait, for a driver that runs its writers in turn: ok is false when
-// the writer has nothing to write now or waits for room.
+// the writer has nothing to write now or waits for room. A room whose Before waits needs Dispatch.
 func (w *Writer) Poll(q QueueRef) (Batch, bool, error) {
-	b, state, err := w.next(q)
+	b, state, _, err := w.next(q)
 	return b, state == dispatchReady, err
+}
+
+// hold keeps g, a room's grant from a wait, for q's next normal selection; if q is no longer its
+// end's queue, g goes back and hold says false.
+func (w *Writer) hold(we *writerEnd, q QueueRef, g Grant) bool {
+	we.mu.Lock()
+	cur := we.ref == q && we.q != nil && we.grant == nil
+	if cur {
+		we.grant = g
+	}
+	we.mu.Unlock()
+	if !cur {
+		w.giveBack(q, g)
+	}
+	return cur
 }
 
 type dispatchState uint8
@@ -968,10 +1040,10 @@ func (w *Writer) endOf(q QueueRef) *writerEnd {
 	return w.ends[q.End]
 }
 
-func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
+func (w *Writer) next(ref QueueRef) (Batch, dispatchState, RoomWait, error) {
 	we := w.endOf(ref)
 	if we == nil {
-		return Batch{}, 0, ErrStaleQueue
+		return Batch{}, 0, nil, ErrStaleQueue
 	}
 	we.mu.Lock()
 	defer func() {
@@ -982,7 +1054,7 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
 		}
 	}()
 	if we.ref != ref || we.q == nil {
-		return Batch{}, 0, ErrStaleQueue
+		return Batch{}, 0, nil, ErrStaleQueue
 	}
 	q := we.q
 	for {
@@ -992,17 +1064,21 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
 			e := q.Remove(LaneUrgent, 0)
 			q.Unlock()
 			if out, ok := w.finish(we, e, nil); ok {
-				return out, dispatchReady, nil
+				return out, dispatchReady, nil, nil
 			}
 			continue
 		}
 		if q.Len(LaneNormal) == 0 {
 			q.Unlock()
+			if we.grant != nil { // an empty queue: the unused grant goes back
+				w.giveBack(ref, we.grant)
+				we.grant = nil
+			}
 			if out, ok := w.finish(we, Entry{}, nil); ok {
-				return out, dispatchReady, nil
+				return out, dispatchReady, nil, nil
 			}
 			w.room.Leave(ref)
-			return Batch{}, dispatchIdle, nil
+			return Batch{}, dispatchIdle, nil, nil
 		}
 		k := w.choose(q)
 		entry := q.At(LaneNormal, k)
@@ -1010,14 +1086,24 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
 		if entry.chunkItem() >= 0 {
 			need = q.WireSize(ref.End, entry)
 		}
+		if need > 0 && we.grant == nil {
+			if wait := w.room.Before(ref, true); wait != nil {
+				q.Unlock()
+				select { // an urgent signal from before this check is stale: the lane was read
+				case <-we.urgent:
+				default:
+				}
+				return Batch{}, dispatchWait, wait, nil
+			}
+		}
 		var grant Grant
 		if need > 0 {
-			g, ok := w.room.Take(ref, nil, need)
+			g, ok := w.room.Take(ref, we.grant, need)
 			if !ok {
 				q.Unlock()
-				return Batch{}, dispatchWait, nil
+				return Batch{}, dispatchWait, nil, nil
 			}
-			grant = g
+			grant, we.grant = g, nil
 		}
 		q.Remove(LaneNormal, k)
 		q.Unlock()
@@ -1034,9 +1120,58 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, error) {
 			continue // nothing was left of the entry: start again from the urgent lane
 		}
 		if b, ok := w.finish(we, out, flights); ok {
-			return b, dispatchReady, nil
+			return b, dispatchReady, nil, nil
 		}
 	}
+}
+
+// discardQueued is discard_queued(g) (seacast-lite.md §4.6): g's chunks, offers and asks leave every
+// queue, and the offers and answers owed of g go; its holdings stay. It returns the entries it
+// changed. A writer waiting for room keeps waiting.
+func (w *Writer) discardQueued(g GroupID) int {
+	w.mu.Lock()
+	ends := make([]*writerEnd, 0, len(w.ends))
+	for _, we := range w.ends {
+		ends = append(ends, we)
+	}
+	w.mu.Unlock()
+	of := func(it EntryItem) bool {
+		switch m := it.Msg.(type) {
+		case Chunk:
+			return m.Group == g
+		case Have:
+			return m.Offer && m.Group == g
+		}
+		return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Cell.Group == g
+	}
+	n := 0
+	for _, we := range ends {
+		we.mu.Lock()
+		delete(we.owed, g)
+		we.owedAnswers = slices.DeleteFunc(we.owedAnswers, func(c Chunk) bool { return c.Group == g })
+		if q := we.q; q != nil {
+			q.Lock()
+			for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
+				for k := q.Len(lane) - 1; k >= 0; k-- {
+					e := q.At(lane, k)
+					kept := slices.DeleteFunc(slices.Clone(e.Items), of)
+					if len(kept) == len(e.Items) {
+						continue
+					}
+					n++
+					if len(kept) == 0 {
+						q.Remove(lane, k)
+					} else {
+						e.Items = kept
+						q.Replace(lane, k, e)
+					}
+				}
+			}
+			q.Unlock()
+		}
+		we.mu.Unlock()
+	}
+	return n
 }
 
 // queueOwed is queue_owed_relations and the owed answer of next_to_send, under we's lock: owed
