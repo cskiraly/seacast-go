@@ -3,6 +3,7 @@ package seacast
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -132,4 +133,54 @@ func TestWriterWakeAcrossGenerations(t *testing.T) {
 			t.Fatal("the new dispatcher sleeps with an answer queued")
 		}
 	})
+}
+
+// TestWriterRetiresQueue: what a replaced or detached queue still holds is recovered as a refused
+// item is. Our JOIN and a GRAFT are owed again, in order, ahead of a PRUNE owed already, and the
+// JOIN no longer counts as joined. A push is unpushed and owed as an offer, a live answer is owed,
+// and an ask is dropped and reported. The next queue writes them.
+func TestWriterRetiresQueue(t *testing.T) {
+	const g = GroupID("g")
+	for _, detach := range []bool{false, true} {
+		r := newWriterRig(t, wideRoom, WriterConfig{})
+		e, q0 := r.end(1, NewQueue(5, nil))
+		r.w.Enqueue(e, Entry{ID: 1, Lane: LaneUrgent, Items: []EntryItem{{ID: 1, Msg: Join{ObjectType: 1}}}})
+		r.w.Enqueue(e, Entry{ID: 2, Items: []EntryItem{{ID: 2, Msg: Graft{}}}})
+		r.w.Enqueue(e, Entry{ID: 3, Items: []EntryItem{pushOf(3, g, 1)}})
+		r.w.Enqueue(e, Entry{ID: 4, Items: []EntryItem{answer(4, g, 2)}})
+		r.w.Enqueue(e, Entry{ID: 5, Items: []EntryItem{askOf(5, g, 3)}})
+		if a := r.w.Enqueue(e, Entry{ID: 6, Items: []EntryItem{{ID: 6, Msg: Prune{}}}}); a.Items[0].Recovery != RecoverOwedRelation {
+			t.Fatalf("the PRUNE at a full queue: %s", receipts(a))
+		}
+		if !r.w.Joined(e, 1) {
+			t.Fatal("our JOIN, admitted, does not count as joined")
+		}
+		if detach {
+			r.w.detach(q0)
+		}
+		q1 := r.w.attach(e, NewQueue(8, nil))
+		if r.w.Joined(e, 1) {
+			t.Fatalf("detach %v: our JOIN counts as joined while it is owed again", detach)
+		}
+		var rep *Report
+		for k := range r.reports {
+			if r.reports[k].Kind == ReportRetired {
+				rep = &r.reports[k]
+			}
+		}
+		if rep == nil || rep.Queue != q0 || len(rep.Entries) != 5 || len(rep.EvictedAsks) != 1 || rep.EvictedAsks[0].Item != 5 {
+			t.Fatalf("detach %v: the retirement's report %+v", detach, rep)
+		}
+		var order []string
+		for {
+			b, ok := r.poll(q1)
+			if !ok {
+				break
+			}
+			order = append(order, describe(b.Entry))
+		}
+		if got := strings.Join(order, " | "); got != "join offer:g[1] | graft | prune | g/2:answer" {
+			t.Fatalf("detach %v: the next queue wrote %q", detach, got)
+		}
+	}
 }

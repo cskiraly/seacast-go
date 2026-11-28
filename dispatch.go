@@ -135,7 +135,8 @@ func (w *Writer) open(end End) {
 	}
 }
 
-// attach puts q in place of end's queue, if any, and opens the room for it.
+// attach puts q in place of end's queue, if any, and opens the room for it. The queue replaced is
+// retired: what it still holds is recovered for its successor.
 func (w *Writer) attach(end End, q Queue) QueueRef {
 	w.open(end)
 	w.mu.Lock()
@@ -144,12 +145,15 @@ func (w *Writer) attach(end End, q Queue) QueueRef {
 	ref := QueueRef{End: end, generation: w.nextRef}
 	w.mu.Unlock()
 	we.mu.Lock()
-	old := we.ref
-	hadOld := we.q != nil
+	old, oldQ := we.ref, we.q
 	we.ref, we.q = ref, q
+	reports := w.retire(we, old, oldQ)
 	we.mu.Unlock()
-	if hadOld {
+	if oldQ != nil {
 		w.room.Close(old)
+	}
+	for _, r := range reports {
+		w.post(end, r)
 	}
 	w.room.Open(ref, RoomEvents{Wake: we.signal, TimedOut: func(f Flight, at time.Time) {
 		w.post(end, Report{Kind: ReportTimedOut, At: at, Queue: ref, Chunks: []Flight{f}})
@@ -168,7 +172,9 @@ func (w *Writer) detach(ref QueueRef) {
 	}
 	we.mu.Lock()
 	cur := we.ref == ref && we.q != nil
+	var reports []Report
 	if cur {
+		reports = w.retire(we, ref, we.q)
 		we.q = nil
 	}
 	we.mu.Unlock()
@@ -176,6 +182,52 @@ func (w *Writer) detach(ref QueueRef) {
 		w.room.Close(ref)
 		we.signal()
 	}
+	for _, r := range reports {
+		w.post(ref.End, r)
+	}
+}
+
+// retire takes what q, ref's queue, still holds as it leaves we, and recovers each item as a
+// refused one: the urgent lane first, as dispatch would have written them. The relations are owed
+// again ahead of any owed already, which came after them, and our JOIN owed again no longer
+// counts as joined (seacast.md §4.1's joined: ours queued, not owed). The report names the
+// entries and the asks dropped. A batch already popped from q is not here: it finishes against
+// q. Under we's lock.
+func (w *Writer) retire(we *writerEnd, ref QueueRef, q Queue) []Report {
+	if q == nil {
+		return nil
+	}
+	var left []Entry
+	q.Lock()
+	for _, l := range [...]Lane{LaneUrgent, LaneNormal} {
+		for q.Len(l) > 0 {
+			left = append(left, q.Remove(l, 0))
+		}
+	}
+	q.Unlock()
+	if len(left) == 0 {
+		return nil
+	}
+	r := Report{Kind: ReportRetired, At: w.now(), Queue: ref, Evicted: left}
+	var rels []EntryItem
+	for _, v := range left {
+		r.Entries = append(r.Entries, v.ID)
+		for _, it := range v.Items {
+			if it.relation() {
+				if j, ok := it.Msg.(Join); ok {
+					delete(we.joined, j.ObjectType)
+				}
+				rels = append(rels, it)
+				continue
+			}
+			w.recoverRefused(we, it)
+			if it.Ask != nil {
+				r.EvictedAsks = append(r.EvictedAsks, *it.Ask)
+			}
+		}
+	}
+	we.owedRelations = append(rels, we.owedRelations...)
+	return []Report{r}
 }
 
 // close forgets end: its queue, its owed work and its facts.
@@ -704,6 +756,8 @@ const (
 	ReportEvicted
 	// ReportTimedOut: a flight's room went back with no holding in time.
 	ReportTimedOut
+	// ReportRetired: a queue detached or replaced still held entries; the writer recovered them.
+	ReportRetired
 )
 
 // Report is the writer's news for the node, which takes it on its own goroutine (Node.Written).
@@ -713,7 +767,7 @@ type Report struct {
 	Queue       QueueRef
 	PopOrder    uint64
 	Entry       EntryID   // the batch written, or not
-	Entries     []EntryID // the entries evicted
+	Entries     []EntryID // the entries evicted, or left in a retired queue
 	Evicted     []Entry
 	EvictedAsks []AskItem
 	// RelationEvicted: the queue evicted a JOIN, GRAFT or PRUNE, which it must not.

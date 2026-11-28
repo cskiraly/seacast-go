@@ -165,6 +165,15 @@ func newFTQueue(rec *ftRec, capacity int) *ftQueue {
 	return q
 }
 
+// aside sets the queue's storage aside, leaving it empty, until back puts it back. The recorded
+// binding's missing queue was a lookup that missed while the queue kept what it held; a detached
+// queue here is retired, and what it holds recovered.
+func (q *ftQueue) aside() (back func()) {
+	saved := q.Queue
+	q.Queue = NewQueue(q.cap, func(_ End, e Entry) int { return ftSize(e.Items) })
+	return func() { q.Queue = saved }
+}
+
 // ftSize is items' bytes on the wire, as the size limit counts them: a chunk its data and a frame's
 // worth of framing, any other item a small control.
 func ftSize(items []EntryItem) int {
@@ -514,11 +523,14 @@ func TestForkTraceReplyInPart(t *testing.T) {
 			if c.loss {
 				r.q.lost = func(it EntryItem) bool { _, ok := it.Msg.(Chunk); return ok }
 			}
+			back := func() {}
 			if c.noQ {
+				back = r.q.aside()
 				r.n.DetachQueue(r.now, r.refs["B"])
 			}
 			r.frame("B", Have{Group: g, Bits: bitsOf(2), Offer: true}, Want{Group: g, Bits: bitsOf(0, 1)})
 			if c.noQ {
+				back()
 				r.refs["B"] = r.n.AttachQueue(r.now, r.n.ends["B"], r.q)
 			}
 			r.q.limit, r.q.lost = 0, nil

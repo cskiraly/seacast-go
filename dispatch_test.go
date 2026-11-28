@@ -419,7 +419,8 @@ func TestWriterOwedRelations(t *testing.T) {
 	if a.Items[0].Recovery != RecoverOwedRelation || b.Items[0].Cause != CauseBehindOwed || r.w.Joined(e, TypePayload) {
 		t.Fatalf("join %s, graft %s, joined %v", receipts(a), receipts(b), r.w.Joined(e, TypePayload))
 	}
-	// The storage is replaced before any pop: the owed relations go to the new queue first.
+	// The storage is replaced before any pop: the owed relations go to the new queue first, and
+	// the filler, an offer the old queue held, is owed and rides on the first write.
 	q2 := r.w.attach(e, NewQueue(4, nil))
 	if _, _, err := r.w.Poll(q); err != ErrStaleQueue {
 		t.Fatalf("the old queue's poll: %v", err)
@@ -432,7 +433,7 @@ func TestWriterOwedRelations(t *testing.T) {
 		}
 		order = append(order, describe(bt.Entry))
 	}
-	if got := strings.Join(order, " | "); got != "join | graft" || !r.w.Joined(e, TypePayload) {
+	if got := strings.Join(order, " | "); got != "join offer:filler[0] | graft" || !r.w.Joined(e, TypePayload) {
 		t.Fatalf("written %q, joined %v", got, r.w.Joined(e, TypePayload))
 	}
 }
@@ -550,7 +551,8 @@ func TestWriterDetachClose(t *testing.T) {
 		t.Fatalf("enqueue after detach: %s", receipts(a))
 	}
 	q2 := r.w.attach(e, NewQueue(4, nil))
-	if b, ok := r.poll(q2); !ok || describe(b.Entry) != "graft" {
+	// The filler the detached queue held is an offer, owed and riding on the GRAFT.
+	if b, ok := r.poll(q2); !ok || describe(b.Entry) != "graft offer:filler[0]" {
 		t.Fatalf("the owed GRAFT in the next queue: %q %v", describe(b.Entry), ok)
 	}
 	r.w.close(e)
