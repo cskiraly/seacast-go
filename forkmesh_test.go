@@ -195,3 +195,44 @@ func TestForkTraceFrameSubGraftHolding(t *testing.T) {
 // publishes, so chunk 1 joins S's holding, which goes to the mesh. The recorded binding acknowledged
 // it too but sent nothing for it, for want of an id of its own for chunk 1.
 const partPublished = "the source published part of its group"
+
+// TestNodeHostMeshJoinPush: with JoinPush, a relation the host's mesh opens runs join_push. N stores
+// chunks 0 to 2 of g; p holds chunk 1 and was pushed chunk 2. When the heartbeat's GRAFT opens the
+// relation with p, p is offered chunk 0 alone (announce: less what it holds or was pushed). A GRAFT
+// from q in a frame, which the mesh committed, offers q all three. Without JoinPush neither writes
+// anything.
+func TestNodeHostMeshJoinPush(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		var h *meshHost
+		r := newNodeRigWith(t, Config{JoinPush: on}, func(nr *nodeRig) Host { h = newMeshHost(nr); return h },
+			func() Queue { return NewQueue(16, nil) }, "p", "q")
+		h.subscribe("p", true)
+		h.subscribe("q", true)
+		g := rigGroup(1)
+		names := map[GroupID]string{g: "g"}
+		for i := range uint32(3) {
+			r.n.hold(rigChunk(g, i))
+		}
+		r.frame("p", Have{Group: g, Bits: bitsOf(1)})
+		e, _ := r.n.pushed.Entry("p", g)
+		e.Bits.Set(2)
+		r.drain("p", names)
+		r.drain("q", names)
+		h.mesh["p"] = true
+		r.n.RelationOpened(r.now, Link{end: r.n.ends["p"]}, RelationKey{Topic: h.topic, Type: TypePayload}, OpenHeartbeat)
+		atOpen := r.drain("p", names)
+		h.mesh["q"] = true
+		fr := r.n.Begin(r.now, r.n.ends["q"])
+		fr.Relations([]RelationChange{{Key: RelationKey{Topic: h.topic, Type: TypePayload},
+			Message: Graft{ObjectType: TypePayload}, Committed: true}})
+		fr.End(HostParts{})
+		atGraft := r.drain("q", names)
+		switch {
+		case on && (!slices.Equal(atOpen, []string{"offer:g[0]"}) || !slices.Equal(atGraft, []string{"offer:g[0 1 2]"})):
+			t.Fatalf("with JoinPush: written to p at the open %q, want the offer of chunk 0; to q at its GRAFT %q, "+
+				"want the offer of 0 to 2", atOpen, atGraft)
+		case !on && (len(atOpen) != 0 || len(atGraft) != 0):
+			t.Fatalf("without JoinPush: written to p at the open %q, to q at its GRAFT %q, want nothing", atOpen, atGraft)
+		}
+	}
+}
