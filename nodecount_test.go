@@ -176,3 +176,30 @@ func TestNodeExpiredEvent(t *testing.T) {
 		t.Errorf("expiry events %d, want 1", k)
 	}
 }
+
+// TestNodePublishRefusesUnordered: a publication that is not one group's chunks, chunk i at place i,
+// is refused, and sends nothing; chunk 0 alone is a publication.
+func TestNodePublishRefusesUnordered(t *testing.T) {
+	g, h := rigGroup(1), rigGroup(2)
+	for _, c := range []struct {
+		name   string
+		shards []Chunk
+		refuse bool
+	}{
+		{"index 3 alone", []Chunk{rigChunk(g, 3)}, true},
+		{"0 and 2", []Chunk{rigChunk(g, 0), rigChunk(g, 2)}, true},
+		{"two groups", []Chunk{rigChunk(g, 0), rigChunk(h, 1)}, true},
+		{"0 alone", []Chunk{rigChunk(g, 0)}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p")
+			res := r.n.Publish(r.now, PublishInput{Shards: c.shards})
+			if res.Refused != c.refuse {
+				t.Fatalf("refused %v, want %v", res.Refused, c.refuse)
+			}
+			if q := r.queued("p"); c.refuse && q != "" {
+				t.Errorf("queued after a refused publication: %q", q)
+			}
+		})
+	}
+}

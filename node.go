@@ -579,21 +579,28 @@ type BatchScheduler interface {
 
 // PublishResult is a publish's outcome. PeersAdmitted is the peers at least one of whose entries
 // the writer admitted: by Admitted.RPCOK with a Scheduler, and by each push's receipt without one.
+// Refused says the input was not one group's chunks, chunk i at place i: nothing was published.
 type PublishResult struct {
 	PeersAdmitted int
+	Refused       bool
 }
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
 // SourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
 // every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
 // its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
-// first entry the scheduler yields for it.
+// first entry the scheduler yields for it. An input that is not one group's chunks, chunk i at place
+// i, is refused.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
-	if len(in.Shards) > 0 {
-		n.register(in.Shards[0].Group)
+	if len(in.Shards) == 0 {
+		return PublishResult{}
 	}
-	if len(in.Shards) == 0 || n.isExpired(in.Shards[0].Group) {
+	n.register(in.Shards[0].Group)
+	if !byIndex(in.Shards) {
+		return PublishResult{Refused: true}
+	}
+	if n.isExpired(in.Shards[0].Group) {
 		return PublishResult{} // publish: an expired group is not taken up again
 	}
 	r := n.cfg.SourceR
@@ -606,6 +613,18 @@ func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 		return n.withBeyond(g, targets, sends)
 	}, nrSourcePlan, in.Scheduler)
 	return PublishResult{PeersAdmitted: admitted}
+}
+
+// byIndex says whether chunks are one group's, chunk i at place i: the plan counts the group's chunks
+// by the input's length, and takes chunk i from place i.
+func byIndex(chunks []Chunk) bool {
+	g := chunks[0].Group
+	for i, c := range chunks {
+		if c.Group != g || int(c.Index) != i {
+			return false
+		}
+	}
+	return true
 }
 
 // withBeyond adds to the source's plan for g the host's peers beyond the push budget (MeshBeyond),
