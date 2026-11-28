@@ -264,7 +264,7 @@ func TestForkTraceHoseWait(t *testing.T) {
 			r.rec.line("after the release: %s", h.note())
 		}},
 		{"hose-discard-waiting", "the waiting group's entries discarded, then the slot released", func(r *ftRig, h *ftHose, l *ftLoop, g GroupID) {
-			r.rec.line("discarded %d entries of the group", r.n.w.discardQueued(g))
+			r.rec.line("discarded %d entries of the group", r.n.w.discardQueued(g, false))
 			l.settle()
 			r.rec.line("after the discard: %s", h.note())
 			h.release()
@@ -378,7 +378,7 @@ func TestWriterDiscardQueued(t *testing.T) {
 	we.owed = groupSet{g: bitsOf(5), o: bitsOf(5)}
 	we.owedAnswers = []EntryItem{{Msg: rigChunk(g, 6), Marks: MarkSolicited}, {Msg: rigChunk(o, 6), Marks: MarkSolicited}}
 	we.mu.Unlock()
-	if n := w.discardQueued(g); n != 3 {
+	if n := w.discardQueued(g, false); n != 3 {
 		t.Errorf("discard_queued changed %d entries, want 3", n)
 	}
 	we.mu.Lock()
@@ -392,6 +392,30 @@ func TestWriterDiscardQueued(t *testing.T) {
 	want := []string{"have:g[4] offer:o[5]", "o/0", "ask:o/1", "o/6:answer"} // the owed offer rides the first batch
 	if !slices.Equal(got, want) {
 		t.Errorf("written after the discard:\n  %v\nwant\n  %v", got, want)
+	}
+}
+
+// TestNodeExpireDiscardHoldings: a group's expiry takes its chunks out of the queue and leaves its
+// holding queued, which is then written (seacast-lite.md §4.6); with DiscardHoldings the holding
+// leaves too. Another group's holding stays either way.
+func TestNodeExpireDiscardHoldings(t *testing.T) {
+	g, o := rigGroup(1), rigGroup(2)
+	for _, c := range []struct {
+		discard bool
+		want    []string
+	}{
+		{false, []string{"have:g[4]", "have:o[4]"}},
+		{true, []string{"have:o[4]"}},
+	} {
+		r := newNodeRig(t, Config{DiscardHoldings: c.discard}, func() Queue { return NewQueue(16, nil) }, "B")
+		end := r.n.ends["B"]
+		r.n.w.Enqueue(end, Entry{Lane: LaneUrgent, Items: []EntryItem{{Msg: Have{Group: g, Bits: bitsOf(4)}}}})
+		r.n.w.Enqueue(end, Entry{Lane: LaneUrgent, Items: []EntryItem{{Msg: Have{Group: o, Bits: bitsOf(4)}}}})
+		r.n.w.Enqueue(end, Entry{Lane: LaneNormal, Items: []EntryItem{{Msg: rigChunk(g, 0)}}})
+		r.n.Expire(r.now, g)
+		if got := r.drain("B", map[GroupID]string{g: "g", o: "o"}); !slices.Equal(got, c.want) {
+			t.Errorf("DiscardHoldings %v: written after the expiry %v, want %v", c.discard, got, c.want)
+		}
 	}
 }
 

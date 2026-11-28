@@ -1438,15 +1438,16 @@ func replayLead(q Queue) int {
 }
 
 // discardQueued is discard_queued(g) (seacast-lite.md §4.6): g's chunks, offers and asks leave every
-// queue, and the offers and answers owed of g go; its holdings stay. It returns the entries it
-// changed. A writer waiting for room keeps waiting.
-func (w *Writer) discardQueued(g GroupID) int {
+// queue, and the offers and answers owed of g go; its holdings stay, unless holdings is set
+// (Config.DiscardHoldings), when they leave too. It returns the entries it changed. A writer
+// waiting for room keeps waiting.
+func (w *Writer) discardQueued(g GroupID, holdings bool) int {
 	of := func(it EntryItem) bool {
 		switch m := it.Msg.(type) {
 		case Chunk:
 			return m.Group == g
 		case Have:
-			return m.Offer && m.Group == g
+			return (m.Offer || holdings) && m.Group == g
 		}
 		return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Cell.Group == g
 	}

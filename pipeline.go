@@ -429,7 +429,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	for _, gs := range n.pushed {
 		delete(gs, g) // its pushes queued go unwritten
 	}
-	DropGroup(nodeDropEnv{w: n.w, expiry: true}, &n.history, &n.pace, g)
+	DropGroup(nodeDropEnv{w: n.w, expiry: true, holdings: n.cfg.DiscardHoldings}, &n.history, &n.pace, g)
 	n.offers.ForgetGroup(g)
 	for p, byGroup := range n.lastOffer {
 		delete(byGroup, g)

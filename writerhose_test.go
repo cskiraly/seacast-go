@@ -72,7 +72,7 @@ func TestWriterControlPopGivesGrantBack(t *testing.T) {
 	if st != dispatchWait || wait == nil {
 		t.Fatalf("the writer with a chunk queued and the hose full: state %v", st)
 	}
-	r.w.discardQueued(g)
+	r.w.discardQueued(g, false)
 	h.release()
 	grant, _, err := wait(context.Background(), nil)
 	if err != nil || !r.w.hold(r.w.ends[e], q, grant) {

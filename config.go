@@ -73,7 +73,10 @@ type Config struct {
 	// JoinedByLink: on a host mesh every link counts as joined, its asks served and its offers and
 	// claims taken, as gossipsub takes them from any peer. PaceSkipHeld: a paced job whose every chunk
 	// the peer holds by its tick is passed over within the tick, and the next job goes.
-	AckByHolding, OutstandingBeforeParked, JoinedByLink, PaceSkipHeld bool
+	// DiscardHoldings: when a group expires or its decode fails, its holdings still queued leave every
+	// queue with its chunks, offers and asks, so that no peer is told of a holding the node no longer
+	// serves. Without it they stay (seacast-lite.md §4.6, discard_queued).
+	AckByHolding, OutstandingBeforeParked, JoinedByLink, PaceSkipHeld, DiscardHoldings bool
 	// OfferGroupsPerPeer is the most groups whose offers are kept per peer: a further group's offers
 	// are not kept until one of the peer's ages out (OfferTTL) or expires. Zero: no bound.
 	OfferGroupsPerPeer int

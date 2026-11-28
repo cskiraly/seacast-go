@@ -72,7 +72,7 @@ func (e nodeEnv[P]) DropGroup(g GroupID) {
 	for _, gs := range e.n.pushed {
 		delete(gs, g) // and its pushes queued
 	}
-	DropGroup(nodeDropEnv{w: e.n.w}, &e.n.history, &e.n.pace, g)
+	DropGroup(nodeDropEnv{w: e.n.w, holdings: e.n.cfg.DiscardHoldings}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(g GroupID, op uint64) (int, bool) { return e.n.startDecode(g, op) }
 func (e nodeEnv[P]) JudgeProbe(g GroupID)                         { e.n.judgeProbe(g) }
@@ -103,14 +103,15 @@ func (e nodeEnv[P]) SettleByClaims(g GroupID) bool {
 }
 
 // nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic, for a group that
-// expired or whose decode failed. An expiry's discards are counted.
+// expired or whose decode failed, its holdings too with holdings (Config.DiscardHoldings). An
+// expiry's discards are counted.
 type nodeDropEnv struct {
-	w      *Writer
-	expiry bool
+	w                *Writer
+	expiry, holdings bool
 }
 
 func (e nodeDropEnv) DiscardQueued(g GroupID) {
-	n := e.w.discardQueued(g)
+	n := e.w.discardQueued(g, e.holdings)
 	if e.expiry {
 		e.w.count(nrExpiredDiscard, n)
 	}

@@ -35,7 +35,7 @@ func TestWriterDiscardUnpushes(t *testing.T) {
 	r := newWriterRig(t, wideRoom, WriterConfig{})
 	e, _ := r.end(1, NewQueue(4, nil))
 	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 1)}})
-	r.w.discardQueued(g)
+	r.w.discardQueued(g, false)
 	if r.w.pushedTo(e, g, 1) {
 		t.Fatal("a push discarded unwritten is still recorded as pushed")
 	}
