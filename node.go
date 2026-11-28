@@ -100,6 +100,10 @@ type Node[P cmp.Ordered] struct {
 	validatingIDs map[string]uint64
 	heldDues      map[chunkKey][]heldDue[P]
 	subs          map[P]map[Topic]Join
+	// probes is each group's deferral on a claim (nodeprobe.go), and askedOf the node's own asks of each
+	// peer by group, kept while ServeLimit is set: a claimant's allowance.
+	probes  map[GroupID]*nodeProbe[P]
+	askedOf map[GroupID]map[P]*Bits
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
 	// released says whether on_holding, for the holding at hand, released an index (Release): it
@@ -181,6 +185,17 @@ const (
 	nrReleased
 	nrValidate
 	nrVerified
+	nrClaimNoted
+	nrProbeAsked
+	nrProbeNone
+	nrProbeRefused
+	nrProbeNoVerdict
+	nrProbeCancelled
+	nrProbeAnswered
+	nrProbeBroken
+	nrProbeOwnCopy
+	nrVerdictPassed
+	nrClaimVerified
 	nrRules
 )
 
@@ -271,6 +286,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	}
 	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
 		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
+	n.probesClose(p)
 	n.rel.Close(p)
 	delete(n.subs, p)
 	for k := range n.queued {
@@ -577,8 +593,9 @@ func (n *Node[P]) upkeep(now time.Time) {
 }
 
 // Written is the writer's report for end, on the node's goroutine: a written ask opens its promise
-// (with Retry), PROMISE after its write. An evicted ask opens none; its retry is armed already. A
-// queue that evicted a relation is reported to the host.
+// (with Retry), PROMISE after its write, and a written probe still unsettled starts its own
+// (probeWritten). An evicted ask opens none; its retry is armed already. A queue that evicted a
+// relation is reported to the host.
 func (n *Node[P]) Written(now time.Time, end End, r Report) {
 	n.now = now
 	// seacast.md's window_timeout: origin_acked, though the link closed since. A flight of a group
@@ -614,6 +631,7 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 				n.after(TimerPromise, max(0, n.cfg.Promise-now.Sub(at)), func() { n.promiseDue(g, i, p, at) })
 			}
 		})
+		r.LiveProbes(func(a AskItem) { n.probeWritten(p, a.Ask.Cell.Group, a.Ask.Cell.Index) })
 	case ReportEvicted, ReportRetired:
 		if r.RelationEvicted {
 			n.host.Event(NodeEvent{Kind: EventRelationEvicted, End: end})
@@ -645,6 +663,7 @@ func (n *Node[P]) noteQueued(p P, items []EntryItem, rec []ItemReceipt) {
 	for k, it := range items {
 		if a := it.Ask; a != nil && !a.Ask.Stock && rec[k].Fate == Queued {
 			n.queued[askKeyOf(p, *a)] = it.ID
+			n.noteAsked(p, a.Ask.Cell.Group, a.Ask.Cell.Index)
 		}
 	}
 }

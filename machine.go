@@ -101,7 +101,7 @@ type Env interface {
 	// alone); held is the count the snapshot took.
 	StartDecode(g GroupID, op uint64) (held int, started bool)
 
-	// The claims (§1.5) stay the binding's until they move into the core. JudgeProbe gives the
+	// The claims (§1.5) are the Env's: the Node keeps them (nodeprobe.go). JudgeProbe gives the
 	// verdict on a claimant's probe, once, before a later duty does anything else; SettleByClaims
 	// says whether the views and the claims settled the group, so the late decode doesn't run.
 	JudgeProbe(g GroupID)

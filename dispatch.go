@@ -98,7 +98,10 @@ type writerEnd struct {
 	// takes them out of a write (seacast.md §4.6, R5). exempt is our answers to the peer's probe,
 	// which pass the cancel of a chunk the peer holds once (seacast.md filter_entry).
 	settled, exempt groupSet
-	evicted         []Entry // victims to report once the lock is let go
+	// waits is our probes of the peer not yet answered or judged, which pass the drop of an ask for
+	// a chunk the node holds (filter_entry's probe_waits).
+	waits   groupSet
+	evicted []Entry // victims to report once the lock is let go
 	// unpushed is the pushes unpushed after their admission, by eviction or projection, to report
 	// once the lock is let go; droppedAsks is the asks evicted or retired whose report the node has
 	// not taken (askDropped).
@@ -342,6 +345,35 @@ func (w *Writer) settleProbe(end End, g GroupID, i uint32) {
 			we.settled = groupSet{}
 		}
 		we.settled.set(g, i)
+		we.mu.Unlock()
+	}
+}
+
+// probeWaits records whether our probe of index i of g to end's peer still waits for its answer or
+// verdict: while it does, its ask is written though the node holds the chunk.
+func (w *Writer) probeWaits(end End, g GroupID, i uint32, on bool) {
+	if we := w.endOfEnd(end); we != nil {
+		we.mu.Lock()
+		if on {
+			if we.waits == nil {
+				we.waits = groupSet{}
+			}
+			we.waits.set(g, i)
+		} else {
+			we.waits.clear(g, i)
+		}
+		we.mu.Unlock()
+	}
+}
+
+// forgetProbes drops g's probe marks at every end, at its expiry (seacast.md §3: the probe's tables
+// go with the group).
+func (w *Writer) forgetProbes(g GroupID) {
+	for _, we := range w.endList() {
+		we.mu.Lock()
+		delete(we.waits, g)
+		delete(we.settled, g)
+		delete(we.exempt, g)
 		we.mu.Unlock()
 	}
 }
@@ -1514,7 +1546,9 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 			}
 		}
 		if a := it.Ask; a != nil && !a.Ask.Stock {
-			if g, i := a.Ask.Cell.Group, a.Ask.Cell.Index; w.expired[g] || w.mine.has(g, i) {
+			g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
+			waits := a.Ask.Flags.Probe && we.waits.has(g, i) // our probe still waiting (probe_waits)
+			if w.expired[g] || w.mine.has(g, i) && !waits {
 				drop(k)
 				continue
 			}

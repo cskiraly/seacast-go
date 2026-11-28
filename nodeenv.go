@@ -8,8 +8,8 @@ import (
 
 // The rules' environments over a Node: each reads the node's state, its config and its host's
 // authorities. What the node keeps no state for yet answers as a node that has none: no group
-// expires and every slot is live, every group is admitted and every index wanted, and no probe or
-// claim of a whole group is made.
+// expires and every slot is live, every group is admitted and every index wanted, and a peer's probe
+// of the node's own claim is answered as a plain ask.
 
 func (n *Node[P]) env() nodeEnv[P]       { return nodeEnv[P]{n} }
 func (n *Node[P]) relEnv() nodeRelEnv[P] { return nodeRelEnv[P]{n} }
@@ -75,12 +75,12 @@ func (e nodeEnv[P]) DropGroup(g GroupID) {
 	DropGroup(nodeDropEnv{e.n.w}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(g GroupID, op uint64) (int, bool) { return e.n.startDecode(g, op) }
-func (e nodeEnv[P]) JudgeProbe(GroupID)                           {}
+func (e nodeEnv[P]) JudgeProbe(g GroupID)                         { e.n.judgeProbe(g) }
 
 // SettleByClaims is reconsider's known_in_scope test: the node and its suppression scope's peers
 // hold every index of g by their holdings, so nothing is left to rebuild. A peer whose claim_all
-// came on a joined link counts for nothing, as an unverified claim (R5). The node keeps no claims of
-// its own yet, and no deferral on one.
+// came on a joined link counts for nothing, as an unverified claim (R5). Then the claims
+// (settleByProbe): a claim that held ends the duty, and a claim with no deferral yet defers it.
 func (e nodeEnv[P]) SettleByClaims(g GroupID) bool {
 	n := e.n
 	c := n.indexCount(g)
@@ -96,7 +96,10 @@ func (e nodeEnv[P]) SettleByClaims(g GroupID) bool {
 			known.Or(h.Bits)
 		}
 	}
-	return known.Count() >= c
+	if known.Count() >= c {
+		return true
+	}
+	return n.settleByProbe(g)
 }
 
 // nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic, for a group that
@@ -114,7 +117,6 @@ type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) || e.n.isValidating(mid) }
 func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending.Has(mid) }
 func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid].stored }
-func (e nodeChunkEnv[P]) ProbeAnswer(GroupID, uint32, P)    {}
 func (e nodeChunkEnv[P]) Expired(g GroupID) bool            { return e.n.expired[g] }
 func (e nodeChunkEnv[P]) Live(Chunk) bool                   { return true }
 func (e nodeChunkEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
@@ -127,6 +129,9 @@ func (e nodeChunkEnv[P]) Scope(g GroupID) []P               { return e.n.scope(g
 func (e nodeChunkEnv[P]) MarkSeen(string)                   { panic("seacast: the node marks an id with its group") }
 func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string)  { e.n.markSeen(g, mid) }
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty               { return e.n.dutyFor(g.Type()) }
+
+// ProbeAnswer is probe_answer: p's copy of chunk i of g, accepted or a duplicate (probeAnswer).
+func (e nodeChunkEnv[P]) ProbeAnswer(g GroupID, i uint32, p P) { e.n.probeAnswer(g, i, p) }
 
 // Project is c's type's project, or its own group and index for a type without one.
 func (e nodeChunkEnv[P]) Project(c Chunk) []Projection {
@@ -373,7 +378,7 @@ func (e nodeHoldEnv[P]) Joined(p P, t TypeID) bool  { return e.n.joined(p, t) }
 func (e nodeHoldEnv[P]) HaveTTL() int               { return e.n.cfg.HaveTTL }
 func (e nodeHoldEnv[P]) Fault(p P, f Fault)         { e.n.fault(p, f) }
 func (e nodeHoldEnv[P]) Release(P, GroupID, uint32) { e.n.released = true }
-func (e nodeHoldEnv[P]) NoteClaim(P, GroupID)       {}
+func (e nodeHoldEnv[P]) NoteClaim(_ P, g GroupID)   { e.n.noteClaim(g) }
 func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	n := e.n
 	o := n.origin[g]
@@ -430,8 +435,8 @@ func (e nodeOfferEnv[P]) Admitted(P, GroupID) bool       { return true }
 func (e nodeOfferEnv[P]) Deferred(P, Have) bool          { return false }
 func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool     { return true }
 func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
-func (e nodeOfferEnv[P]) Gated(g GroupID, _ uint32) bool {
-	if e.n.stopPull(g) {
+func (e nodeOfferEnv[P]) Gated(g GroupID, i uint32) bool {
+	if e.n.stopPull(g) && !e.n.probeExempt(g, i) {
 		return true
 	}
 	if !e.n.authenticable(g) {

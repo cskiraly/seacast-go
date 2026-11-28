@@ -417,6 +417,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.origin, g)
 	delete(n.met, g)
 	n.endValidations(g)
+	n.forgetProbe(g)
 }
 
 // forgetIDs drops the node's record of g's ids at g's expiry (seacast-lite.md §8.1: own chunks and

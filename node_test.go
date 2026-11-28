@@ -40,6 +40,9 @@ type nodeRig struct {
 	decode func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool)
 	// reject, when set, is the chunks level 1 rejects; it accepts every other.
 	reject func(c Chunk) bool
+	// later, when set, gives the payload level 2 and a later duty (rigLaterType): no decode at K,
+	// and a decode later after its completion if still short then.
+	later time.Duration
 }
 
 func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *nodeRig {
@@ -117,6 +120,9 @@ func (g rigReg) Type(t TypeID) (ObjectType, bool) {
 	if t != TypePayload && !slices.Contains(g.r.types, t) {
 		return nil, false
 	}
+	if t == TypePayload && g.r.later > 0 {
+		return rigLaterType{rigType(g)}, true
+	}
 	if g.r.cells && t != TypePayload {
 		if g.r.decode != nil {
 			return rigDecodeType{rigCellType{rigType(g)}}, true
@@ -134,6 +140,25 @@ func (t rigDecodeType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk
 }
 func (rigDecodeType) DecodeAtK(GroupID) bool                    { return true }
 func (rigDecodeType) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
+
+// rigLaterType is the payload with level 2 and a later duty: it doesn't decode at K, and decodes r.later
+// after its completion if still short then (DECODE_LATER). Its decode rebuilds every index the job
+// didn't hold.
+type rigLaterType struct{ rigType }
+
+func (t rigLaterType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
+	return func() (map[uint32]Chunk, bool) {
+		out := map[uint32]Chunk{}
+		for i := range uint32(t.r.count) { // lint:ignore uintcast -- the rig's small count.
+			if !slices.Contains(held, i) {
+				out[i] = rigChunk(g, i)
+			}
+		}
+		return out, true
+	}
+}
+func (rigLaterType) DecodeAtK(GroupID) bool                      { return false }
+func (t rigLaterType) DecodeLater(GroupID) (time.Duration, bool) { return t.r.later, true }
 
 // rigCellType is a cell type of the rig: the chunk at index i of column c is the cell (i, c),
 // which fills column c at i and row i at c (R4), whichever of the two is its own group.

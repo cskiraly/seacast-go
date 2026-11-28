@@ -64,6 +64,9 @@ type Config struct {
 	// Window is IWANT_WINDOW, RetrySlack RETRY_SLACK, Promise PROMISE, ParkTTL PARK_TTL and
 	// Heartbeat HEARTBEAT. Heartbeats fall at whole multiples of Heartbeat on the host's clock.
 	Window, RetrySlack, Promise, ParkTTL, Heartbeat time.Duration
+	// DeferWindow is DEFER_WINDOW (seacast.md §6.3): how long a claim's probe waits for its answer
+	// (§4.6). Zero: 1 s.
+	DeferWindow time.Duration
 }
 
 // Host is the binding's side of a node: where its notifications go, and a chunk's id. Its methods
@@ -170,6 +173,7 @@ const (
 	TimerHeartbeat  TimerKind = "heartbeat"
 	TimerPace       TimerKind = "pace"
 	TimerGroup      TimerKind = "group"
+	TimerProbe      TimerKind = "probe"
 )
 
 // randDraws is the node's draws without a Draws authority.
