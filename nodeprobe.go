@@ -101,7 +101,6 @@ func (n *Node[P]) deferOnClaim(g GroupID) bool {
 	}
 	n.probes[g] = pr
 	n.w.probeWaits(n.ends[q], g, i, true) // our writer keeps it though another copy comes first
-	n.noteAsked(q, g, i)
 	queued := n.sendProbe(q, g, i)
 	n.count(nrProbeAsked)
 	if !queued {
@@ -119,20 +118,22 @@ func (n *Node[P]) deferOnClaim(g GroupID) bool {
 }
 
 // sendProbe queues the probe of index i of g to q, an entry of its own, and says whether its queue
-// took it.
+// took it. Queued, it is an outstanding ask of the cell to q (seacast-lite.md §6.1), so that no plain
+// ask of the cell to q follows it.
 func (n *Node[P]) sendProbe(q P, g GroupID, i uint32) bool {
 	ask := AskItem{Item: n.item(), Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: i},
 		Flags: WantFlags{Probe: true}}, Purpose: AskWant}
 	end := n.ends[q]
 	e := Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{{ID: ask.Item, Ask: &ask}}}
-	var queued bool
+	var rec []ItemReceipt
 	if n.w.whole(end) {
-		queued = n.w.Enqueue(end, e).Items[0].Fate == Queued
+		rec = n.w.Enqueue(end, e).Items
 	} else {
-		rec := n.receipts(1)
+		rec = n.receipts(1)
 		n.w.enqueueEntry(end, e, rec)
-		queued = rec[0].Fate == Queued
 	}
+	n.noteQueued(q, e.Items, rec)
+	queued := rec[0].Fate == Queued
 	if n.hooks.sent != nil {
 		n.hooks.sent(q, []AskItem{ask})
 	}
@@ -173,11 +174,19 @@ func (n *Node[P]) probeAnswer(g GroupID, i uint32, p P) {
 }
 
 // judgeProbe is the later duty's first step: the verdict on the claimant, once, if the probe is not
-// settled yet. A probe written fails it, a fault of the claimant; one not written gets none.
+// settled yet. A probe written fails it, a fault of the claimant; one not written gets none. A write
+// that ended before the duty, whose report the node has not taken yet, starts the probe's wait at
+// its own time (probeWritten), and the verdict waits for that wait's end.
 func (n *Node[P]) judgeProbe(g GroupID) {
 	pr := n.probes[g]
 	if pr == nil || pr.verdict {
 		return
+	}
+	if end, up := n.ends[pr.asked]; up && !pr.sent {
+		if at, ok := n.w.probeWrittenAt(end, g, pr.index); ok {
+			n.probeWritten(pr.asked, g, pr.index, at)
+			return
+		}
 	}
 	n.settleProbe(g, pr, pr.sent)
 	if pr.sent {
@@ -198,13 +207,22 @@ func (n *Node[P]) settleProbe(g GroupID, pr *nodeProbe[P], judged bool) {
 		n.w.probeWaits(end, g, pr.index, false)
 		n.w.settleProbe(end, g, pr.index)
 	}
+	for _, d := range n.w.dropCellAsks(g, pr.index) { // pulled from nobody now (gated)
+		if p, ok := n.endPeer[d.end]; ok {
+			n.unqueue(p, d.ask)
+		}
+	}
 }
 
-// settleByProbe is reconsider's claims, after the view: a probe whose index reached the node ends the
-// duty (the claim held); a claim with no deferral yet starts the one deferral, and ends the duty if
-// it made a probe.
+// settleByProbe is reconsider's claims, after the view: a probe still waiting, whose write's report
+// came after the duty's time, holds the duty until its wait ends (judgeProbe re-armed it); a probe
+// whose index reached the node ends the duty (the claim held); a claim with no deferral yet starts
+// the one deferral, and ends the duty if it made a probe.
 func (n *Node[P]) settleByProbe(g GroupID) bool {
 	if pr := n.probes[g]; pr != nil {
+		if !pr.verdict {
+			return true
+		}
 		if (nodeChunkEnv[P]{n}).Received(g, pr.index) {
 			n.count(nrClaimVerified)
 			return true

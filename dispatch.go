@@ -25,11 +25,13 @@ type Writer struct {
 	post  func(End, Report)
 	cfg   WriterConfig
 
-	mu       sync.Mutex // the shared facts and the ends map
-	ends     map[End]*writerEnd
-	peerHas  map[End]groupSet
-	mine     groupSet
-	expired  map[GroupID]bool
+	mu      sync.Mutex // the shared facts and the ends map
+	ends    map[End]*writerEnd
+	peerHas map[End]groupSet
+	mine    groupSet
+	expired map[GroupID]bool
+	// probed is the groups with a probe mark at some end, which their expiry clears (forgetProbes).
+	probed   map[GroupID]bool
 	nextItem ItemID
 	popOrder uint64
 	nextRef  uint64
@@ -99,8 +101,11 @@ type writerEnd struct {
 	// which pass the cancel of a chunk the peer holds once (seacast.md filter_entry).
 	settled, exempt groupSet
 	// waits is our probes of the peer not yet answered or judged, which pass the drop of an ask for
-	// a chunk the node holds (filter_entry's probe_waits).
+	// a chunk the node holds (filter_entry's probe_waits). written is when each of our probes of the
+	// peer was written, unsettled at the write's end, for a verdict that comes before its report
+	// (probeWrittenAt).
 	waits   groupSet
+	written map[chunkKey]time.Time
 	evicted []Entry // victims to report once the lock is let go
 	// unpushed is the pushes unpushed after their admission, by eviction or projection, to report
 	// once the lock is let go; droppedAsks is the asks evicted or retired whose report the node has
@@ -337,8 +342,19 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 	}
 }
 
+// markProbed records that g has a probe mark at some end.
+func (w *Writer) markProbed(g GroupID) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.probed == nil {
+		w.probed = map[GroupID]bool{}
+	}
+	w.probed[g] = true
+}
+
 // settleProbe records that our probe of index i of g to end's peer is settled: a write takes it out.
 func (w *Writer) settleProbe(end End, g GroupID, i uint32) {
+	w.markProbed(g)
 	if we := w.endOfEnd(end); we != nil {
 		we.mu.Lock()
 		if we.settled == nil {
@@ -352,6 +368,9 @@ func (w *Writer) settleProbe(end End, g GroupID, i uint32) {
 // probeWaits records whether our probe of index i of g to end's peer still waits for its answer or
 // verdict: while it does, its ask is written though the node holds the chunk.
 func (w *Writer) probeWaits(end End, g GroupID, i uint32, on bool) {
+	if on {
+		w.markProbed(g)
+	}
 	if we := w.endOfEnd(end); we != nil {
 		we.mu.Lock()
 		if on {
@@ -367,20 +386,46 @@ func (w *Writer) probeWaits(end End, g GroupID, i uint32, on bool) {
 }
 
 // forgetProbes drops g's probe marks at every end, at its expiry (seacast.md §3: the probe's tables
-// go with the group).
+// go with the group). A group that never had one costs no look at the ends.
 func (w *Writer) forgetProbes(g GroupID) {
+	w.mu.Lock()
+	had := w.probed[g]
+	delete(w.probed, g)
+	w.mu.Unlock()
+	if !had {
+		return
+	}
 	for _, we := range w.endList() {
 		we.mu.Lock()
 		delete(we.waits, g)
 		delete(we.settled, g)
 		delete(we.exempt, g)
+		for k := range we.written {
+			if k.g == g {
+				delete(we.written, k)
+			}
+		}
 		we.mu.Unlock()
 	}
+}
+
+// probeWrittenAt is when our probe of index i of g to end's peer was written, if a write of it ended
+// with the probe unsettled.
+func (w *Writer) probeWrittenAt(end End, g GroupID, i uint32) (time.Time, bool) {
+	we := w.endOfEnd(end)
+	if we == nil {
+		return time.Time{}, false
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	at, ok := we.written[chunkKey{g, i}]
+	return at, ok
 }
 
 // exemptAnswer records that our answer of index i of g to end's peer answers its probe: the answer
 // passes the cancel of a chunk the peer holds, once, and the pop of a solicited copy spends it.
 func (w *Writer) exemptAnswer(end End, g GroupID, i uint32) {
+	w.markProbed(g)
 	if we := w.endOfEnd(end); we != nil {
 		we.mu.Lock()
 		if we.exempt == nil {
@@ -1376,6 +1421,15 @@ func (w *Writer) dropQueuedAsks(g GroupID) []endAsk {
 	return dropAsks(w.endList(), func(a AskItem) bool { return a.Ask.Cell.Group == g && !a.Ask.Flags.Probe })
 }
 
+// dropCellAsks takes the node's asks of chunk i of g out of every queue, unwritten, a probe's
+// excepted: the cell passed stop-pull while our probe of it waited, and is pulled from nobody once
+// the probe is settled (gated, seacast.md §4.6). It returns the asks taken.
+func (w *Writer) dropCellAsks(g GroupID, i uint32) []endAsk {
+	return dropAsks(w.endList(), func(a AskItem) bool {
+		return a.Ask.Cell.Group == g && a.Ask.Cell.Index == i && !a.Ask.Flags.Probe
+	})
+}
+
 // dropTiedAsks takes the node's asks of chunk i of g out of end's queue, unwritten, a probe's too: the
 // peer's copy of the chunk waits in a tie (filter_entry's tied_to_root, seacast-lite.md §7.2). It
 // returns the asks taken.
@@ -1634,7 +1688,8 @@ func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 }
 
 // dropSettled is items without our probes settled since they were asked (seacast.md §4.6's
-// probe_settled), a copy when it drops one, and the probes dropped; the other asks and items stay.
+// probe_settled) or of a group expired since their pop, a copy when it drops one, and the probes
+// dropped; the other asks and items stay.
 func (w *Writer) dropSettled(q QueueRef, items []EntryItem) (kept, dropped []EntryItem) {
 	if !slices.ContainsFunc(items, isProbe) {
 		return items, nil
@@ -1645,11 +1700,14 @@ func (w *Writer) dropSettled(q QueueRef, items []EntryItem) (kept, dropped []Ent
 	}
 	we.mu.Lock()
 	defer we.mu.Unlock()
-	if len(we.settled) == 0 {
-		return items, nil
-	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	settled := func(it EntryItem) bool {
-		return isProbe(it) && we.settled.has(it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index)
+		if !isProbe(it) {
+			return false
+		}
+		g, i := it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index
+		return we.settled.has(g, i) || w.expired[g]
 	}
 	if !slices.ContainsFunc(items, settled) {
 		return items, nil
@@ -1675,13 +1733,14 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
 	} else if slices.ContainsFunc(b.Entry.Items, isProbe) {
-		r.settled = w.settledProbes(q, b.Entry.Items)
+		r.settled = w.settledProbes(q, b.Entry.Items, at)
 	}
 	w.post(q.End, r)
 }
 
-// settledProbes is the item ids of our probes among items that settled by now, after Finalize.
-func (w *Writer) settledProbes(q QueueRef, items []EntryItem) []ItemID {
+// settledProbes is the item ids of our probes among items, written at at, that settled by now,
+// after Finalize. The others' write time is kept for the node (probeWrittenAt).
+func (w *Writer) settledProbes(q QueueRef, items []EntryItem, at time.Time) []ItemID {
 	we := w.endOf(q)
 	if we == nil {
 		return nil
@@ -1690,9 +1749,18 @@ func (w *Writer) settledProbes(q QueueRef, items []EntryItem) []ItemID {
 	defer we.mu.Unlock()
 	var out []ItemID
 	for _, it := range items {
-		if isProbe(it) && we.settled.has(it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index) {
-			out = append(out, it.ID)
+		if !isProbe(it) {
+			continue
 		}
+		g, i := it.Ask.Ask.Cell.Group, it.Ask.Ask.Cell.Index
+		if we.settled.has(g, i) {
+			out = append(out, it.ID)
+			continue
+		}
+		if we.written == nil {
+			we.written = map[chunkKey]time.Time{}
+		}
+		we.written[chunkKey{g, i}] = at
 	}
 	return out
 }

@@ -619,8 +619,8 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 			if a.Ask.Stock {
 				return // the host's, whose promise is its own
 			}
-			if !n.unqueue(p, a) || !open {
-				return
+			if !n.unqueue(p, a) || !open || a.Ask.Flags.Probe {
+				return // a probe's promise is its own (probeWritten)
 			}
 			g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
 			if n.promises.Open(g, i, p, at) {
