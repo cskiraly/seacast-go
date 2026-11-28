@@ -543,6 +543,12 @@ func (n *Node[P]) upkeep(now time.Time) {
 // queue that evicted a relation is reported to the host.
 func (n *Node[P]) Written(now time.Time, end End, r Report) {
 	n.now = now
+	if r.Kind == ReportTimedOut { // seacast.md's window_timeout: origin_acked, though the link closed since
+		for _, f := range r.Chunks {
+			nodeHoldEnv[P]{n}.OriginAcked(f.Group, f.Index)
+		}
+		return
+	}
 	p, ok := n.endPeer[end]
 	if !ok {
 		return
