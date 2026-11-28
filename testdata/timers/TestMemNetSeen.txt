@@ -1,0 +1,3 @@
+# The old driver's timers (memnet_test.go's fire), one a line in the order run: the time after
+# memNow, the owner (-1 a test's input), the kind and the frames delivered since the timer before.
+# Marks: one node ran two timers due at one instant with a frame delivered between them.

@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -105,6 +109,25 @@ type memNode struct {
 	faults     []memFault // what the node's score would be told, in order
 }
 
+// The core's state that the tests read goes through these accessors. When the state moves into the
+// core's Node, only their bodies change, and the tests stay as they are.
+func (n *memNode) Mine() Holdings                 { return n.mine }
+func (n *memNode) Peers() PeerHoldings[int]       { return n.peers }
+func (n *memNode) Pushed() Pushes[int]            { return n.pushed }
+func (n *memNode) Asks() *Asks[int]               { return &n.asks }
+func (n *memNode) Served() Served[int]            { return n.served }
+func (n *memNode) Offers() *Offers[int]           { return &n.offers }
+func (n *memNode) Promises() *Promises[int]       { return &n.promises }
+func (n *memNode) LastResorts() *LastResorts[int] { return &n.lastResorts }
+func (n *memNode) IHave() *IHaveLimits[int]       { return &n.ihave }
+func (n *memNode) HeldBack() *HeldBack            { return &n.heldBack }
+func (n *memNode) History() *GossipHistory        { return &n.history }
+func (n *memNode) Pace() *PaceQueue[int]          { return &n.pace }
+func (n *memNode) Ties() *Ties[int]               { return &n.ties }
+func (n *memNode) Pending() *Pending[int]         { return &n.pending }
+func (n *memNode) Machine() *Machine[struct{}]    { return n.m }
+func (n *memNode) Rel() *Relations[int]           { return n.rel }
+
 // memFault is one Fault against a peer.
 type memFault struct {
 	from int
@@ -166,6 +189,9 @@ type memNet struct {
 	// now is the binding's clock: memNow until a timer fires.
 	now    time.Time
 	timers []memTimer // armed and not yet run, in the order armed
+	// fired is the timers run, in order, and delivered the frames delivered since the last one.
+	fired     []memFired
+	delivered int
 }
 
 func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
@@ -185,6 +211,11 @@ func newMemNet(t *testing.T, n int, forward []bool, links [][2]int) *memNet {
 			net.nodes[d[0]].links = append(net.nodes[d[0]].links, d[1])
 		}
 	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			net.checkTimers()
+		}
+	})
 	return net
 }
 
@@ -223,6 +254,7 @@ func (net *memNet) deliver() bool {
 			}
 			s.Next(s.Len() - br.Len() - r.Buffered()) // the one frame read
 			net.frames[k]++
+			net.delivered++
 			m, err := DecodeBody(k, body)
 			if err != nil {
 				net.t.Fatalf("stream %d to %d, kind %#x: %v", d[0], d[1], k, err)
@@ -503,15 +535,32 @@ var (
 	memPaceTick   = memHeartbeat / 16
 )
 
-// memTimer is a duty armed for a later instant.
+// memTimer is a duty armed for a later instant: a node's own (node its id, what its kind), or a
+// test's input (node -1).
 type memTimer struct {
-	at time.Time
-	f  func()
+	at   time.Time
+	node int
+	what string
+	f    func()
 }
 
-// after arms f for d from now.
+// after arms f for d from now, as a test's input.
 func (net *memNet) after(d time.Duration, f func()) {
-	net.timers = append(net.timers, memTimer{net.now.Add(d), f})
+	net.timers = append(net.timers, memTimer{net.now.Add(d), -1, "input", f})
+}
+
+// after arms the node's own duty f, of kind what, for d from now.
+func (n *memNode) after(what string, d time.Duration, f func()) {
+	n.net.timers = append(n.net.timers, memTimer{n.net.now.Add(d), n.id, what, f})
+}
+
+// memFired is one timer the old driver ran, in order: delivered is the frames delivered since the
+// timer before it.
+type memFired struct {
+	at        time.Duration // after memNow
+	node      int
+	what      string
+	delivered int
 }
 
 // closeGate closes the group's gate at the nodes given, each to open d from now (openGate): the
@@ -520,7 +569,7 @@ func (net *memNet) closeGate(d time.Duration, nodes ...int) {
 	for _, k := range nodes {
 		nd := net.nodes[k]
 		nd.gateClosed = true
-		net.after(d, nd.openGate)
+		nd.after("gate", d, nd.openGate)
 	}
 }
 
@@ -532,6 +581,9 @@ func (n *memNode) openGate() {
 	g := n.net.group
 	OpenGate(memGateEnv{memReleaseEnv{n}}, &n.pending, &n.ties, g.Key(), func(GroupID) bool { return true }, []GroupID{g})
 }
+
+// armed is the number of timers armed and not yet run.
+func (net *memNet) armed() int { return len(net.timers) }
 
 // fire moves the clock to the earliest timer, the first armed of those due at the same instant,
 // and runs it. It says whether one ran.
@@ -548,8 +600,74 @@ func (net *memNet) fire() bool {
 	tm := net.timers[k]
 	net.timers = slices.Delete(net.timers, k, k+1)
 	net.now = tm.at
+	net.fired = append(net.fired, memFired{tm.at.Sub(memNow), tm.node, tm.what, net.delivered})
+	net.delivered = 0
 	tm.f()
 	return true
+}
+
+// marks are the instants at which one node ran two timers due at that instant with a frame
+// delivered between them. A driver that runs all of a node's due timers in one turn would run them
+// with no delivery between, so only at these instants can it count differently from this one.
+func (net *memNet) marks() []string {
+	var out []string
+	for i, b := range net.fired {
+		if b.node < 0 {
+			continue
+		}
+		moved := b.delivered
+		for j := i - 1; j >= 0; j-- {
+			a := net.fired[j]
+			if a.at != b.at {
+				break
+			}
+			if a.node == b.node {
+				if moved > 0 {
+					out = append(out, fmt.Sprintf("mark +%v node=%d %s then %s, %d frames between", b.at, b.node, a.what, b.what, moved))
+				}
+				break
+			}
+			moved += a.delivered
+		}
+	}
+	return out
+}
+
+// updateTimers rewrites the timer baselines in testdata/timers instead of checking them.
+var updateTimers = flag.Bool("update-timers", false, "rewrite testdata/timers from this run")
+
+// checkTimers compares the timers run, and the marks, with the test's baseline in testdata/timers:
+// the sequence of this driver, which runs one timer and then delivers. A driver that runs a node's
+// due timers together must keep every count where no instant is marked.
+func (net *memNet) checkTimers() {
+	t := net.t
+	var b strings.Builder
+	b.WriteString("# The old driver's timers (memnet_test.go's fire), one a line in the order run: the time after\n")
+	b.WriteString("# memNow, the owner (-1 a test's input), the kind and the frames delivered since the timer before.\n")
+	for _, f := range net.fired {
+		fmt.Fprintf(&b, "+%v node=%d %s delivered=%d\n", f.at, f.node, f.what, f.delivered)
+	}
+	b.WriteString("# Marks: one node ran two timers due at one instant with a frame delivered between them.\n")
+	for _, m := range net.marks() {
+		b.WriteString(m + "\n")
+	}
+	path := filepath.Join("testdata", "timers", t.Name()+".txt")
+	if *updateTimers {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("timer baseline: %v (go test -run %s -update-timers writes it)", err, t.Name())
+	}
+	if got := b.String(); got != string(want) {
+		t.Fatalf("timers run differ from %s:\n%s", path, got)
+	}
 }
 
 // want sends p one WANT of w's indices of g. With the net's retry each arms the retry for when the
@@ -560,9 +678,9 @@ func (n *memNode) want(p int, g GroupID, w Bits) {
 		return
 	}
 	for _, i := range w.Indices() {
-		n.net.after(memWindow+memRetrySlack, func() { n.retry(g, i) })
+		n.after("retry", memWindow+memRetrySlack, func() { n.retry(g, i) })
 		if at := n.net.now; n.promises.Open(g, i, p, at) {
-			n.net.after(memPromise, func() { n.promiseDue(g, i, p, at) })
+			n.after("promise", memPromise, func() { n.promiseDue(g, i, p, at) })
 		}
 	}
 }
@@ -612,7 +730,7 @@ func (n *memNode) remember(c Chunk) {
 func (n *memNode) armBeat() {
 	if !n.beat {
 		n.beat = true
-		n.net.after(memHeartbeat-n.net.now.Sub(memNow)%memHeartbeat, n.heartbeat)
+		n.after("heartbeat", memHeartbeat-n.net.now.Sub(memNow)%memHeartbeat, n.heartbeat)
 	}
 }
 
@@ -644,7 +762,7 @@ func (n *memNode) heartbeat() {
 func (n *memNode) armPace() {
 	if !n.ticking && n.pace.Len() > 0 {
 		n.ticking = true
-		n.net.after(memPaceTick, n.paceTick)
+		n.after("pace", memPaceTick, n.paceTick)
 	}
 }
 
@@ -1024,7 +1142,7 @@ func (e memRetryEnv) StopPull(g GroupID) bool {
 	return s != nil && s.StopPull
 }
 func (e memRetryEnv) RetryLater(g GroupID, i uint32) {
-	e.n.net.after(memWindow+memRetrySlack, func() { e.n.retry(g, i) })
+	e.n.after("retry", memWindow+memRetrySlack, func() { e.n.retry(g, i) })
 }
 func (e memRetryEnv) Ask(p int, g GroupID, i uint32) {
 	var w Bits
@@ -1034,7 +1152,7 @@ func (e memRetryEnv) Ask(p int, g GroupID, i uint32) {
 }
 func (e memRetryEnv) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
 func (e memRetryEnv) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
-	e.n.net.after(d, func() { e.n.askParked(g, i) })
+	e.n.after("last resort", d, func() { e.n.askParked(g, i) })
 }
 func (e memRetryEnv) Enqueue(p int, g GroupID, i uint32) bool {
 	e.Ask(p, g, i)
@@ -1296,7 +1414,7 @@ func TestMemNetRelations(t *testing.T) {
 	for _, l := range links {
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
 			a, b := net.nodes[d[0]], d[1]
-			if !a.rel.Pushes(b, TypePayload, 0, 0) || !a.rel.PushedBy(b, TypePayload, 0, 0) {
+			if !a.Rel().Pushes(b, TypePayload, 0, 0) || !a.Rel().PushedBy(b, TypePayload, 0, 0) {
 				t.Fatalf("node %d: link %d not a relation both ways", a.id, b)
 			}
 		}
@@ -1353,17 +1471,17 @@ func TestMemNetFaults(t *testing.T) {
 	if want := []memFault{{1, FaultAskedClaimed}}; !slices.Equal(n0.faults, want) {
 		t.Fatalf("node 0's faults %v, want %v", n0.faults, want)
 	}
-	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{5}) {
+	if got := heldBy(n1.Mine(), g); !slices.Equal(got, []uint32{5}) {
 		t.Fatalf("node 1 holds %v, want 5 only", got)
 	}
-	if got := peerHeld(n1.peers, 0, g); !slices.Equal(got, []uint32{7}) {
+	if got := peerHeld(n1.Peers(), 0, g); !slices.Equal(got, []uint32{7}) {
 		t.Fatalf("node 1's record of node 0: %v, want 7", got)
 	}
-	if got := peerHeld(n0.peers, 1, g); !slices.Equal(got, []uint32{2, 5}) {
+	if got := peerHeld(n0.Peers(), 1, g); !slices.Equal(got, []uint32{2, 5}) {
 		t.Fatalf("node 0's record of node 1: %v, want 2 and 5", got)
 	}
 	for _, nd := range net.nodes {
-		if l := nd.rel.Links(TypePayload); len(l) != 0 || nd.rel.Joined(1-nd.id, TypeColumn) {
+		if l := nd.Rel().Links(TypePayload); len(l) != 0 || nd.Rel().Joined(1-nd.id, TypeColumn) {
 			t.Fatalf("node %d joined something: payload links %v", nd.id, l)
 		}
 	}
@@ -1400,7 +1518,7 @@ func TestMemNetBudget(t *testing.T) {
 	for p, want := range map[int][]uint32{2: {2}, 3: {1}, 4: {0, 3}} {
 		var got []uint32 // node 1's pushes to p that p didn't ask for
 		asked := net.nodes[p].asked[net.group]
-		if e := net.nodes[1].pushed.Of(p, net.group); e != nil {
+		if e := net.nodes[1].Pushed().Of(p, net.group); e != nil {
 			for _, i := range e.Bits.Indices() {
 				if asked == nil || !asked.Has(i) {
 					got = append(got, i)
@@ -1441,7 +1559,7 @@ func TestMemNetAck(t *testing.T) {
 		}
 	}
 	for _, p := range []int{0, 2} {
-		if h := net.nodes[p].peers.Of(1, g); h == nil || !slices.Equal(h.Bits.Indices(), []uint32{1}) {
+		if h := net.nodes[p].Peers().Of(1, g); h == nil || !slices.Equal(h.Bits.Indices(), []uint32{1}) {
 			t.Fatalf("node %d's record of node 1: %+v, want 1", p, h)
 		}
 	}
@@ -1484,10 +1602,10 @@ func TestMemNetServeLimit(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{0, 1}) {
+	if got := heldBy(n1.Mine(), g); !slices.Equal(got, []uint32{0, 1}) {
 		t.Fatalf("node 1 holds %v, want 0 and 1", got)
 	}
-	if got := n0.served.Of(g, 1); got != 2 {
+	if got := n0.Served().Of(g, 1); got != 2 {
 		t.Fatalf("node 0 served node 1 %d, want 2", got)
 	}
 	if want := map[Kind]int{KindWant: 2, KindPayloadChunk: 2, KindHave: 2}; !maps.Equal(net.frames, want) {
@@ -1537,7 +1655,7 @@ func TestMemNetOffer(t *testing.T) {
 	if !slices.Equal(asked, []uint32{1}) {
 		t.Fatalf("node 1 asked %v, want 1", asked)
 	}
-	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{0, 1}) {
+	if got := heldBy(n1.Mine(), g); !slices.Equal(got, []uint32{0, 1}) {
 		t.Fatalf("node 1 holds %v, want 0 and 1", got)
 	}
 	if want := map[Kind]int{KindHave: 4, KindWant: 1, KindPayloadChunk: 1}; !maps.Equal(net.frames, want) {
@@ -1578,7 +1696,7 @@ func TestMemNetSeen(t *testing.T) {
 	if len(n0.faults) != 0 {
 		t.Fatalf("node 0's faults %v, want none", n0.faults)
 	}
-	if got := heldBy(n1.mine, g); !slices.Equal(got, []uint32{2}) {
+	if got := heldBy(n1.Mine(), g); !slices.Equal(got, []uint32{2}) {
 		t.Fatalf("node 1 holds %v, want 2 only", got)
 	}
 	if want := map[Kind]int{KindPayloadChunk: 4, KindHave: 2}; !maps.Equal(net.frames, want) {
@@ -1662,23 +1780,23 @@ func TestMemNetRetry(t *testing.T) {
 	net.send(2, 0, Have{Group: net.group, Bits: b, Offer: true})
 	net.settle()
 	n0 := net.nodes[0]
-	if s := n0.m.Lookup(net.group); s == nil || s.State != Complete || !n0.mine.Held(net.group, 0) {
-		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.mine, net.group))
+	if s := n0.Machine().Lookup(net.group); s == nil || s.State != Complete || !n0.Mine().Held(net.group, 0) {
+		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.Mine(), net.group))
 	}
-	if !net.nodes[1].mine.Held(net.group, 0) {
-		t.Fatalf("node 1 holds %v, want 0", heldBy(net.nodes[1].mine, net.group))
+	if !net.nodes[1].Mine().Held(net.group, 0) {
+		t.Fatalf("node 1 holds %v, want 0", heldBy(net.nodes[1].Mine(), net.group))
 	}
-	if a, b, c := net.nodes[2].served.Of(net.group, 0), net.nodes[1].served.Of(net.group, 0), n0.served.Of(net.group, 1); a != 1 || b != 0 || c != 1 {
+	if a, b, c := net.nodes[2].Served().Of(net.group, 0), net.nodes[1].Served().Of(net.group, 0), n0.Served().Of(net.group, 1); a != 1 || b != 0 || c != 1 {
 		t.Fatalf("node 2 served node 0 %d times, node 1 served it %d, node 0 served node 1 %d; want 1, 0, 1", a, b, c)
 	}
-	if n0.promises.Promised(1, net.group, 0) || n0.promises.Promised(2, net.group, 0) || !n0.offers.Empty() {
-		t.Fatalf("node 0 kept a promise or its offers %v after the chunk arrived", n0.offers)
+	if n0.Promises().Promised(1, net.group, 0) || n0.Promises().Promised(2, net.group, 0) || !n0.Offers().Empty() {
+		t.Fatalf("node 0 kept a promise or its offers %v after the chunk arrived", n0.Offers())
 	}
-	if n0.promises.Parked(1, net.group, net.now) || n0.promises.Parked(2, net.group, net.now) {
+	if n0.Promises().Parked(1, net.group, net.now) || n0.Promises().Parked(2, net.group, net.now) {
 		t.Fatalf("node 0 parked node 1 or node 2")
 	}
-	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -1734,26 +1852,26 @@ func TestMemNetPark(t *testing.T) {
 	net.send(2, 0, Have{Group: net.group, Bits: one, Offer: true})
 	net.settle()
 	n0, g := net.nodes[0], net.group
-	if got := heldBy(n0.mine, g); !slices.Equal(got, []uint32{1}) {
+	if got := heldBy(n0.Mine(), g); !slices.Equal(got, []uint32{1}) {
 		t.Fatalf("node 0 holds %v, want 1 alone", got)
 	}
-	if !n0.promises.Parked(1, g, net.now) || n0.promises.Parked(2, g, net.now) {
-		t.Fatalf("node 1 parked %v, node 2 parked %v; want node 1 alone", n0.promises.Parked(1, g, net.now),
-			n0.promises.Parked(2, g, net.now))
+	if !n0.Promises().Parked(1, g, net.now) || n0.Promises().Parked(2, g, net.now) {
+		t.Fatalf("node 1 parked %v, node 2 parked %v; want node 1 alone", n0.Promises().Parked(1, g, net.now),
+			n0.Promises().Parked(2, g, net.now))
 	}
 	for _, c := range []struct {
 		p int
 		i uint32
 	}{{1, 0}, {1, 1}, {2, 1}} {
-		if n0.promises.Promised(c.p, g, c.i) {
+		if n0.Promises().Promised(c.p, g, c.i) {
 			t.Fatalf("node 0's promise of chunk %d to node %d still open", c.i, c.p)
 		}
 	}
-	if _, asked := n0.asks.Tried(g, 0, 2); asked {
+	if _, asked := n0.Asks().Tried(g, 0, 2); asked {
 		t.Fatalf("node 0 asked node 2 for chunk 0, which node 2 never offered")
 	}
-	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -1811,29 +1929,29 @@ func TestMemNetLastResort(t *testing.T) {
 	net.send(2, 0, Have{Group: net.group, Bits: one, Offer: true})
 	net.settle()
 	n0, g := net.nodes[0], net.group
-	if s, got := n0.m.Lookup(g), heldBy(n0.mine, g); s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
+	if s, got := n0.Machine().Lookup(g), heldBy(n0.Mine(), g); s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
 		t.Fatalf("node 0: state %v, holding %v; want complete, holding both", s, got)
 	}
-	if a, b, c := net.nodes[2].served.Of(g, 0), net.nodes[1].served.Of(g, 0), n0.served.Of(g, 1); a != 1 || b != 1 || c != 1 {
+	if a, b, c := net.nodes[2].Served().Of(g, 0), net.nodes[1].Served().Of(g, 0), n0.Served().Of(g, 1); a != 1 || b != 1 || c != 1 {
 		t.Fatalf("node 2 served node 0 %d times, node 1 served it %d, node 0 served node 1 %d; want 1, 1, 1", a, b, c)
 	}
-	if !n0.promises.Parked(1, g, net.now) || n0.promises.Parked(2, g, net.now) {
-		t.Fatalf("node 1 parked %v, node 2 parked %v; want node 1 alone", n0.promises.Parked(1, g, net.now),
-			n0.promises.Parked(2, g, net.now))
+	if !n0.Promises().Parked(1, g, net.now) || n0.Promises().Parked(2, g, net.now) {
+		t.Fatalf("node 1 parked %v, node 2 parked %v; want node 1 alone", n0.Promises().Parked(1, g, net.now),
+			n0.Promises().Parked(2, g, net.now))
 	}
 	for _, c := range []struct {
 		p int
 		i uint32
 	}{{1, 0}, {1, 1}, {2, 1}} {
-		if n0.promises.Promised(c.p, g, c.i) {
+		if n0.Promises().Promised(c.p, g, c.i) {
 			t.Fatalf("node 0's promise of chunk %d to node %d still open", c.i, c.p)
 		}
 	}
-	if n0.lastResorts.Asked(g, 0, 1) || len(n0.lastResorts.asked) != 0 || len(n0.lastResorts.armed) != 0 {
-		t.Fatalf("the last resort's count %v and timers %v left, want none", n0.lastResorts.asked, n0.lastResorts.armed)
+	if n0.LastResorts().Asked(g, 0, 1) || len(n0.LastResorts().asked) != 0 || len(n0.LastResorts().armed) != 0 {
+		t.Fatalf("the last resort's count %v and timers %v left, want none", n0.LastResorts().asked, n0.LastResorts().armed)
 	}
-	if want := memNow.Add(2*(memWindow+memRetrySlack) + 2*memPromise); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(2*(memWindow+memRetrySlack) + 2*memPromise); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -1885,19 +2003,19 @@ func TestMemNetHeldBack(t *testing.T) {
 	}
 	n0, g := net.nodes[0], net.group
 	net.after(time.Millisecond, func() {
-		if got := heldBy(n0.mine, g); !slices.Equal(got, []uint32{0, 1, 2}) {
+		if got := heldBy(n0.Mine(), g); !slices.Equal(got, []uint32{0, 1, 2}) {
 			t.Fatalf("node 0 at 1 ms: holding %v, want chunks 0 to 2", got)
 		}
 		var back []uint32
 		for i := range uint32(5) {
-			if n0.heldBack.Holds(g, i) {
+			if n0.HeldBack().Holds(g, i) {
 				back = append(back, i)
 			}
 		}
 		if !slices.Equal(back, []uint32{3, 4}) || !n0.beat {
 			t.Fatalf("node 0 at 1 ms: chunks %v held back, heartbeat armed %v; want chunks 3 and 4, armed", back, n0.beat)
 		}
-		if f, a := n0.ihave.frames[1], n0.ihave.asked[1]; f != 1 || a != 3 {
+		if f, a := n0.IHave().frames[1], n0.IHave().asked[1]; f != 1 || a != 3 {
 			t.Fatalf("node 0 at 1 ms: %d frames and %d asks counted of node 1, want 1 and 3", f, a)
 		}
 	})
@@ -1907,22 +2025,22 @@ func TestMemNetHeldBack(t *testing.T) {
 	}
 	net.send(1, 0, Have{Group: g, Bits: all, Offer: true})
 	net.settle()
-	s, got := n0.m.Lookup(g), heldBy(n0.mine, g)
+	s, got := n0.Machine().Lookup(g), heldBy(n0.Mine(), g)
 	if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1, 2, 3, 4}) {
 		t.Fatalf("node 0: state %v, holding %v; want complete, holding all five", s, got)
 	}
-	if got := net.nodes[1].served.Of(g, 0); got != 5 {
+	if got := net.nodes[1].Served().Of(g, 0); got != 5 {
 		t.Fatalf("node 1 served node 0 %d chunks, want 5", got)
 	}
-	if len(n0.heldBack.order) != 0 || len(n0.heldBack.in) != 0 || n0.beat {
+	if len(n0.HeldBack().order) != 0 || len(n0.HeldBack().in) != 0 || n0.beat {
 		t.Fatalf("node 0: %d chunks held back (%d in the set), heartbeat armed %v; want none, not armed",
-			len(n0.heldBack.order), len(n0.heldBack.in), n0.beat)
+			len(n0.HeldBack().order), len(n0.HeldBack().in), n0.beat)
 	}
-	if len(n0.ihave.frames) != 0 || len(n0.ihave.asked) != 0 {
-		t.Fatalf("node 0: frames %v and asks %v counted after the heartbeat, want none", n0.ihave.frames, n0.ihave.asked)
+	if len(n0.IHave().frames) != 0 || len(n0.IHave().asked) != 0 {
+		t.Fatalf("node 0: frames %v and asks %v counted after the heartbeat, want none", n0.IHave().frames, n0.IHave().asked)
 	}
-	if want := memNow.Add(memHeartbeat); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(memHeartbeat); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -1978,7 +2096,7 @@ func TestMemNetGossip(t *testing.T) {
 			if p == 0 {
 				continue
 			}
-			if got := heldBy(net.nodes[p].mine, g); !slices.Equal(got, want) {
+			if got := heldBy(net.nodes[p].Mine(), g); !slices.Equal(got, want) {
 				t.Fatalf("node %d at 701 ms: holding %v, want %v", p, got, want)
 			}
 		}
@@ -1986,19 +2104,19 @@ func TestMemNetGossip(t *testing.T) {
 	net.settle()
 	for p := 1; p <= 3; p++ {
 		nd := net.nodes[p]
-		s, got := nd.m.Lookup(g), heldBy(nd.mine, g)
+		s, got := nd.Machine().Lookup(g), heldBy(nd.Mine(), g)
 		if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
 			t.Fatalf("node %d: state %v, holding %v; want complete, holding both", p, s, got)
 		}
-		if got := n0.served.Of(g, p); got != 2 {
+		if got := n0.Served().Of(g, p); got != 2 {
 			t.Fatalf("node 0 served node %d %d chunks, want 2", p, got)
 		}
 	}
-	if !n0.history.Empty() || n0.beat {
-		t.Fatalf("node 0: history empty %v, heartbeat armed %v; want empty, not armed", n0.history.Empty(), n0.beat)
+	if !n0.History().Empty() || n0.beat {
+		t.Fatalf("node 0: history empty %v, heartbeat armed %v; want empty, not armed", n0.History().Empty(), n0.beat)
 	}
-	if want := memNow.Add(3 * memHeartbeat); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(3 * memHeartbeat); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -2052,7 +2170,7 @@ func TestMemNetPacedGossip(t *testing.T) {
 			if p == 0 {
 				continue
 			}
-			if got := heldBy(net.nodes[p].mine, g); !slices.Equal(got, want) {
+			if got := heldBy(net.nodes[p].Mine(), g); !slices.Equal(got, want) {
 				t.Fatalf("node %d at 744 ms: holding %v, want %v", p, got, want)
 			}
 		}
@@ -2060,20 +2178,20 @@ func TestMemNetPacedGossip(t *testing.T) {
 	net.settle()
 	for p := 1; p <= 3; p++ {
 		nd := net.nodes[p]
-		s, got := nd.m.Lookup(g), heldBy(nd.mine, g)
+		s, got := nd.Machine().Lookup(g), heldBy(nd.Mine(), g)
 		if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
 			t.Fatalf("node %d: state %v, holding %v; want complete, holding both", p, s, got)
 		}
-		if got := n0.served.Of(g, p); got != 2 {
+		if got := n0.Served().Of(g, p); got != 2 {
 			t.Fatalf("node 0 served node %d %d chunks, want 2", p, got)
 		}
 	}
-	if !n0.history.Empty() || n0.beat || n0.pace.Len() != 0 || n0.ticking {
+	if !n0.History().Empty() || n0.beat || n0.Pace().Len() != 0 || n0.ticking {
 		t.Fatalf("node 0: history empty %v, heartbeat armed %v, %d jobs, tick armed %v; want empty, not armed, none, "+
-			"not armed", n0.history.Empty(), n0.beat, n0.pace.Len(), n0.ticking)
+			"not armed", n0.History().Empty(), n0.beat, n0.Pace().Len(), n0.ticking)
 	}
-	if want := memNow.Add(3*memHeartbeat + 2*memPaceTick); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(3*memHeartbeat + 2*memPaceTick); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -2134,7 +2252,7 @@ func TestMemNetSourcePlan(t *testing.T) {
 		if p == 0 {
 			continue
 		}
-		if got := n0.served.Of(g, p); got != want {
+		if got := n0.Served().Of(g, p); got != want {
 			t.Fatalf("node 0 served node %d %d chunks, want %d", p, got, want)
 		}
 	}
@@ -2174,20 +2292,20 @@ func TestMemNetTies(t *testing.T) {
 	net.deliver()
 	n1, g := net.nodes[1], net.group
 	for i := range uint32(4) {
-		if !n1.ties.Tied(0, g, i) {
+		if !n1.Ties().Tied(0, g, i) {
 			t.Fatalf("after the first delivery: node 1 not tied to node 0 for chunk %d", i)
 		}
 	}
-	if got := heldBy(n1.mine, g); len(got) != 0 || net.frames[KindWant] != 0 {
+	if got := heldBy(n1.Mine(), g); len(got) != 0 || net.frames[KindWant] != 0 {
 		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[KindWant])
 	}
 	net.settle()
 	net.complete()
-	if len(n1.ties.tied) != 0 || len(net.timers) != 0 || !net.now.Equal(memNow.Add(500*time.Millisecond)) {
-		t.Fatalf("ties left %v, timers left %d, the clock %v after memNow; want none, none, 500ms", n1.ties.tied,
-			len(net.timers), net.now.Sub(memNow))
+	if len(n1.Ties().tied) != 0 || net.armed() != 0 || !net.now.Equal(memNow.Add(500*time.Millisecond)) {
+		t.Fatalf("ties left %v, timers left %d, the clock %v after memNow; want none, none, 500ms", n1.Ties().tied,
+			net.armed(), net.now.Sub(memNow))
 	}
-	if got := net.nodes[0].served.Of(g, 1); got != 4 {
+	if got := net.nodes[0].Served().Of(g, 1); got != 4 {
 		t.Fatalf("node 0 served node 1 %d chunks, want 4", got)
 	}
 	if want := map[Kind]int{KindPayloadChunk: 8, KindWant: 4, KindHave: 5}; !maps.Equal(net.frames, want) {
@@ -2230,21 +2348,21 @@ func TestMemNetDeferred(t *testing.T) {
 	kept := func(when string, want ...bool) {
 		t.Helper()
 		for i, w := range want {
-			if got := n1.pending.Has(net.chunkID(chunks[i])); got != w {
+			if got := n1.Pending().Has(net.chunkID(chunks[i])); got != w {
 				t.Fatalf("%s: chunk %d kept %v, want %v", when, i, got, w)
 			}
 		}
-		if n := n1.pending.Len(); n != 3 || n1.pending.Of(0) != 3 {
-			t.Fatalf("%s: %d kept, %d of node 0; want 3, 3", when, n, n1.pending.Of(0))
+		if n := n1.Pending().Len(); n != 3 || n1.Pending().Of(0) != 3 {
+			t.Fatalf("%s: %d kept, %d of node 0; want 3, 3", when, n, n1.Pending().Of(0))
 		}
 	}
 	kept("after the first delivery", true, true, true, false)
 	for i := range uint32(4) {
-		if !n1.ties.Tied(0, g, i) {
+		if !n1.Ties().Tied(0, g, i) {
 			t.Fatalf("after the first delivery: node 1 not tied to node 0 for chunk %d", i)
 		}
 	}
-	if got := heldBy(n1.mine, g); len(got) != 0 || net.frames[KindWant] != 0 {
+	if got := heldBy(n1.Mine(), g); len(got) != 0 || net.frames[KindWant] != 0 {
 		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[KindWant])
 	}
 	net.send(0, 1, chunks[0])
@@ -2257,12 +2375,12 @@ func TestMemNetDeferred(t *testing.T) {
 	}
 	net.settle()
 	net.complete()
-	if n1.pending.Len() != 0 || len(n1.ties.tied) != 0 || len(net.timers) != 0 ||
+	if n1.Pending().Len() != 0 || len(n1.Ties().tied) != 0 || net.armed() != 0 ||
 		!net.now.Equal(memNow.Add(500*time.Millisecond)) {
 		t.Fatalf("kept %d, ties left %v, timers left %d, the clock %v after memNow; want none, none, none, 500ms",
-			n1.pending.Len(), n1.ties.tied, len(net.timers), net.now.Sub(memNow))
+			n1.Pending().Len(), n1.Ties().tied, net.armed(), net.now.Sub(memNow))
 	}
-	if got := net.nodes[0].served.Of(g, 1); got != 1 {
+	if got := net.nodes[0].Served().Of(g, 1); got != 1 {
 		t.Fatalf("node 0 served node 1 %d chunks, want 1", got)
 	}
 	if want := map[Kind]int{KindPayloadChunk: 7, KindWant: 1, KindHave: 5}; !maps.Equal(net.frames, want) {
@@ -2308,51 +2426,51 @@ func TestMemNetClose(t *testing.T) {
 	net.send(2, 0, Have{Group: net.group, Bits: b, Offer: true})
 	net.deliver()
 	n0, g := net.nodes[0], net.group
-	_, tried := n0.asks.Tried(g, 0, 1)
-	if !n0.offers.Offered(1, g, 0) || !n0.offers.Offered(2, g, 0) || !slices.Equal(n0.offers.List(g, 0), []int{1, 2}) ||
-		!tried || !n0.promises.Promised(1, g, 0) {
+	_, tried := n0.Asks().Tried(g, 0, 1)
+	if !n0.Offers().Offered(1, g, 0) || !n0.Offers().Offered(2, g, 0) || !slices.Equal(n0.Offers().List(g, 0), []int{1, 2}) ||
+		!tried || !n0.Promises().Promised(1, g, 0) {
 		t.Fatalf("before the close: node 0's offers %v, node 1 tried %v and promised %v; want both offers, listed 1 then 2, "+
-			"node 1 tried and promised", n0.offers, tried, n0.promises.Promised(1, g, 0))
+			"node 1 tried and promised", n0.Offers(), tried, n0.Promises().Promised(1, g, 0))
 	}
-	if n0.ihave.frames[1] != 1 || n0.ihave.asked[1] != 1 || n0.ihave.frames[2] != 1 {
+	if n0.IHave().frames[1] != 1 || n0.IHave().asked[1] != 1 || n0.IHave().frames[2] != 1 {
 		t.Fatalf("before the close: node 0's IHAVE frames %v and asks %v; want frames 1 from each, and 1 ask of node 1",
-			n0.ihave.frames, n0.ihave.asked)
+			n0.IHave().frames, n0.IHave().asked)
 	}
 	net.closeLink(0, 1)
 	if !slices.Equal(n0.links, []int{2}) || len(net.nodes[1].links) != 0 {
 		t.Fatalf("after the close: node 0's links %v, node 1's %v; want 2 alone, and none", n0.links, net.nodes[1].links)
 	}
-	_, tried = n0.asks.Tried(g, 0, 1)
-	if n0.offers.Offered(1, g, 0) || !n0.offers.Offered(2, g, 0) || !slices.Equal(n0.offers.List(g, 0), []int{2}) ||
-		tried || n0.promises.Promised(1, g, 0) {
+	_, tried = n0.Asks().Tried(g, 0, 1)
+	if n0.Offers().Offered(1, g, 0) || !n0.Offers().Offered(2, g, 0) || !slices.Equal(n0.Offers().List(g, 0), []int{2}) ||
+		tried || n0.Promises().Promised(1, g, 0) {
 		t.Fatalf("after the close: node 0's offers %v, node 1 tried %v and promised %v; want node 2's offer alone, "+
-			"listed, and node 1 neither tried nor promised", n0.offers, tried, n0.promises.Promised(1, g, 0))
+			"listed, and node 1 neither tried nor promised", n0.Offers(), tried, n0.Promises().Promised(1, g, 0))
 	}
-	if at, ok := n0.asks.at[chunkKey{g, 0}]; !ok || !at.Equal(memNow) {
+	if at, ok := n0.Asks().at[chunkKey{g, 0}]; !ok || !at.Equal(memNow) {
 		t.Fatalf("after the close: node 0 asked chunk 0 at %v (%v), want %v kept", at, ok, memNow)
 	}
-	if n0.ihave.frames[1] != 0 || n0.ihave.asked[1] != 0 || n0.ihave.frames[2] != 1 {
+	if n0.IHave().frames[1] != 0 || n0.IHave().asked[1] != 0 || n0.IHave().frames[2] != 1 {
 		t.Fatalf("after the close: node 0's IHAVE frames %v and asks %v; want node 1's gone and node 2's frame kept",
-			n0.ihave.frames, n0.ihave.asked)
+			n0.IHave().frames, n0.IHave().asked)
 	}
 	net.settle()
-	if s := n0.m.Lookup(g); s == nil || s.State != Complete || !n0.mine.Held(g, 0) {
-		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.mine, g))
+	if s := n0.Machine().Lookup(g); s == nil || s.State != Complete || !n0.Mine().Held(g, 0) {
+		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.Mine(), g))
 	}
-	if got := heldBy(net.nodes[1].mine, g); len(got) != 0 {
+	if got := heldBy(net.nodes[1].Mine(), g); len(got) != 0 {
 		t.Fatalf("node 1 holds %v, want nothing", got)
 	}
-	if a, b := net.nodes[2].served.Of(g, 0), net.nodes[1].served.Of(g, 0); a != 1 || b != 0 {
+	if a, b := net.nodes[2].Served().Of(g, 0), net.nodes[1].Served().Of(g, 0); a != 1 || b != 0 {
 		t.Fatalf("node 2 served node 0 %d times, node 1 served it %d; want 1, 0", a, b)
 	}
-	if n0.promises.Promised(1, g, 0) || n0.promises.Promised(2, g, 0) || !n0.offers.Empty() {
-		t.Fatalf("node 0 kept a promise or its offers %v after the chunk arrived", n0.offers)
+	if n0.Promises().Promised(1, g, 0) || n0.Promises().Promised(2, g, 0) || !n0.Offers().Empty() {
+		t.Fatalf("node 0 kept a promise or its offers %v after the chunk arrived", n0.Offers())
 	}
-	if n0.promises.Parked(1, g, net.now) || n0.promises.Parked(2, g, net.now) {
+	if n0.Promises().Parked(1, g, net.now) || n0.Promises().Parked(2, g, net.now) {
 		t.Fatalf("node 0 parked node 1 or node 2")
 	}
-	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || len(net.timers) != 0 {
-		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, len(net.timers), want)
+	if want := memNow.Add(memWindow + memRetrySlack + memPromise); !net.now.Equal(want) || net.armed() != 0 {
+		t.Fatalf("the clock at %v with %d timers left, want %v and none", net.now, net.armed(), want)
 	}
 	for _, nd := range net.nodes {
 		if len(nd.faults) != 0 {
@@ -2391,6 +2509,29 @@ func streamChunks(net *memNet, a, b int) []uint32 {
 		}
 		if c, ok := m.(Chunk); ok {
 			out = append(out, c.Index)
+		}
+	}
+}
+
+// TestMemTimerMarks checks the marks on sequences made up for it: a node's two timers at one instant
+// are marked only with a frame delivered between them, counted across another node's timer.
+func TestMemTimerMarks(t *testing.T) {
+	ms := time.Millisecond
+	for _, c := range []struct {
+		name  string
+		fired []memFired
+		want  []string
+	}{
+		{"nothing between", []memFired{{5 * ms, 0, "retry", 3}, {5 * ms, 0, "retry", 0}}, nil},
+		{"a frame between", []memFired{{5 * ms, 0, "retry", 0}, {5 * ms, 0, "promise", 2}},
+			[]string{"mark +5ms node=0 retry then promise, 2 frames between"}},
+		{"across another node", []memFired{{5 * ms, 0, "retry", 0}, {5 * ms, 1, "retry", 1}, {5 * ms, 0, "retry", 0}},
+			[]string{"mark +5ms node=0 retry then retry, 1 frames between"}},
+		{"different instants", []memFired{{5 * ms, 0, "retry", 0}, {6 * ms, 0, "retry", 4}}, nil},
+		{"a test's input", []memFired{{5 * ms, -1, "input", 0}, {5 * ms, -1, "input", 2}}, nil},
+	} {
+		if got := (&memNet{fired: c.fired}).marks(); !slices.Equal(got, c.want) {
+			t.Errorf("%s: marks %q, want %q", c.name, got, c.want)
 		}
 	}
 }
