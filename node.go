@@ -85,6 +85,10 @@ type Node[P cmp.Ordered] struct {
 	wireTopics  WireTopics
 	servePolicy ServePolicy
 	pullPolicy  RequestPolicy
+	// mesh is the host's mesh, nil where the node keeps the relations or none (mesh.go); subs is
+	// each peer's subscriptions the host committed, with their JOINs.
+	mesh Mesh[P]
+	subs map[P]map[Topic]Join
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
 	// released says whether on_holding, for the holding at hand, released an index (Release): it
@@ -153,6 +157,8 @@ const (
 	nrIgnored
 	nrThrottled
 	nrDelivered
+	nrSubscribed
+	nrRelationOpened
 	nrKept
 	nrTied
 	nrReleased
@@ -166,7 +172,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]bool{},
 		chunks: map[GroupID]map[uint32]Chunk{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
-		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8)}
+		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8), subs: map[P]map[Topic]Join{}}
 	if s, ok := host.(SeenCache); ok {
 		n.seen = s
 	}
@@ -183,6 +189,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.wireTopics, _ = host.(WireTopics)
 	n.servePolicy, _ = host.(ServePolicy)
 	n.pullPolicy, _ = host.(RequestPolicy)
+	n.mesh, _ = host.(Mesh[P])
 	return n
 }
 
@@ -247,6 +254,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
 		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
 	n.rel.Close(p)
+	delete(n.subs, p)
 	for k := range n.queued {
 		if k.p == p {
 			delete(n.queued, k)
@@ -468,7 +476,8 @@ type PublishResult struct{}
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
 // SourcePlan chooses, SourceR of them (R_NODE when zero). Without Paced its whole holding goes to
-// every link first; with it, each link's first chunk follows its lead.
+// every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
+// its lead.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
 	r := n.cfg.SourceR
@@ -509,7 +518,11 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		return
 	}
 	n.count(nrSourceHolding)
-	n.sendHolding(g, n.links)
+	to := n.links
+	if n.mesh != nil {
+		to = n.mesh.Scope(g)
+	}
+	n.sendHolding(g, to)
 	for _, s := range sends {
 		n.count(r)
 		n.push(s.Peer, chunks[s.Index])
@@ -726,9 +739,12 @@ func (n *Node[P]) push(p P, c Chunk) {
 
 // --- The node's state ---
 
-// scope is suppression_scope (§4.2): the links that may push g's family to the node. Without the
-// node's relations, every link may.
+// scope is suppression_scope (§4.2): the links that may push g's family to the node: the host's
+// on a host mesh. Without relations, every link may.
 func (n *Node[P]) scope(g GroupID) []P {
+	if n.mesh != nil {
+		return n.mesh.Scope(g)
+	}
 	if n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
 		return n.rel.InPushers(g.Type(), 0, 0)
 	}

@@ -120,16 +120,20 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 	e.n.sendHolding(g, to)
 }
 
-// Forward pushes c to the peers Forward chooses, among every link or, with the node's relations, its
-// out-pushees, and offers it to the rest, less what OfferBits drops. c joins the gossip's history.
+// Forward pushes c to the peers Forward chooses, among every link, the node's out-pushees with its
+// relations, or the host's pool on a host mesh, within each peer's interest, and offers it to the
+// rest, less what OfferBits drops. c joins the gossip's history.
 func (e nodeChunkEnv[P]) Forward(from P, c Chunk, _ []Projection) {
 	n := e.n
 	pushers, rule := n.links, nrForward
-	if n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
+	switch {
+	case n.mesh != nil:
+		pushers = n.pool(c.Group, c.Index, false, nil)
+	case n.cfg.Relations: // the payload's one family and, at M = 1, its one colour
 		pushers, rule = n.rel.OutPushees(c.Group.Type(), 0, 0), nrForwardRel
 	}
 	push, offer := Forward(n.peers, n.pushed, c.Group, c.Index, from, pushers, n.cfg.RNode,
-		func(P) bool { return true }, n.draws.PushChoice(c.Group, c.Index))
+		func(p P) bool { return n.wantsPush(p, c.Group, c.Index) }, n.draws.PushChoice(c.Group, c.Index))
 	for _, p := range push {
 		n.count(rule)
 		n.push(p, c)
@@ -272,7 +276,7 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	if o == nil {
 		return
 	}
-	offer, newly := o.Ack(i, n.links)
+	offer, newly := o.Ack(i, n.pool(g, i, true, n.links))
 	if !newly {
 		return
 	}
@@ -376,12 +380,16 @@ func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
 // nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible
 // links are those outside the node's relations: with them, those that push the payload's one family
 // neither to it nor from it; without them, every link of a node that doesn't forward and none of one
-// that does, which pushes to each. Every group is gossiped (the payload's ANNOUNCE_EXTRA is SAMPLE),
-// every link's interest is ALL, and every offer is sent.
+// that does, which pushes to each; on a host mesh, those the host's Eligible names. Every group is
+// gossiped (the payload's ANNOUNCE_EXTRA is SAMPLE), every link's interest is ALL, and every offer is
+// sent.
 type nodeGossipEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeGossipEnv[P]) Eligible() []P {
 	n := e.n
+	if n.mesh != nil {
+		return n.mesh.Eligible(TypePayload)
+	}
 	var related []P
 	switch {
 	case n.cfg.Relations: // the payload's one family and, at M = 1, its one colour
@@ -452,14 +460,18 @@ func (e nodeRelEnv[P]) Announce(p P, t TypeID, _ FamilyID, _ Colour) {
 }
 
 // nodeSourceEnv is the source's SourceEnv for the group it publishes: its pool is every link, or
-// with the node's relations its out-pushees, or every link when it has none; every link's interest is
-// ALL, its choice the node's draws', and a push noted is recorded as pushed.
+// with the node's relations its out-pushees, or every link when it has none, or on a host mesh the
+// host's source pool; a peer's interest is the node's (interest), its choice the node's draws', and
+// a push noted is recorded as pushed.
 type nodeSourceEnv[P cmp.Ordered] struct {
 	n *Node[P]
 	g GroupID
 }
 
-func (e nodeSourceEnv[P]) Pool(uint32) []P {
+func (e nodeSourceEnv[P]) Pool(i uint32) []P {
+	if e.n.mesh != nil {
+		return e.n.pool(e.g, i, true, nil)
+	}
 	if e.n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
 		if out := e.n.rel.OutPushees(e.g.Type(), 0, 0); len(out) > 0 {
 			return out
@@ -467,7 +479,7 @@ func (e nodeSourceEnv[P]) Pool(uint32) []P {
 	}
 	return e.n.links
 }
-func (e nodeSourceEnv[P]) Interest(P) *Bits              { return nil }
+func (e nodeSourceEnv[P]) Interest(p P) *Bits            { return e.n.interest(p, e.g) }
 func (e nodeSourceEnv[P]) Choice(i uint32) PushChoice[P] { return e.n.draws.PushChoice(e.g, i) }
 func (e nodeSourceEnv[P]) NotePush(p P, i uint32) {
 	en, _ := e.n.pushed.Entry(p, e.g)
