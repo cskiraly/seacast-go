@@ -446,18 +446,28 @@ func (e nodeRelEnv[P]) Covers(_ P, _ TypeID, j Join, _ FamilyID) bool {
 func (e nodeRelEnv[P]) FastUplink() bool         { return false }
 func (e nodeRelEnv[P]) Sample(ps []P, k int) []P { return e.n.draws.RelationSample(ps, k) }
 
-// Announce is join_push's announcement: the node's holding of each group of t it holds, to p, in the
-// groups' order.
+// Announce is join_push's announcement (seacast-lite.md §5.4's on_mesh_join): for each group of t
+// the node stores, in the groups' order, an offer to p of the chunks it stores, less what p holds,
+// was pushed or doesn't want (announce). Nothing of a group that expired or was dropped goes, and no
+// empty offer.
 func (e nodeRelEnv[P]) Announce(p P, t TypeID, _ FamilyID, _ Colour) {
+	n := e.n
 	var gs []GroupID
-	for g := range e.n.mine {
-		if g.Type() == t {
-			gs = append(gs, g)
+	for g := range n.mine {
+		if g.Type() != t || n.expired[g] {
+			continue
 		}
+		if grp := n.m.Lookup(g); grp != nil && grp.State == Invalid {
+			continue
+		}
+		gs = append(gs, g)
 	}
 	slices.Sort(gs)
 	for _, g := range gs {
-		e.n.send(p, e.n.holding(g), 0)
+		if b := OfferBits(n.peers, n.pushed, p, g, n.mine[g].Bits, n.interest(p, g)); len(b) > 0 {
+			n.count(nrJoinPush)
+			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+		}
 	}
 }
 

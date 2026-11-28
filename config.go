@@ -18,6 +18,9 @@ type Config struct {
 	// it opens, grafts and prunes at each upkeep, and pushes to its out-pushees. Without them, every
 	// link counts as joined to the payload and as a relation both ways, as on a host's mesh.
 	Relations bool
+	// JoinPush: on a host mesh, each relation the host's mesh opens (a GRAFT a frame carries that the
+	// mesh committed, or RelationOpened) runs join_push, as the node's own relations always do.
+	JoinPush bool
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
 	RelationParams RelationParams
 	ForkDigest     [4]byte

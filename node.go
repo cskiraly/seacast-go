@@ -159,6 +159,7 @@ const (
 	nrDelivered
 	nrSubscribed
 	nrRelationOpened
+	nrJoinPush
 	nrKept
 	nrTied
 	nrReleased

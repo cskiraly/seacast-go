@@ -41,9 +41,10 @@ type Subscription struct {
 	Join  Join
 }
 
-// RelationKey names a relation: a topic, with its family and colour.
+// RelationKey names a relation: a topic and its type, with the family and colour.
 type RelationKey struct {
 	Topic  Topic
+	Type   TypeID
 	Family FamilyID
 	Colour Colour
 }
@@ -79,13 +80,25 @@ func (n *Node[P]) Subscribed(now time.Time, l Link, sub Subscription) {
 
 // RelationOpened is a relation the host's mesh opened with l's peer outside an incoming frame. The
 // node keeps no relation of its own on a host mesh: Mesh answers who is related, so the open
-// changes nothing the node records.
-func (n *Node[P]) RelationOpened(now time.Time, l Link, _ RelationKey, _ OpenCause) {
+// changes nothing the node records. With JoinPush, the peer is announced what the node stores of
+// the relation's type (join_push).
+func (n *Node[P]) RelationOpened(now time.Time, l Link, rel RelationKey, _ OpenCause) {
 	n.now = now
-	if _, ok := n.endPeer[l.end]; !ok {
+	p, ok := n.endPeer[l.end]
+	if !ok {
 		return
 	}
 	n.count(nrRelationOpened)
+	n.meshJoinPush(p, rel.Type)
+}
+
+// meshJoinPush is join_push at a relation the host's mesh opened with p for type t: with JoinPush,
+// what the node stores of t is announced to p. On gossipsub's wires a relation has one family and
+// one colour.
+func (n *Node[P]) meshJoinPush(p P, t TypeID) {
+	if n.cfg.JoinPush {
+		nodeRelEnv[P]{n}.Announce(p, t, 0, 0)
+	}
 }
 
 // interest is interest_of_peer(p, g) for the node's pushes (nil: all of it). Without a host mesh

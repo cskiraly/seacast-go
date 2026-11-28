@@ -168,8 +168,9 @@ func (fr *IncomingFrame[P]) chunk(c Chunk) {
 }
 
 // Relations is the frame's GRAFTs and PRUNEs (§4's on_frame): every GRAFT, then every PRUNE, in the
-// order given. One the host's mesh committed changes nothing the node records. Otherwise each acts
-// on a joined link (§4.1's joined, which counts our JOIN only once the writer queued it).
+// order given. One the host's mesh committed changes nothing the node records; a GRAFT of it runs
+// join_push with JoinPush (RelationOpened). Otherwise each acts on a joined link (§4.1's joined,
+// which counts our JOIN only once the writer queued it).
 func (fr *IncomingFrame[P]) Relations(changes []RelationChange) {
 	fr.check()
 	if !fr.live {
@@ -190,6 +191,9 @@ func (fr *IncomingFrame[P]) Relations(changes []RelationChange) {
 func (fr *IncomingFrame[P]) relation(rc RelationChange) {
 	n, p := fr.n, fr.p
 	if rc.Committed {
+		if gr, ok := rc.Message.(Graft); ok {
+			n.meshJoinPush(p, gr.ObjectType)
+		}
 		return
 	}
 	switch m := rc.Message.(type) {
