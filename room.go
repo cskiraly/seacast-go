@@ -41,6 +41,14 @@ type Room interface {
 	Close(q QueueRef)
 }
 
+// ForgettingRoom is a room that keeps its own copy of what each peer holds, as a room that releases on
+// newly held indices only does: Forget drops q's copy of g when the node forgets the peer's holding
+// of g, so that a later holding names its indices anew.
+type ForgettingRoom interface {
+	Room
+	Forget(q QueueRef, g GroupID)
+}
+
 // TimedRoom is a room whose timeouts run on the driver's clock: Tick runs the timeouts due by now,
 // and Deadline is the earliest still live.
 type TimedRoom interface {

@@ -353,6 +353,27 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 	}
 }
 
+// forgetPeerHas drops the writer's record of the peer at end's holding of g, and the room's copy of
+// it, when the node's record of it ages out. The node's goroutine calls it.
+func (w *Writer) forgetPeerHas(end End, g GroupID) {
+	w.mu.Lock()
+	if m := w.peerHas[end]; m != nil {
+		delete(m, g)
+	}
+	we := w.ends[end]
+	w.mu.Unlock()
+	fr, ok := w.room.(ForgettingRoom)
+	if we == nil || !ok {
+		return
+	}
+	we.mu.Lock()
+	ref, attached := we.ref, we.q != nil
+	we.mu.Unlock()
+	if attached {
+		fr.Forget(ref, g)
+	}
+}
+
 // markProbed records that g has a probe mark at some end.
 func (w *Writer) markProbed(g GroupID) {
 	w.mu.Lock()

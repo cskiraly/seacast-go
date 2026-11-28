@@ -164,6 +164,9 @@ func (fr *IncomingFrame[P]) Chunks(cs []Chunk) {
 func (fr *IncomingFrame[P]) chunk(c Chunk) {
 	n := fr.n
 	n.count(nrAccept)
+	if !n.expired[c.Group] {
+		n.refreshHolding(c.Group) // a copy of g seen (HoldTTL)
+	}
 	OnChunk(nodeChunkEnv[P]{n}, n.asks, fr.p, c, n.host.ChunkID(c))
 }
 

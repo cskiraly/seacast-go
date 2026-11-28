@@ -439,7 +439,7 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 		n.noteQueued(p, ctl[1:], rec)
 	}
 	for k, c := range answers {
-		e, _ := n.pushed.Entry(p, c.Group)
+		e := n.pushRecord(p, c.Group)
 		e.Bits.Set(c.Index)
 		it := EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited}
 		if k == 0 && len(held) > 0 {
@@ -467,7 +467,7 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, ex
 		items = append(items, EntryItem{ID: n.item(), Wire: w, Marks: MarkData})
 	}
 	for _, c := range answers {
-		e, _ := n.pushed.Entry(p, c.Group)
+		e := n.pushRecord(p, c.Group)
 		e.Bits.Set(c.Index)
 		items = append(items, EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited})
 	}
@@ -938,7 +938,7 @@ func (n *Node[P]) sendHolding(g GroupID, to []P) {
 func (n *Node[P]) push(p P, c Chunk) bool {
 	pr, cells := n.projector(c)
 	if !cells {
-		e, _ := n.pushed.Entry(p, c.Group)
+		e := n.pushRecord(p, c.Group)
 		e.Bits.Set(c.Index)
 		rec := n.send(p, c, MarkPush|MarkOweOffer)
 		if rec.Fate == Discarded || rec.Recovery == RecoverUnpushed || rec.Recovery == RecoverOwedOffer {
@@ -948,7 +948,7 @@ func (n *Node[P]) push(p P, c Chunk) bool {
 	}
 	xs := pr.Project(c) // note_push under every group c fills (R4)
 	for _, x := range xs {
-		e, _ := n.pushed.Entry(p, x.Group)
+		e := n.pushRecord(p, x.Group)
 		e.Bits.Set(x.Index)
 	}
 	rec := n.send(p, c, MarkPush|MarkOweOffer)
@@ -961,13 +961,13 @@ func (n *Node[P]) push(p P, c Chunk) bool {
 func (n *Node[P]) notePush(p P, c Chunk) []Projection {
 	pr, cells := n.projector(c)
 	if !cells {
-		e, _ := n.pushed.Entry(p, c.Group)
+		e := n.pushRecord(p, c.Group)
 		e.Bits.Set(c.Index)
 		return nil
 	}
 	xs := pr.Project(c)
 	for _, x := range xs {
-		e, _ := n.pushed.Entry(p, x.Group)
+		e := n.pushRecord(p, x.Group)
 		e.Bits.Set(x.Index)
 	}
 	return xs
@@ -1076,6 +1076,7 @@ func (n *Node[P]) claim(g GroupID, i uint32) bool {
 		e = &Holding{}
 		n.mine[g] = e
 	}
+	e.TTL = n.cfg.HoldTTL
 	if e.Bits.Has(i) {
 		return false
 	}
@@ -1271,7 +1272,7 @@ func (n *Node[P]) remember(c Chunk) {
 
 // armBeat arms the node's next heartbeat if it isn't armed, at the next whole multiple of Heartbeat.
 func (n *Node[P]) armBeat() {
-	if !n.beat {
+	if !n.beat && !n.cfg.HostHeartbeat {
 		n.beat = true
 		hb := n.cfg.Heartbeat
 		n.after(TimerHeartbeat, hb-time.Duration(n.now.UnixNano())%hb, n.heartbeat)

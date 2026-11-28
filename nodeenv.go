@@ -621,6 +621,6 @@ func (e nodeSourceEnv[P]) Pool(i uint32) []P {
 func (e nodeSourceEnv[P]) Interest(p P) *Bits            { return e.n.interest(p, e.g) }
 func (e nodeSourceEnv[P]) Choice(i uint32) PushChoice[P] { return e.n.draws.PushChoice(e.g, i) }
 func (e nodeSourceEnv[P]) NotePush(p P, i uint32) {
-	en, _ := e.n.pushed.Entry(p, e.g)
+	en := e.n.pushRecord(p, e.g)
 	en.Bits.Set(i)
 }

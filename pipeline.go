@@ -111,6 +111,7 @@ func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 		n.count(nrExpiredDropped)
 		return AdmitDrop
 	}
+	n.refreshHolding(c.Group) // a copy of g seen (HoldTTL)
 	tied := n.ties.Tied(p, c.Group, c.Index)
 	if n.pending.Has(id) {
 		nodeChunkEnv[P]{n}.Tie(p, c) // another copy of one that waits: its sender too

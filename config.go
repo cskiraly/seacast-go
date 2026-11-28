@@ -57,6 +57,14 @@ type Config struct {
 	PendingPerPeer int
 	// HaveTTL is a holding's lifetime in heartbeats (HAVE_TTL).
 	HaveTTL int
+	// HostHeartbeat: the host runs the node's heartbeat a phase at a time, within its own heartbeat
+	// and at its own pace ticks (Heartbeat), and the node arms none of its own.
+	HostHeartbeat bool
+	// HoldTTL is the node's holding's lifetime in heartbeats, renewed by each copy of the group the
+	// node sees; at its end the group expires. PushTTL is a push record's lifetime in heartbeats,
+	// renewed by each push. Zero leaves them unaged. A host that runs the heartbeat ages them, and
+	// the peers' holdings by HaveTTL, at BeatAge.
+	HoldTTL, PushTTL int
 	// Retransmissions is GOSSIP_RETRANSMISSION: a chunk is answered to a peer that many times at
 	// most, counted per ask that finds a copy, in the host's message cache or the store; 0 bounds
 	// nothing.
