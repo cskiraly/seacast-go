@@ -68,8 +68,8 @@ type Config struct {
 
 // Host is the binding's side of a node: where its notifications go, and a chunk's id. Its methods
 // run on the node's goroutine, answer at once and never call back into the node. A host may also
-// implement the optional authorities below (SeenCache, ChunkStore, Draws, Timers); NewNode selects
-// them once.
+// implement the optional authorities below (SeenCache, ChunkStore, Draws); NewNode selects them
+// once. The node keeps its timers itself: the host's driver calls Tick at Deadline.
 type Host interface {
 	Event(e NodeEvent)
 	// ChunkID is c's id: the seen cache's key, and the deferred store's.
@@ -171,13 +171,6 @@ const (
 	TimerPace       TimerKind = "pace"
 	TimerGroup      TimerKind = "group"
 )
-
-// Timers is the authority a node's timers run on while the node keeps no deadline of its own: fire
-// runs on the node's goroutine d after the call, with the host's time then. A host whose node arms
-// timers implements it; a node that arms one without it panics.
-type Timers interface {
-	After(kind TimerKind, d time.Duration, fire func(now time.Time))
-}
 
 // randDraws is the node's draws without a Draws authority.
 type randDraws[P cmp.Ordered] struct{}

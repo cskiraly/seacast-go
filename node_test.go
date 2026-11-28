@@ -16,17 +16,17 @@ import (
 // nodeRig is one node, linked to named peers, with a queue of its own for each. It is the node's
 // host, its timers and its draws; the writer's entries stay queued until the test pops them.
 type nodeRig struct {
-	t       *testing.T
-	now     time.Time
-	n       *Node[string]
-	refs    map[string]QueueRef
-	events  []NodeEvent
+	t      *testing.T
+	now    time.Time
+	n      *Node[string]
+	refs   map[string]QueueRef
+	events []NodeEvent
+	// timers is the kind of each timer the node armed, in the order armed.
 	timers  []TimerKind
 	reports []memReport
 	count   int
-	// armed is the timers not yet run (advance); stockAsks counts the host's asks in the write
-	// reports the node was given, whose promises are the host's.
-	armed     []rigTimer
+	// stockAsks counts the host's asks in the write reports the node was given, whose promises are
+	// the host's.
 	stockAsks int
 	// gateShut closes every group's gate: level 1 defers each chunk. threshold, when set, is the
 	// groups' threshold below their count.
@@ -38,13 +38,6 @@ type nodeRig struct {
 	cells bool
 	// decode, when set, is the cell types' level 2 (rigDecodeType): they decode at K.
 	decode func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool)
-}
-
-// rigTimer is a timer the node armed: its kind, when it is due and what it runs.
-type rigTimer struct {
-	kind TimerKind
-	due  time.Time
-	fire func(time.Time)
 }
 
 func newNodeRig(t *testing.T, cfg Config, queue func() Queue, peers ...string) *nodeRig {
@@ -72,6 +65,7 @@ func newNodeRigRoom(t *testing.T, cfg Config, host func(r *nodeRig) Host, room R
 		h = host(r)
 	}
 	r.n = NewNode[string](cfg, h, w, rigReg{r})
+	r.n.hooks.armed = func(kind TimerKind, _ time.Time) { r.timers = append(r.timers, kind) }
 	for _, p := range peers {
 		r.refs[p] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, p, ConnUnknown, nil).End(), queue())
 	}
@@ -86,31 +80,20 @@ func (r *nodeRig) ChunkID(c Chunk) string {
 	}
 	return id
 }
-func (r *nodeRig) After(kind TimerKind, d time.Duration, fire func(time.Time)) {
-	r.timers = append(r.timers, kind)
-	r.armed = append(r.armed, rigTimer{kind, r.now.Add(d), fire})
-}
 
 // advance moves the rig's clock d on, running each timer due by then at its due time, in the order
 // due and, at one instant, in the order armed. The writer's reports wait for the test.
 func (r *nodeRig) advance(d time.Duration) {
 	until := r.now.Add(d)
 	for {
-		k := -1
-		for j, tm := range r.armed {
-			if !tm.due.After(until) && (k < 0 || tm.due.Before(r.armed[k].due)) {
-				k = j
-			}
-		}
-		if k < 0 {
+		due, ok := r.n.Deadline()
+		if !ok || due.After(until) {
 			break
 		}
-		tm := r.armed[k]
-		r.armed = slices.Delete(r.armed, k, k+1)
-		if tm.due.After(r.now) {
-			r.now = tm.due
+		if due.After(r.now) {
+			r.now = due
 		}
-		tm.fire(r.now)
+		r.n.Tick(r.now)
 	}
 	r.now = until
 }

@@ -80,7 +80,8 @@ type Node[P cmp.Ordered] struct {
 	// rebuilt is the indices of each group the node holds from its own decode, not from the network.
 	rebuilt map[GroupID]*Bits
 	draws   Draws[P]
-	timers  Timers
+	// timers is the node's own timers, due from Deadline and run by Tick.
+	timers timerHeap
 	// cache, wireTopics, servePolicy and pullPolicy are the host's authorities on answers and asks,
 	// nil where it has none (frame.go).
 	cache       MessageCache
@@ -123,6 +124,8 @@ type Node[P cmp.Ordered] struct {
 type nodeHooks[P cmp.Ordered] struct {
 	rule func(r nodeRule)
 	sent func(p P, asks []AskItem)
+	// armed and fired see each timer the node arms, and each it runs, with its kind and due time.
+	armed, fired func(kind TimerKind, due time.Time)
 }
 
 // nodeRule names a rule the node applies, for a test's count.
@@ -189,9 +192,6 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	}
 	if d, ok := host.(Draws[P]); ok {
 		n.draws = d
-	}
-	if t, ok := host.(Timers); ok {
-		n.timers = t
 	}
 	n.cache, _ = host.(MessageCache)
 	n.wireTopics, _ = host.(WireTopics)
@@ -976,15 +976,37 @@ func (n *Node[P]) count(r nodeRule) {
 
 // --- The node's timers ---
 
-// after arms f, of kind, d from now, on the host's Timers.
+// after arms f, of kind, d from now: it runs at the first Tick at or after then.
 func (n *Node[P]) after(kind TimerKind, d time.Duration, f func()) {
-	if n.timers == nil {
-		panic("seacast: a node armed a timer, and its host has no Timers")
+	due := n.now.Add(d)
+	n.timers.push(nodeTimer{due: due, kind: kind, f: f})
+	if n.hooks.armed != nil {
+		n.hooks.armed(kind, due)
 	}
-	n.timers.After(kind, d, func(now time.Time) {
+}
+
+// Deadline is when the node's earliest timer is due: the driver calls Tick then, or at once when it
+// has passed. False: the node has no timer armed. It changes only during the node's own calls, so a
+// driver reads it again after each.
+func (n *Node[P]) Deadline() (time.Time, bool) {
+	if len(n.timers.ts) == 0 {
+		return time.Time{}, false
+	}
+	return n.timers.ts[0].due, true
+}
+
+// Tick runs the node's timers due by now, in the order due and, at one instant, in the order armed.
+// A timer one of them arms that is due by now runs in the same Tick.
+func (n *Node[P]) Tick(now time.Time) {
+	for len(n.timers.ts) > 0 && !n.timers.ts[0].due.After(now) {
+		t := n.timers.pop()
 		n.now = now
-		f()
-	})
+		if n.hooks.fired != nil {
+			n.hooks.fired(t.kind, t.due)
+		}
+		t.f()
+	}
+	n.now = now
 }
 
 // promiseDue is a promise's timer: Due parks p for g if the promise opened at at is still open.

@@ -69,6 +69,8 @@ type memNode struct {
 	id      int
 	forward bool
 	asked   map[GroupID]*Bits // every index the node asked, by either rule, for the tests
+	// own is the record of the timers the node armed itself and has not run (armedOwn).
+	own []memTimer
 	// gateClosed, with the net's gate, says the group's gate is closed.
 	gateClosed bool
 	net        *memNet
@@ -184,15 +186,6 @@ func (n *memNode) Event(e NodeEvent) {
 
 // ChunkID is c's id (ChunkID); every chunk a test here sends has one.
 func (n *memNode) ChunkID(c Chunk) string { return n.net.chunkID(c) }
-
-// After arms the node's timer of kind for d from now: it runs on the net's clock.
-func (n *memNode) After(kind TimerKind, d time.Duration, fire func(time.Time)) {
-	n.after(string(kind), d, func() {
-		n.node()
-		fire(n.net.now)
-		n.written()
-	})
-}
 
 // PushChoice is the binding's choose_push: the peer's index as the tie-break, a draw that always
 // takes the first place left, and no guard.
@@ -334,8 +327,12 @@ type memNet struct {
 	// (Limits.PendingPerPeer); 0 keeps none.
 	pendingPerPeer int
 	// now is the binding's clock: memNow until a timer fires.
-	now    time.Time
-	timers []memTimer // armed and not yet run, in the order armed
+	now time.Time
+	// timers is the net's own timers, armed and not yet run, in the order armed: a test's inputs and
+	// the gates. A node keeps its own; seq numbers every timer armed, the net's and the nodes', so
+	// that at one instant the driver runs them in the order armed.
+	timers []memTimer
+	seq    uint64
 	// fired is the timers run, in order, and delivered the frames delivered since the last one.
 	fired     []memFired
 	delivered int
@@ -364,7 +361,8 @@ func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 		w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock,
 			func(e End, r Report) { nd.reports = append(nd.reports, memReport{e, r}) }, WriterConfig{})
 		nd.Node = NewNode[int](net.config(nd), nd, w, memReg{nd})
-		nd.hooks = nodeHooks[int]{rule: func(r nodeRule) { net.rule(memRules[r]) }, sent: nd.sent}
+		nd.hooks = nodeHooks[int]{rule: func(r nodeRule) { net.rule(memRules[r]) }, sent: nd.sent,
+			armed: nd.armedOwn, fired: nd.firedOwn}
 		net.nodes = append(net.nodes, nd)
 	}
 	for _, l := range links {
@@ -514,23 +512,57 @@ var (
 	memPaceTick   = memHeartbeat / 16
 )
 
-// memTimer is a duty armed for a later instant: a node's own (node its id, what its kind), or a
-// test's input (node -1).
+// memTimer is a duty armed for a later instant: the net's for a node (node its id, what its kind),
+// or a test's input (node -1), with f to run; or the record of a timer a node armed itself, with no
+// f, which the node runs at its Tick.
 type memTimer struct {
 	at   time.Time
 	node int
 	what string
 	f    func()
+	seq  uint64
 }
 
 // after arms f for d from now, as a test's input.
 func (net *memNet) after(d time.Duration, f func()) {
-	net.timers = append(net.timers, memTimer{net.now.Add(d), -1, "input", f})
+	net.seq++
+	net.timers = append(net.timers, memTimer{net.now.Add(d), -1, "input", f, net.seq})
 }
 
-// after arms the node's own duty f, of kind what, for d from now.
+// after arms the net's duty f at the node, of kind what, for d from now.
 func (n *memNode) after(what string, d time.Duration, f func()) {
-	n.net.timers = append(n.net.timers, memTimer{n.net.now.Add(d), n.id, what, f})
+	n.net.seq++
+	n.net.timers = append(n.net.timers, memTimer{n.net.now.Add(d), n.id, what, f, n.net.seq})
+}
+
+// armedOwn records a timer the node armed itself, due at due.
+func (n *memNode) armedOwn(kind TimerKind, due time.Time) {
+	n.net.seq++
+	n.own = append(n.own, memTimer{due, n.id, string(kind), nil, n.net.seq})
+}
+
+// firedOwn is the node's Tick running its earliest timer: its record goes, and the run is noted.
+func (n *memNode) firedOwn(kind TimerKind, due time.Time) {
+	k := earliest(n.own)
+	if k < 0 || n.own[k].what != string(kind) || !n.own[k].at.Equal(due) {
+		n.net.t.Fatalf("node %d ran a %s timer due %v, not the earliest it armed", n.id, kind, due.Sub(memNow))
+	}
+	n.own = slices.Delete(n.own, k, k+1)
+	net := n.net
+	net.fired = append(net.fired, memFired{due.Sub(memNow), n.id, string(kind), net.delivered})
+	net.delivered = 0
+}
+
+// earliest is the index of the timer of ts due first, the first armed of those due at one instant;
+// -1 for none.
+func earliest(ts []memTimer) int {
+	k := -1
+	for j, tm := range ts {
+		if k < 0 || tm.at.Before(ts[k].at) || tm.at.Equal(ts[k].at) && tm.seq < ts[k].seq {
+			k = j
+		}
+	}
+	return k
 }
 
 // memFired is one timer the old driver ran, in order: delivered is the frames delivered since the
@@ -571,24 +603,55 @@ var (
 // memGossipWindows is how many heartbeats' chunks the history keeps: stock gossipsub's 3.
 const memGossipWindows = 3
 
-// armed is the number of timers armed and not yet run.
-func (net *memNet) armed() int { return len(net.timers) }
-
-// fire moves the clock to the earliest timer, the first armed of those due at the same instant,
-// and runs it. It says whether one ran.
-func (net *memNet) fire() bool {
-	if len(net.timers) == 0 {
-		return false
+// armed is the number of timers armed and not yet run, the net's and the nodes'.
+func (net *memNet) armed() int {
+	k := len(net.timers)
+	for _, nd := range net.nodes {
+		k += len(nd.own)
 	}
-	k := 0
-	for j, tm := range net.timers {
-		if tm.at.Before(net.timers[k].at) {
-			k = j
+	return k
+}
+
+// fire moves the clock to the earliest deadline and runs what is due then: a writer's room
+// timeouts (its Tick), when due before every timer; else the earliest timer, the first armed of
+// those due at the same instant: the net's own, or the node's, whose Tick runs every timer of that
+// node due then. The old driver ran one timer at a time, and no instant of the 19 tests has one
+// node's two timers with a frame delivered between them, so the counts stay. It says whether
+// anything ran.
+func (net *memNet) fire() bool {
+	var first *memTimer
+	var owner *memNode
+	nk := earliest(net.timers)
+	if nk >= 0 {
+		first = &net.timers[nk]
+	}
+	for _, nd := range net.nodes {
+		if k := earliest(nd.own); k >= 0 {
+			tm := &nd.own[k]
+			if first == nil || tm.at.Before(first.at) || tm.at.Equal(first.at) && tm.seq < first.seq {
+				first, owner = tm, nd
+			}
 		}
 	}
-	tm := net.timers[k]
-	net.timers = slices.Delete(net.timers, k, k+1)
-	net.now = tm.at
+	for _, nd := range net.nodes { // a writer's room timeout due before every timer: its window's
+		if at, ok := nd.w.Deadline(); ok && (first == nil || at.Before(first.at)) {
+			net.now = at
+			nd.w.Tick(at)
+			nd.written()
+			return true
+		}
+	}
+	if first == nil {
+		return false
+	}
+	net.now = first.at
+	if owner != nil {
+		owner.node().Tick(net.now)
+		owner.written()
+		return true
+	}
+	tm := *first
+	net.timers = slices.Delete(net.timers, nk, nk+1)
 	net.fired = append(net.fired, memFired{tm.at.Sub(memNow), tm.node, tm.what, net.delivered})
 	net.delivered = 0
 	tm.f()
