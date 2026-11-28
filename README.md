@@ -37,6 +37,29 @@ import "github.com/cskiraly/seacast-go"
 The package needs Go 1.26. Outside the standard library it imports only `github.com/golang/snappy`, and its tests
 also import `github.com/multiformats/go-varint`.
 
+## The node
+
+v0.1.0 released the protocol's rules as functions that a binding calls with its own state. Since then the package
+has grown a node that runs those rules itself. It is not released yet; v0.2.0 is to be the first release with it.
+
+- **`Node`** (`NewNode`) holds the protocol's state for one node and applies its rules. It does no I/O: the
+  binding calls it, from one goroutine, with what happened and when. Links come and go (`LinkUp`,
+  `AttachQueue`, `LinkDown`), frames arrive (`Frame`, or `Begin` for a binding that hands over a frame's parts
+  one by one), the application publishes (`Publish`), and the host's own validation reports back (`Admit`,
+  `Validated`, `Delivered`). The node keeps its timers itself: the binding calls `Tick` at `Deadline`.
+- **`Writer`** (`NewWriter`) is the node's outgoing side. It keeps one queue per link, applies the protocol's
+  filter at the write (a chunk the peer holds is not sent, a settled probe is not written), shares the room the
+  writes take, and reports each write's outcome, which the binding hands back to the node (`Written`). The
+  binding's writer goroutines take batches from it (`Poll` or `Dispatch`, then `Finalize` and `Done`).
+- **`Host`** is the binding's side: where the node's events go (`Event`), and a chunk's id (`ChunkID`). A host
+  may also provide its own seen cache, chunk store and random draws, which replace the node's defaults. With a
+  `Validator` it runs level 1 off the node's goroutine (the verdicts come back through `Verified`), and with a
+  `DecodeWorker` it runs the decode there (the results come back through `Decoded`). The host's methods answer
+  at once and never call back into the node.
+
+Every name v0.1.0 exports is still there with the same signature, and its interfaces have the same methods. What
+the node needed came as new names and new struct fields.
+
 ## Status
 
 This is research code. Until v1.0.0, any release may change the API.
