@@ -423,8 +423,13 @@ func (w *Writer) probeWrittenAt(end End, g GroupID, i uint32) (time.Time, bool) 
 }
 
 // exemptAnswer records that our answer of index i of g to end's peer answers its probe: the answer
-// passes the cancel of a chunk the peer holds, once, and the pop of a solicited copy spends it.
+// passes the cancel of a chunk the peer holds, once, and the pop of a solicited copy spends it. g is
+// the answer's own group, which can have expired while the group asked is live (a cell's twin): its
+// marks went at its expiry (forgetProbes), and none is made again.
 func (w *Writer) exemptAnswer(end End, g GroupID, i uint32) {
+	if !w.live(g) {
+		return
+	}
 	w.markProbed(g)
 	if we := w.endOfEnd(end); we != nil {
 		we.mu.Lock()

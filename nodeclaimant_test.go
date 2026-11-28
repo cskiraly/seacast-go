@@ -218,3 +218,20 @@ func TestNodeClaimantFrameProbe(t *testing.T) {
 			pr.faults(end, FaultAskedClaimed), pr.rules[nrProbeServed])
 	}
 }
+
+// TestNodeClaimantExpiredTwin: on a row of cells, c's column-form copy of column 7's index 0 fills
+// row 0 at 7, where the store keeps it in its column form. Column 7 expires. a's probe of row 0's
+// index 7 is answered with that copy: the writer keeps no exemption mark for the expired column.
+func TestNodeClaimantExpiredTwin(t *testing.T) {
+	pr := newCellProbeRig(t)
+	col7 := NewGroupID(TypeColumn, [32]byte{3}, 7)
+	pr.frame("c", rigCell(col7, 0))
+	pr.writes("a")
+	pr.n.Expire(pr.now, col7)
+	pr.frame("a", Want{Group: pr.g, Bits: holdBits(7), Probe: true})
+	we := pr.n.w.endOfEnd(pr.n.ends["a"])
+	if pr.rules[nrProbeServed] != 1 || we.exempt.has(col7, 0) || pr.n.w.probed[col7] {
+		t.Errorf("a's probe of 7: served %d, the expired column's exemption %v, marked probed %v; want 1, none, no",
+			pr.rules[nrProbeServed], we.exempt.has(col7, 0), pr.n.w.probed[col7])
+	}
+}
