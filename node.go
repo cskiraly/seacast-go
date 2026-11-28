@@ -554,8 +554,8 @@ func (n *Node[P]) armRetries(asks []AskItem) {
 		if a.Ask.Stock {
 			continue
 		}
-		g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
-		n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retry(g, i) })
+		tok, i := n.groupToken(a.Ask.Cell.Group), a.Ask.Cell.Index
+		n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retryIn(tok, i) })
 	}
 }
 
@@ -1382,6 +1382,15 @@ func (n *Node[P]) due(g GroupID, i uint32, p P, at, now time.Time) {
 func (n *Node[P]) retry(g GroupID, i uint32) {
 	n.count(nrRetry)
 	RetryOffer(nodeRetryEnv[P]{n: n}, &n.asks, g, i, n.now, n.cfg.Window)
+}
+
+// retryIn is a retry timer of chunk i of tok's group: the retry runs only in the group's lifetime
+// the timer was armed in. A group that expired since, and came back or not, keeps none of an
+// earlier lifetime's retries.
+func (n *Node[P]) retryIn(tok GroupToken, i uint32) {
+	if tok == n.groupToken(tok.Group) {
+		n.retry(tok.Group, i)
+	}
 }
 
 // retryHeld is the retry of chunk i of g, held back by the IHAVE limits, at the heartbeat.

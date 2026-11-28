@@ -537,7 +537,8 @@ func (n *Node[P]) stopPull(g GroupID) bool {
 	return s != nil && s.StopPull
 }
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
-	e.n.after(TimerRetry, e.n.cfg.Window+e.n.cfg.RetrySlack, func() { e.n.retry(g, i) })
+	n, tok := e.n, e.n.groupToken(g)
+	n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retryIn(tok, i) })
 }
 func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {
 	e.n.count(nrOfferRetry)
@@ -549,7 +550,12 @@ func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
 	if e.parked {
 		e.n.count(nrLastResortDeferred)
 	}
-	e.n.after(TimerLastResort, d, func() { e.n.askParked(g, i) })
+	n, tok := e.n, e.n.lastResorts.Armed(g, i)
+	n.after(TimerLastResort, d, func() {
+		if n.lastResorts.Armed(g, i) == tok { // else its arm went with its group, and a later one has its own timer
+			n.askParked(g, i)
+		}
+	})
 }
 func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
 	e.n.count(nrLastResortAsk)

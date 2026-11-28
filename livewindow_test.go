@@ -124,6 +124,51 @@ func TestLiveWindowUnplaced(t *testing.T) {
 	}
 }
 
+// TestLiveWindowUnplacedTimers: a retry and a last resort armed for a chunk of an unplaced group
+// that then expires and comes back do nothing when their timers fire, and the last resort armed in
+// the new lifetime stays armed until its own timer. The control, a group met a slot later and still
+// live, armed alike: its timers run.
+func TestLiveWindowUnplacedTimers(t *testing.T) {
+	cfg := Config{Duty: DutyForward, RNode: 2, LiveWindow: 2, Retry: true, LastResort: true,
+		Window: 200 * time.Millisecond, RetrySlack: 10 * time.Millisecond, Promise: time.Second}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B", "C")
+	rules := map[nodeRule]int{}
+	r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+	h, o := rigGroup(2), rigGroup(3) // neither placed
+	r.frame("B", rigChunk(h, 0))
+	r.n.AdvanceSlot(r.now, 10)
+	r.n.AdvanceSlot(r.now, 11)
+	r.frame("B", rigChunk(o, 0)) // o's slot is 11: live at 12
+	env := nodeRetryEnv[string]{n: r.n}
+	for _, g := range []GroupID{h, o} {
+		env.RetryLater(g, 1)
+		r.n.lastResorts.arm(chunkKey{g, 1})
+		env.AskParkedAfter(g, 1, time.Second)
+	}
+	r.n.AdvanceSlot(r.now, 12) // the window passes h's slot 10: h expires and its tombstone goes
+	if r.n.isExpired(o) || r.n.expired[h] {
+		t.Fatalf("o expired %v, h's tombstone %v", r.n.isExpired(o), r.n.expired[h])
+	}
+	r.frame("C", rigChunk(h, 2)) // h comes back
+	if !r.n.mine.Held(h, 2) {
+		t.Fatal("the unplaced group did not come back")
+	}
+	r.n.lastResorts.arm(chunkKey{h, 1}) // the new lifetime's last resort, with a later timer
+	renewed := r.n.lastResorts.Armed(h, 1)
+	env.AskParkedAfter(h, 1, 2*time.Second)
+	r.advance(1100 * time.Millisecond)
+	if rules[nrRetry] != 1 || rules[nrAskParked] != 1 {
+		t.Fatalf("after the old timers: retries %d, asks of the parked %d; want 1 and 1 (the control's)", rules[nrRetry], rules[nrAskParked])
+	}
+	if got := r.n.lastResorts.Armed(h, 1); got != renewed {
+		t.Fatalf("h's last resort armed %d after the old timer, want the renewed %d", got, renewed)
+	}
+	r.advance(time.Second)
+	if rules[nrAskParked] != 2 || r.n.lastResorts.Armed(h, 1) != 0 {
+		t.Fatalf("after the new timer: asks of the parked %d, armed %d; want 2 and 0", rules[nrAskParked], r.n.lastResorts.Armed(h, 1))
+	}
+}
+
 // TestLiveWindowRegress: a lower slot is ignored and counted.
 func TestLiveWindowRegress(t *testing.T) {
 	r, g, rules := windowRig(t)
