@@ -229,7 +229,7 @@ func (m *Machine[E]) StartDecode(env Env, g GroupID) {
 
 // Decoded takes a decode's result. A result for another decode, for a group no longer DECODING or
 // for an expired group is stale. A failed decode drops the group's traffic and promises and
-// leaves it INVALID. install is true when the binding installs the result's cells and then
+// leaves it INVALID, its pull stopped (drop_group). install is true when the binding installs the result's cells and then
 // calls Installed.
 func (m *Machine[E]) Decoded(env Env, g GroupID, op uint64, ok bool) (install bool) {
 	s := m.groups[g]
@@ -241,7 +241,7 @@ func (m *Machine[E]) Decoded(env Env, g GroupID, op uint64, ok bool) (install bo
 		env.Event(g, EvDecodeFailed)
 		env.DropGroup(g)
 		env.ClosePromises(g)
-		m.groups[g] = &Group[E]{State: Invalid}
+		m.groups[g] = &Group[E]{State: Invalid, StopPull: true}
 		return false
 	}
 	s.DecodedOK = s.DecodeHeld >= env.Threshold(g)

@@ -258,8 +258,8 @@ func TestMachine(t *testing.T) {
 			t.Fatal("a failed decode installed")
 		}
 		e.expect(t, "failed", "failed", "drop group", "close promises")
-		if s := m.Lookup(g); s.State != Invalid || s.Ext != 0 || s.DecodeOp != 0 || s.StopPull {
-			t.Fatalf("group %+v, want a fresh INVALID one", s)
+		if s := m.Lookup(g); s.State != Invalid || s.Ext != 0 || s.DecodeOp != 0 || !s.StopPull {
+			t.Fatalf("group %+v, want a fresh INVALID one, its pull stopped (drop_group)", s)
 		}
 	})
 
