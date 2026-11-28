@@ -655,6 +655,9 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 			we.owedAnswers = append(we.owedAnswers, m)
 			return RecoverOwedAnswer
 		case it.Marks&MarkPush != 0:
+			if w.pushQueued(we, m.Group, m.Index) {
+				return RecoverNone // a push of the chunk is still queued, and stays pushed
+			}
 			return w.unpush(we, it.Marks, m.Group, m.Index)
 		}
 		return RecoverNone
@@ -672,6 +675,27 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 		return RecoverAskDropped
 	}
 	return RecoverNone
+}
+
+// pushQueued says whether we's queue holds a push of chunk i of g, a copy that survives one that
+// left unwritten. Under we's lock; it takes the queue's.
+func (w *Writer) pushQueued(we *writerEnd, g GroupID, i uint32) bool {
+	q := we.q
+	if q == nil {
+		return false
+	}
+	q.Lock()
+	defer q.Unlock()
+	for _, l := range [...]Lane{LaneUrgent, LaneNormal} {
+		for k := range q.Len(l) {
+			for _, it := range q.At(l, k).Items {
+				if c, ok := it.chunk(); ok && it.Marks&MarkPush != 0 && c.Group == g && c.Index == i {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // unpush takes index i of g out of what was pushed to we's peer, and owes it as an offer when the
@@ -969,16 +993,27 @@ func (w *Writer) queueOwed(we *writerEnd) {
 
 // choose is seacast.md §4.12's choice among the normal lane: a control-only head goes at once; a
 // source's own chunks first, the rarest with card 9; then the rarest up to the first control-only
-// entry, or the head. Under the queue's lock.
+// entry, or the head. An entry that carries a relation beside its chunk is a candidate only if no
+// earlier entry carries one: the relations keep their order (§4.1). Under the queue's lock.
 func (w *Writer) choose(q Queue) int {
 	n := q.Len(LaneNormal)
 	if q.At(LaneNormal, 0).chunkItem() < 0 {
 		return 0
 	}
+	firstRel := n // the first entry that carries a relation
+	for k := range n {
+		if slices.ContainsFunc(q.At(LaneNormal, k).Items, EntryItem.relation) {
+			firstRel = k
+			break
+		}
+	}
+	movable := func(k int, e Entry) bool {
+		return k <= firstRel || !slices.ContainsFunc(e.Items, EntryItem.relation)
+	}
 	var own []int
 	for k := range n {
 		e := q.At(LaneNormal, k)
-		if c := e.chunkItem(); c >= 0 && e.Items[c].Marks&MarkOwn != 0 && e.Items[c].Marks&MarkSolicited == 0 {
+		if c := e.chunkItem(); c >= 0 && e.Items[c].Marks&MarkOwn != 0 && e.Items[c].Marks&MarkSolicited == 0 && movable(k, e) {
 			own = append(own, k)
 		}
 	}
@@ -990,10 +1025,13 @@ func (w *Writer) choose(q Queue) int {
 	}
 	var ks []int
 	for k := range n {
-		if q.At(LaneNormal, k).chunkItem() < 0 {
+		e := q.At(LaneNormal, k)
+		if e.chunkItem() < 0 {
 			break
 		}
-		ks = append(ks, k)
+		if movable(k, e) {
+			ks = append(ks, k)
+		}
 	}
 	return w.pick(q, ks)
 }
