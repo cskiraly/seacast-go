@@ -161,6 +161,10 @@ func (rigCellType) Project(c Chunk) []Projection {
 	}
 	return []Projection{{NewGroupID(TypeColumn, k, uint16(i)), uint32(own)}, {c.Group, i}}
 }
+
+// Family is a cell group's family: its column's or its row's index.
+func (rigCellType) Family(g GroupID) FamilyID { return FamilyID(g.Index()) }
+
 func (t rigType) IndexCount(GroupID) int { return t.r.count }
 func (t rigType) Threshold(GroupID) int {
 	if t.r.threshold > 0 {

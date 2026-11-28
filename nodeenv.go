@@ -206,7 +206,7 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 	case n.cfg.Relations: // each type's one family and, at M = 1, its one colour
 		pushers, rule = n.rel.OutPushees(g.Type(), 0, 0), nrForwardRel
 	}
-	push, offer := Forward(n.peers, n.pushed, g, i, from, pushers, n.cfg.RNode,
+	push, offer := Forward(n.peers, n.pushed, g, i, from, pushers, n.rNode(g.Type()),
 		func(p P) bool { return n.wantsPush(p, g, i) }, n.draws.PushChoice(g, i))
 	for _, p := range push {
 		n.count(rule)
@@ -556,15 +556,15 @@ func (e nodeRelEnv[P]) Covers(_ P, _ TypeID, j Join, _ FamilyID) bool {
 func (e nodeRelEnv[P]) FastUplink() bool         { return false }
 func (e nodeRelEnv[P]) Sample(ps []P, k int) []P { return e.n.draws.RelationSample(ps, k) }
 
-// Announce is join_push's announcement (seacast-lite.md §5.4's on_mesh_join): for each group of t
-// the node stores, in the groups' order, an offer to p of the chunks it stores, less what p holds,
-// was pushed or doesn't want (announce). Nothing of a group that expired or was dropped goes, and no
-// empty offer.
-func (e nodeRelEnv[P]) Announce(p P, t TypeID, _ FamilyID, _ Colour) {
+// Announce is join_push's announcement (seacast-lite.md §5.4's on_mesh_join): for each group of
+// family fam of t the node stores, in the groups' order, an offer to p of the chunks it stores,
+// less what p holds, was pushed or doesn't want (announce). Nothing of a group that expired or was
+// dropped goes, and no empty offer. A relation has one colour (M = 1).
+func (e nodeRelEnv[P]) Announce(p P, t TypeID, fam FamilyID, _ Colour) {
 	n := e.n
 	var gs []GroupID
 	for g := range n.mine {
-		if g.Type() != t || n.expired[g] {
+		if g.Type() != t || n.expired[g] || n.family(g) != fam {
 			continue
 		}
 		if grp := n.m.Lookup(g); grp != nil && grp.State == Invalid {

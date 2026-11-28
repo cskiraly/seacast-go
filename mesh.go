@@ -89,15 +89,15 @@ func (n *Node[P]) RelationOpened(now time.Time, l Link, rel RelationKey, _ OpenC
 		return
 	}
 	n.count(nrRelationOpened)
-	n.meshJoinPush(p, rel.Type)
+	n.meshJoinPush(p, rel.Type, rel.Family)
 }
 
-// meshJoinPush is join_push at a relation the host's mesh opened with p for type t: with JoinPush,
-// what the node stores of t is announced to p. On gossipsub's wires a relation has one family and
-// one colour.
-func (n *Node[P]) meshJoinPush(p P, t TypeID) {
+// meshJoinPush is join_push at a relation the host's mesh opened with p for family fam of type t:
+// with JoinPush, what the node stores of the family is announced to p. On gossipsub's wires a
+// relation has one colour.
+func (n *Node[P]) meshJoinPush(p P, t TypeID, fam FamilyID) {
 	if n.cfg.JoinPush {
-		nodeRelEnv[P]{n}.Announce(p, t, 0, 0)
+		nodeRelEnv[P]{n}.Announce(p, t, fam, 0)
 	}
 }
 

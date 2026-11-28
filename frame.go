@@ -192,7 +192,7 @@ func (fr *IncomingFrame[P]) relation(rc RelationChange) {
 	n, p := fr.n, fr.p
 	if rc.Committed {
 		if gr, ok := rc.Message.(Graft); ok {
-			n.meshJoinPush(p, gr.ObjectType)
+			n.meshJoinPush(p, gr.ObjectType, gr.Family)
 		}
 		return
 	}

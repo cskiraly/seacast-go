@@ -651,14 +651,23 @@ func (n *Node[P]) outstanding(p P, g GroupID, i uint32) bool {
 }
 
 // unpushedLate applies the writer's unpushes after admission to the node's record: chunk by chunk,
-// no longer pushed to p, unless a later push of it counts now.
+// no longer pushed to p, unless a later push of it counts now, under every group the push was noted
+// in (unpush: every group note_push marked, R4). The writer names the chunk by its own group.
 func (n *Node[P]) unpushedLate(p P, end End, us []Projection) {
 	for _, u := range us {
 		if n.w.pushedTo(end, u.Group, u.Index) {
 			continue
 		}
-		if e := n.pushed.Of(p, u.Group); e != nil {
-			e.Bits.Clear(u.Index)
+		xs := []Projection{u}
+		if c, ok := n.chunk(u.Group, u.Index); ok {
+			if pr, cells := n.projector(c); cells {
+				xs = pr.Project(c)
+			}
+		}
+		for _, x := range xs {
+			if e := n.pushed.Of(p, x.Group); e != nil {
+				e.Bits.Clear(x.Index)
+			}
 		}
 	}
 }
@@ -791,11 +800,21 @@ func (n *Node[P]) scope(g GroupID) []P {
 }
 
 // joined says whether the link to p has joined type t: p's JOIN received, and ours sent and admitted
-// to the queue, not owed (§4.1's joined). Without the node's relations no link sends a JOIN, and every link counts as joined to the payload, as a gossipsub link to a topic both ends
-// subscribe to.
+// to the queue, not owed (§4.1's joined). Without the node's relations no link sends a JOIN. On a
+// host's mesh a link has joined t while p subscribes to a topic of t (Subscribed), as a gossipsub
+// link to a topic both ends subscribe to. Without either, every link counts as joined to the
+// payload.
 func (n *Node[P]) joined(p P, t TypeID) bool {
 	if n.cfg.Relations {
 		return n.rel.Joined(p, t) && n.w.Joined(n.ends[p], t)
+	}
+	if n.mesh != nil {
+		for _, j := range n.subs[p] {
+			if j.ObjectType == t {
+				return true
+			}
+		}
+		return false
 	}
 	return t == TypePayload
 }
@@ -900,6 +919,24 @@ func (n *Node[P]) dutyFor(t TypeID) Duty {
 }
 
 // indexCount is g's index count, 0 for a type the node doesn't run.
+// family is g's family: its type's Families, else 0.
+func (n *Node[P]) family(g GroupID) FamilyID {
+	if t, ok := n.objectType(g); ok {
+		if f, ok := t.(Families); ok {
+			return f.Family(g)
+		}
+	}
+	return 0
+}
+
+// rNode is type t's R_NODE: RNodes's where it names t, else RNode.
+func (n *Node[P]) rNode(t TypeID) int {
+	if r, ok := n.cfg.RNodes[t]; ok {
+		return r
+	}
+	return n.cfg.RNode
+}
+
 // invalid says whether the node dropped g: its decode failed (drop_group).
 func (n *Node[P]) invalid(g GroupID) bool {
 	s := n.m.Lookup(g)

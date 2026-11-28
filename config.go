@@ -16,6 +16,9 @@ type Config struct {
 	// RNode is R_NODE, a forwarding node's push budget per chunk. SourceR is the source's (R),
 	// through SourcePlan. ServeLimit is SERVE_LIMIT; 0 bounds nothing.
 	RNode, SourceR, ServeLimit int
+	// RNodes is a type's R_NODE where it differs from RNode: zero for a type that is not EAGER, whose
+	// chunks a forwarding node only offers (seacast.md §4.4: rows, offers only).
+	RNodes map[TypeID]int
 	// Relations: the node keeps its own relations (seacast.md §4.1). It sends its JOIN on each link
 	// it opens, grafts and prunes at each upkeep, and pushes to its out-pushees. Without them, every
 	// link counts as joined to the payload and as a relation both ways, as on a host's mesh.
@@ -121,6 +124,12 @@ type ObjectType interface {
 // index.
 type Projector interface {
 	Project(c Chunk) []Projection
+}
+
+// Families is an optional part of an ObjectType: family(g), the family of g's relations (§4.1),
+// such as a column's index. A type without it has one family, 0.
+type Families interface {
+	Family(g GroupID) FamilyID
 }
 
 // SeenCache is an optional authority: the ids seen before, accepted or rejected. Without one, the
