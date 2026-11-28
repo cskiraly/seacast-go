@@ -378,6 +378,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.heldBack.ForgetGroup(g)
 	n.served.Forget(g)
 	n.m.Forget(g)
+	n.forgetIDs(g)
 	delete(n.mine, g)
 	delete(n.chunks, g)
 	delete(n.rebuilt, g)
@@ -387,6 +388,23 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.open, g)
 	delete(n.origin, g)
 	delete(n.met, g)
+}
+
+// forgetIDs drops the node's record of the ids of g's stored chunks, at g's expiry (seacast-lite.md
+// §8.1: own chunks and ids go, leaving the tombstone). The ids are computed here, not kept by group
+// at each chunk. An id marked rejected stays: it is no chunk the node stores.
+func (n *Node[P]) forgetIDs(g GroupID) {
+	if n.store == nil {
+		for _, c := range n.chunks[g] {
+			delete(n.ids, n.host.ChunkID(c))
+		}
+		return
+	}
+	for i := range max(0, n.indexCount(g)) {
+		if c, ok := n.store.Get(g, uint32(i)); ok { // lint:ignore uintcast -- a group's index.
+			delete(n.ids, n.host.ChunkID(c))
+		}
+	}
 }
 
 // groupToken is g's lifetime as it stands.

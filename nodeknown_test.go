@@ -139,3 +139,38 @@ func TestNodeGroupKnownNothingMet(t *testing.T) {
 		t.Errorf("written to p at GroupKnown: %q, want nothing before the heartbeat", w)
 	}
 }
+
+// TestNodePublishAfterExpiry: g expired, and the host then submits a publication of it. The node
+// publishes nothing: no chunk is held, no origin starts and nothing is written (publish: an expired
+// group is not taken up again).
+func TestNodePublishAfterExpiry(t *testing.T) {
+	r := newNodeRig(t, Config{Paced: true}, func() Queue { return NewQueue(8, nil) }, "p")
+	g := rigGroup(1)
+	r.n.Known(r.now, g)
+	r.n.Expire(r.now, g)
+	r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0), rigChunk(g, 1)}})
+	if r.n.mine.Held(g, 0) || r.n.origin[g] != nil {
+		t.Errorf("after publishing an expired group: held %v, origin %v; want neither", r.n.mine.Held(g, 0), r.n.origin[g])
+	}
+	if w := r.drain("p", nil); len(w) != 0 {
+		t.Errorf("written to p: %q, want nothing", w)
+	}
+}
+
+// TestNodeExpireForgetsIDs: the node stores chunk 0 of g, received, and keeps a rejected id of g's
+// chunk 1. At g's expiry the stored chunk's id goes with the chunk, and the rejected id stays.
+func TestNodeExpireForgetsIDs(t *testing.T) {
+	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p")
+	g := rigGroup(1)
+	r.n.Known(r.now, g)
+	c0, c1 := rigChunk(g, 0), rigChunk(g, 1)
+	r.frame("p", c0)
+	r.n.markSeen(r.ChunkID(c1))
+	r.n.Expire(r.now, g)
+	if _, ok := r.n.ids[r.ChunkID(c0)]; ok {
+		t.Error("the expired group's stored chunk 0 keeps its id")
+	}
+	if !r.n.isSeen(r.ChunkID(c1)) {
+		t.Error("the rejected id of chunk 1 went at the expiry")
+	}
+}

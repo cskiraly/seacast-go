@@ -151,7 +151,9 @@ func TestNodeHostMeshRelation(t *testing.T) {
 // subscription first, then the chunk through its pipeline (no validator: delivered at once), then the
 // frame's GRAFT, which the host's mesh accepts in silence, then the holding. Chunk 1's delivery sends
 // B nothing, since S's holding acknowledges no chunk yet. B's holding acknowledges chunk 0, and S
-// sends its holding, now {0}, to the topic's mesh, which B joined with its GRAFT.
+// sends its holding, now {0}, to the topic's mesh, which B joined with its GRAFT. The fixture puts B
+// in the mesh itself, and with JoinPush off the committed GRAFT changes nothing the node records:
+// the scene checks the stages' order. The join push at a committed GRAFT is TestNodeHostMeshJoinPush's.
 func TestForkTraceFrameSubGraftHolding(t *testing.T) {
 	var h *meshHost
 	cfg := Config{Paced: true, RNode: 2}

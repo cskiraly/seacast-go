@@ -427,10 +427,17 @@ func TestNodeExpireDropsWaits(t *testing.T) {
 
 // TestNodeLateAttemptAfterExpiry: a chunk's attempt began before its group expired, and its delivery
 // comes after, with the group known again by then. Nothing happens: no mark of the id, no fill, no
-// acknowledgement and no forward; the group of the new lifetime is untouched.
+// acknowledgement and no forward; the group of the new lifetime is untouched. The attempt's token
+// stops the delivery before it counts; the tombstone would stop its fill too.
 func TestNodeLateAttemptAfterExpiry(t *testing.T) {
 	g := rigGroup(1)
 	r := newNodeRig(t, Config{}, func() Queue { return NewQueue(8, nil) }, "p", "q")
+	delivered := 0
+	r.n.hooks.rule = func(nr nodeRule) {
+		if nr == nrDelivered {
+			delivered++
+		}
+	}
 	r.n.Known(r.now, g)
 	c := rigChunk(g, 0)
 	id := r.ChunkID(c)
@@ -441,6 +448,9 @@ func TestNodeLateAttemptAfterExpiry(t *testing.T) {
 	r.n.Expire(r.now, g)
 	r.n.Known(r.now, g) // the same id, while it is known as expired
 	r.n.Delivered(r.now, a, c)
+	if delivered != 0 {
+		t.Errorf("the late attempt's delivery counted %d times, want none", delivered)
+	}
 	_, marked := r.n.ids[id]
 	if marked || r.n.mine.Held(g, 0) || r.queued("p") != "" || r.queued("q") != "" {
 		t.Fatalf("a late delivery: id marked %v, held %v, queued to p %q, to q %q", marked, r.n.mine.Held(g, 0),

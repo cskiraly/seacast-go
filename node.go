@@ -476,11 +476,14 @@ type PublishInput struct {
 type PublishResult struct{}
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
-// SourcePlan chooses, SourceR of them (R_NODE when zero). Without Paced its whole holding goes to
+// SourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
 // every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
 // its lead.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
+	if len(in.Shards) == 0 || n.expired[in.Shards[0].Group] {
+		return PublishResult{} // publish: an expired group is not taken up again
+	}
 	r := n.cfg.SourceR
 	if r == 0 {
 		r = n.cfg.RNode
@@ -555,7 +558,10 @@ func (n *Node[P]) upkeep(now time.Time) {
 // queue that evicted a relation is reported to the host.
 func (n *Node[P]) Written(now time.Time, end End, r Report) {
 	n.now = now
-	if r.Kind == ReportTimedOut { // seacast.md's window_timeout: origin_acked, though the link closed since
+	// seacast.md's window_timeout: origin_acked, though the link closed since. A flight of a group
+	// that expired since finds no origin, and Publish starts none after the expiry: the tombstone
+	// stands for the flight's group token.
+	if r.Kind == ReportTimedOut {
 		for _, f := range r.Chunks {
 			nodeHoldEnv[P]{n}.OriginAcked(f.Group, f.Index)
 		}
