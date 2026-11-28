@@ -906,10 +906,11 @@ func (n *Node[P]) claim(g GroupID, i uint32) bool {
 	return true
 }
 
-// idRec is the node's record of a chunk id: the group of its chunk, whose expiry ends the record
-// (seacast-lite.md §8.1: ids are kept per group), and whether a chunk was stored under it. An id
-// seen and not stored is one rejected, or an accepted copy the node did not store: a second id of an
-// index it holds, or a chunk of a group it dropped.
+// idRec is the node's record of a chunk id: the group of its chunk, and whether a chunk was stored
+// under it (seacast-lite.md §8.1: ids are kept per group). The expiry of the chunk's group ends a
+// record with nothing stored; a stored id goes with the group that stores the chunk (forgetIDs). An
+// id seen and not stored is one rejected, or an accepted copy the node did not store: a second id of
+// an index it holds, or a chunk of a group it dropped.
 type idRec struct {
 	group  GroupID
 	stored bool

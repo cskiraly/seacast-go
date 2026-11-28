@@ -210,3 +210,39 @@ func (s mapStore) Drop(g GroupID) {
 		}
 	}
 }
+
+// TestNodeExpireKeepsIDStoredElsewhere: row 2's decode fails, so the row is INVALID. p's cell at
+// index 3 of row 2 then fills column 3 only, since a fill stops at an INVALID group. When row 2
+// expires, the cell's id stays, as column 3 still stores the cell: q's copy of it on column 3 is
+// acknowledged as the copy of a stored id, with no level 1 again.
+func TestNodeExpireKeepsIDStoredElsewhere(t *testing.T) {
+	h := decodeRig(t, true)
+	verifies := 0
+	h.reject = func(Chunk) bool { verifies++; return false }
+	key := testColumn().Key()
+	row, col := NewGroupID(TypeRow, key, 2), NewGroupID(TypeColumn, key, 3)
+	h.frame("p", rigCell(row, 0), rigCell(row, 1))
+	h.finish(0, nil)
+	if !h.n.invalid(row) {
+		t.Fatal("row 2 isn't INVALID after its failed decode")
+	}
+	c := rigCell(row, 3)
+	h.frame("p", c)
+	if _, ok := h.n.chunk(col, 2); !ok {
+		t.Fatal("column 3 doesn't store the cell")
+	}
+	h.drain("p", nil)
+	h.drain("q", nil)
+	h.n.Expire(h.now, row)
+	if !h.n.ids[h.ChunkID(c)].stored {
+		t.Error("the cell's id went with row 2, though column 3 stores the cell")
+	}
+	before := verifies
+	h.frame("q", rigCell(col, 2))
+	if verifies != before {
+		t.Errorf("q's copy on column 3: level 1 ran %d times, want none", verifies-before)
+	}
+	if w := h.drain("q", map[GroupID]string{col: "c"}); !slices.Contains(w, "have:c[2]") {
+		t.Errorf("written to q for its copy: %q, want the holding", w)
+	}
+}

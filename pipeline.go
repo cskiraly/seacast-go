@@ -419,13 +419,15 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 }
 
 // forgetIDs drops the node's record of g's ids at g's expiry (seacast-lite.md §8.1: own chunks and
-// ids go, leaving the tombstone): every id of a chunk of g, stored or not, and the id of every chunk
-// stored in g, which a chunk of another group projects into it (R4). The tombstone keeps every later
-// copy of g's chunks out before its id is looked at. A record made after the expiry stays: the host
-// pipeline's late reject marks its id as the fork does.
+// ids go, leaving the tombstone): every id of a chunk of g that the node didn't store, and the id of
+// every chunk stored in g, its own or one a chunk of another group projects into it (R4). A stored
+// id goes with the group that stores it: a cell its own group didn't store (that group was INVALID)
+// is still served by its other group. The tombstone keeps every later copy of g's chunks out before
+// its id is looked at. A record made after the expiry stays: the host pipeline's late reject marks
+// its id as the fork does.
 func (n *Node[P]) forgetIDs(g GroupID) {
 	for mid, r := range n.ids {
-		if r.group == g {
+		if r.group == g && !r.stored {
 			delete(n.ids, mid)
 		}
 	}
