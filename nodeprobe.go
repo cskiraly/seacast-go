@@ -26,6 +26,9 @@ type nodeProbe[P cmp.Ordered] struct {
 	// sent: written (probe_sent). verdict: settled (probe_ok set); passed: by the claimant's own
 	// copy; noVerdict: with none.
 	sent, verdict, passed, noVerdict bool
+	// keptID is the id of the claimant's copy of the probed cell that came while another copy of the
+	// id was under validation: its acceptance is the claimant's own copy too (answerKept).
+	keptID string
 }
 
 // deferWindow is DEFER_WINDOW.
@@ -261,6 +264,33 @@ func (n *Node[P]) probeWaiting(g GroupID, i uint32) (P, bool) {
 	}
 	var none P
 	return none, false
+}
+
+// keepProbeCopy keeps p's copy c, under id mid, which came while another copy of mid was under
+// validation: where c, in any group it projects into, is the probed cell of a probe of p still
+// waiting, its acceptance is p's own copy (answerKept). Without a probe it costs nothing.
+func (n *Node[P]) keepProbeCopy(p P, c Chunk, mid string) {
+	if len(n.probes) == 0 {
+		return
+	}
+	for _, x := range (nodeChunkEnv[P]{n}).Project(c) {
+		if pr := n.probes[x.Group]; pr != nil && pr.index == x.Index && pr.asked == p && !pr.verdict {
+			pr.keptID = mid
+		}
+	}
+}
+
+// answerKept is the acceptance of c, under id mid: a claimant's copy of mid kept meanwhile
+// (keepProbeCopy) answers its probe.
+func (n *Node[P]) answerKept(c Chunk, mid string) {
+	if len(n.probes) == 0 || !n.ids[mid].stored {
+		return
+	}
+	for _, x := range (nodeChunkEnv[P]{n}).Project(c) {
+		if pr := n.probes[x.Group]; pr != nil && pr.keptID == mid {
+			n.probeAnswer(x.Group, x.Index, pr.asked)
+		}
+	}
 }
 
 // noteAsked records an ask of index i of g queued to p, while ServeLimit is set: a claimant's

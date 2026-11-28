@@ -123,6 +123,9 @@ func (g rigReg) Type(t TypeID) (ObjectType, bool) {
 	if t == TypePayload && g.r.later > 0 {
 		return rigLaterType{rigType(g)}, true
 	}
+	if g.r.cells && t != TypePayload && g.r.later > 0 {
+		return rigLaterCellType{rigCellType{rigType(g)}}, true
+	}
 	if g.r.cells && t != TypePayload {
 		if g.r.decode != nil {
 			return rigDecodeType{rigCellType{rigType(g)}}, true
@@ -159,6 +162,15 @@ func (t rigLaterType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk,
 }
 func (rigLaterType) DecodeAtK(GroupID) bool                      { return false }
 func (t rigLaterType) DecodeLater(GroupID) (time.Duration, bool) { return t.r.later, true }
+
+// rigLaterCellType is a cell type of the rig with rigLaterType's level 2 and later duty.
+type rigLaterCellType struct{ rigCellType }
+
+func (t rigLaterCellType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
+	return rigLaterType(t.rigCellType).Decode(g, held)
+}
+func (rigLaterCellType) DecodeAtK(GroupID) bool                      { return false }
+func (t rigLaterCellType) DecodeLater(GroupID) (time.Duration, bool) { return t.r.later, true }
 
 // rigCellType is a cell type of the rig: the chunk at index i of column c is the cell (i, c),
 // which fills column c at i and row i at c (R4), whichever of the two is its own group.

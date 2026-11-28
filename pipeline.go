@@ -301,12 +301,16 @@ func (n *Node[P]) FinishGate(now time.Time, tok GateToken) {
 }
 
 // Duplicate is the node's word on a later copy of a seen id, at the host's seen decision. The copy
-// is acknowledged to its sender with the node's holding, and passes the sender's probe, where the
-// node stored a chunk under the id and still holds it; never where the id waits for its gate or
-// was rejected.
+// is acknowledged to its sender with the node's holding, and passes the sender's probe in each group
+// it projects into, where the node stored a chunk under the id and still holds it; never where the
+// id waits for its gate or was rejected. A copy of an id the host still validates is the sender's
+// copy of its probed cell once the first copy is delivered (keepProbeCopy).
 func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 	n.now = now
 	if n.pending.Has(a.ID) || !n.ids[a.ID].stored || !n.mine.Held(c.Group, c.Index) {
+		if !n.pending.Has(a.ID) && !n.isSeen(a.ID) {
+			n.keepProbeCopy(a.Peer, c, a.ID)
+		}
 		n.count(nrDupUnacked)
 		return DupUnacked
 	}
@@ -314,7 +318,11 @@ func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 		return DupSilent
 	}
 	env := nodeChunkEnv[P]{n}
-	env.ProbeAnswer(c.Group, c.Index, a.Peer)
+	if len(n.probes) > 0 {
+		for _, x := range env.Project(c) {
+			env.ProbeAnswer(x.Group, x.Index, a.Peer)
+		}
+	}
 	n.count(nrDupAcked)
 	env.SendHave([]P{a.Peer}, c.Group, false)
 	return DupAcked
@@ -325,7 +333,8 @@ func (n *Node[P]) Duplicate(now time.Time, a Attempt[P], c Chunk) Dup {
 // the tombstone keeps them out and a reject that comes later still marks the id; the sender's
 // penalty is the host's. An ignore is counted. A throttled copy marks nothing, and its sender's
 // promise of the chunk closes without a charge: the sender answered. So does an ask of it still
-// queued to the sender, whose write report comes later and opens no promise. The chunk stays
+// queued to the sender, whose write report comes later and opens no promise, and the sender's probe
+// of the chunk's cell, which it passes. The chunk stays
 // missing, and the retry an ask of it armed may ask the sender again. A throttled copy of a
 // connection since gone closes nothing: the sender's promises went with it, and those it has now
 // are of its new connection. An accept waits for PreDeliver and Delivered.
@@ -344,6 +353,11 @@ func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerd
 		}
 		n.promises.CloseFrom(c.Group, c.Index, a.Peer)
 		delete(n.queued, askKey[P]{chunkKey{c.Group, c.Index}, a.Peer})
+		if len(n.probes) > 0 {
+			for _, x := range (nodeChunkEnv[P]{n}).Project(c) {
+				n.probeAnswer(x.Group, x.Index, a.Peer)
+			}
+		}
 	}
 }
 
@@ -370,6 +384,7 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 	}
 	n.count(nrDelivered)
 	OnValidated(nodeChunkEnv[P]{n}, &n.asks, a.Peer, c, a.ID, VerdictAccept)
+	n.answerKept(c, a.ID)
 }
 
 // Expire ends g's active lifetime (seacast-lite.md §8.1): g keeps a tombstone, and its pull state

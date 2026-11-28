@@ -139,6 +139,9 @@ func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 		}
 	}
 	OnValidated(nodeChunkEnv[P]{n}, &n.asks, j.peer, j.chunk, j.id, v)
+	if v == VerdictAccept {
+		n.answerKept(j.chunk, j.id)
+	}
 }
 
 // endValidation ends job op, j, as its verdict applies: until then its id is under validation, even
@@ -247,6 +250,14 @@ func (n *Node[P]) isValidating(mid string) bool {
 // startValidate is the node's on_chunk at level 1 with a Validator: a chunk whose gate is open goes
 // to it, and true says so. Without a Validator, or with the gate closed, which defers the chunk
 // without a check, level 1 runs at once (false).
+// keepCopy is OnChunk's word on p's copy c of an id seen and neither stored nor waiting: while the id
+// is under validation, the copy may be p's answer to our probe (keepProbeCopy).
+func (e nodeChunkEnv[P]) keepCopy(p P, c Chunk, mid string) {
+	if e.n.isValidating(mid) {
+		e.n.keepProbeCopy(p, c, mid)
+	}
+}
+
 func (e nodeChunkEnv[P]) startValidate(p P, c Chunk, mid string) bool {
 	n := e.n
 	if n.validator == nil || !n.authenticable(c.Group) {

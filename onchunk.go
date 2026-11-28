@@ -95,9 +95,12 @@ type seenIn interface {
 }
 
 // validateStarter is a ChunkEnv that may run level 1 off its goroutine: startValidate takes c, under
-// mid, from p, and true says it did, so that OnChunk goes no further.
+// mid, from p, and true says it did, so that OnChunk goes no further. keepCopy is told of p's copy c
+// of an id seen or under validation, neither stored nor waiting: a copy whose id is under validation
+// may be p's answer to a probe (seacast.md §4.6's probe_answer, once the first copy is accepted).
 type validateStarter[P comparable] interface {
 	startValidate(p P, c Chunk, mid string) bool
+	keepCopy(p P, c Chunk, mid string)
 }
 
 // OnChunk is on_chunk: c, under id mid, from p. A copy of an id seen or waiting goes no further:
@@ -113,6 +116,8 @@ func OnChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid str
 			env.SendHave([]P{p}, c.Group, false)
 		} else if env.Pending(mid) {
 			env.Tie(p, c)
+		} else if s, ok := env.(validateStarter[P]); ok {
+			s.keepCopy(p, c, mid)
 		}
 		return
 	}

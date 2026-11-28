@@ -5,8 +5,9 @@ import (
 	"time"
 )
 
-// The probe at the node that asks, at the edges of its scene: a write reported late, asks beside
-// the probe, the group expired meanwhile.
+// The probe at the node that asks, at the edges of its scene: a write reported late, a copy of the
+// probed cell under another form or another copy's validation, the claimant's throttled copy, asks
+// beside the probe, the group expired meanwhile.
 
 // plainAsks is the asks among items that are not probes, of index i of g.
 func plainAsks(items []EntryItem, g GroupID, i uint32) int {
@@ -139,5 +140,136 @@ func TestNodeProbeWaitGoes(t *testing.T) {
 	if pr.penalties(end) != 1 || we.waits.has(pr.g, 7) {
 		t.Errorf("after the verdict: penalties %d, writer's wait %v; want 1 and none", pr.penalties(end),
 			we.waits.has(pr.g, 7))
+	}
+}
+
+// meshDecodeHost is a host's mesh with the decode host's jobs.
+type meshDecodeHost struct {
+	*meshHost
+	d *decodeHost
+}
+
+func (h meshDecodeHost) Decode(tok Token, job DecodeJob) { h.d.Decode(tok, job) }
+
+// newCellProbeRig is the probe's scene on a row of the rig's cells, whose type decodes later, on a
+// host's mesh where a and c subscribe to the row and column types: a sends the row-form cells 0 to 3
+// of row 0, which completes at K with its duty armed, and fills columns 0 to 3 at index 0.
+func newCellProbeRig(t *testing.T) *probeRig {
+	pr := &probeRig{rules: map[nodeRule]int{}, refuse: map[string]bool{}}
+	cfg := Config{Retry: true, Promise: 400 * time.Millisecond, ParkTTL: time.Minute, DeferWindow: time.Second}
+	newNodeRigWith(t, cfg, func(r *nodeRig) Host {
+		r.types, r.cells, r.count, r.threshold, r.later = []TypeID{TypeRow, TypeColumn}, true, 8, 4, 2*time.Second
+		pr.decodeHost = &decodeHost{nodeRig: r}
+		return meshDecodeHost{newMeshHost(r), pr.decodeHost}
+	}, func() Queue { return NewQueue(64, nil) }, "a", "c")
+	pr.n.hooks.rule = func(nr nodeRule) { pr.rules[nr]++ }
+	for _, p := range []string{"a", "c"} {
+		for _, s := range []Subscription{
+			{Topic: "row", On: true, Join: Join{ObjectType: TypeRow, Interest: InterestAll, Duty: DutyForward}},
+			{Topic: "col", On: true, Join: Join{ObjectType: TypeColumn, Interest: InterestAll, Duty: DutyForward}},
+		} {
+			pr.n.Subscribed(pr.now, Link{end: pr.n.ends[p]}, s)
+		}
+	}
+	pr.g, pr.t0 = NewGroupID(TypeRow, [32]byte{3}, 0), pr.now
+	for i := range uint32(4) {
+		pr.frame("a", rigCell(pr.g, i))
+	}
+	pr.drain("a", nil)
+	pr.drain("c", nil)
+	if s := pr.n.m.Lookup(pr.g); s == nil || s.State != Complete || s.ReconsiderAt.IsZero() {
+		t.Fatalf("row 0 after cells 0 to 3: %+v, want COMPLETE with its duty armed", s)
+	}
+	return pr
+}
+
+// TestNodeProbeProjectedDuplicate: the probe asks a for index 7 of row 0. c's column-form copy of the
+// cell (column 7 at index 0) fills the row at 7 first; then a sends the same column-form copy, which
+// the host's seen cache takes as a duplicate. Its projection into the row is a's own copy of the
+// probed cell, so a passes the probe: not parked, not penalised.
+func TestNodeProbeProjectedDuplicate(t *testing.T) {
+	pr := newCellProbeRig(t)
+	pr.claim("a")
+	if p := pr.n.probes[pr.g]; p == nil || p.asked != "a" || p.index != 7 {
+		t.Fatalf("the probe %+v, want a asked for index 7", p)
+	}
+	pr.writes("a")
+	end := pr.n.ends["a"]
+	col := rigCell(NewGroupID(TypeColumn, [32]byte{3}, 7), 0)
+	pr.frame("c", col)
+	if dup := pr.n.Duplicate(pr.now, Attempt[string]{End: end, Peer: "a", ID: pr.ChunkID(col),
+		Group: pr.n.groupToken(col.Group)}, col); dup != DupAcked {
+		t.Fatalf("a's column-form copy: %v, want DupAcked", dup)
+	}
+	pr.advance(3 * time.Second)
+	if pr.parked("a") || pr.penalties(end) != 0 || pr.rules[nrVerdictPassed] != 1 {
+		t.Errorf("after a's duplicate: parked %v, penalties %d, passed %d; want false, 0, 1", pr.parked("a"),
+			pr.penalties(end), pr.rules[nrVerdictPassed])
+	}
+}
+
+// probeValidator keeps the node's level 1 jobs for the test.
+type probeValidator struct{ jobs []valJob }
+
+func (v *probeValidator) Validate(tok Token, job ValidateJob) {
+	v.jobs = append(v.jobs, valJob{tok, job})
+}
+
+// TestNodeProbeCopyWhileValidating: c's copy of the probed index is with level 1 when a's copy of
+// the same id comes, on the node's own pipeline with a Validator, and on the host's pipeline, whose
+// seen cache hands the node a's copy before c's is delivered. Once c's copy is accepted, a's copy
+// counts as the claimant's own: a passes the probe.
+func TestNodeProbeCopyWhileValidating(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		pr := newProbeRig(t, Config{}, 2*time.Second)
+		pr.claim("a")
+		pr.writes("a")
+		end := pr.n.ends["a"]
+		c7 := rigChunk(pr.g, 7)
+		mid := pr.ChunkID(c7)
+		if host {
+			adm, att := pr.n.Admit(pr.now, pr.n.ends["c"], c7, mid)
+			if adm != AdmitContinue {
+				t.Fatalf("c's copy at Admit: %v", adm)
+			}
+			pr.n.Duplicate(pr.now, Attempt[string]{End: end, Peer: "a", ID: mid, Group: pr.n.groupToken(pr.g)}, c7)
+			if pr.n.PreDeliver(pr.now, att, c7) {
+				pr.n.Delivered(pr.now, att, c7)
+			}
+			pr.written()
+		} else {
+			v := &probeValidator{}
+			pr.n.validator = v
+			pr.frame("c", c7)
+			pr.frame("a", c7)
+			if len(v.jobs) != 1 {
+				t.Fatalf("level 1 jobs: %d, want c's copy alone", len(v.jobs))
+			}
+			pr.n.Verified(pr.now, v.jobs[0].tok, v.jobs[0].job.Work())
+			pr.written()
+		}
+		pr.at(2500 * time.Millisecond)
+		if pr.parked("a") || pr.penalties(end) != 0 || pr.rules[nrVerdictPassed] != 1 {
+			t.Errorf("host pipeline %v: parked %v, penalties %d, passed %d; want false, 0, 1", host, pr.parked("a"),
+				pr.penalties(end), pr.rules[nrVerdictPassed])
+		}
+	}
+}
+
+// TestNodeProbeThrottledAnswer: the host throttles a's copy of the probed index. The sender answered:
+// its probe passes, and it is neither parked nor penalised. The cell is still missing, so the duty
+// decodes.
+func TestNodeProbeThrottledAnswer(t *testing.T) {
+	pr := newProbeRig(t, Config{}, 2*time.Second)
+	pr.claim("a")
+	pr.writes("a")
+	end := pr.n.ends["a"]
+	c7 := rigChunk(pr.g, 7)
+	pr.n.Validated(pr.now, Attempt[string]{End: end, Peer: "a", ID: pr.ChunkID(c7), Group: pr.n.groupToken(pr.g)}, c7,
+		ObservedThrottled)
+	pr.at(2500 * time.Millisecond)
+	if pr.parked("a") || pr.penalties(end) != 0 || pr.rules[nrVerdictPassed] != 1 || pr.decodes() != 1 {
+		t.Errorf("after a's throttled copy: parked %v, penalties %d, passed %d, decodes %d; want false, 0, 1, 1",
+			pr.parked("a"), pr.penalties(end), pr.rules[nrVerdictPassed], pr.decodes())
 	}
 }
