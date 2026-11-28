@@ -104,6 +104,11 @@ type Node[P cmp.Ordered] struct {
 	// peer by group, kept while ServeLimit is set: a claimant's allowance.
 	probes  map[GroupID]*nodeProbe[P]
 	askedOf map[GroupID]map[P]*Bits
+	// probeServed is, as the claimant, each group's peers whose probe of it we answered (the cap), and
+	// keptProbes each group's peers whose probe of an index we had not stored we keep, with the index
+	// (nodeclaimant.go).
+	probeServed map[GroupID]map[P]bool
+	keptProbes  map[GroupID]map[P]uint32
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
 	// released says whether on_holding, for the holding at hand, released an index (Release): it
@@ -192,6 +197,8 @@ const (
 	nrProbeNoVerdict
 	nrVerdictPassed
 	nrClaimVerified
+	nrProbeKept
+	nrProbeServed
 	nrRules
 )
 
@@ -283,6 +290,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
 		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
 	n.probesClose(p)
+	n.claimantClose(p)
 	n.rel.Close(p)
 	delete(n.subs, p)
 	for k := range n.queued {

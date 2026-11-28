@@ -71,7 +71,7 @@ func OnWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P
 	for _, i := range w.Bits.Indices() {
 		v := wantIndex(env, peers, served, p, g, i, w.Probe)
 		switch v {
-		case wantMissing:
+		case wantMissing, wantProbeMissing:
 			missing = append(missing, i)
 		case wantAnswer, wantProbeAnswer:
 			served.Note(g, p)
@@ -101,6 +101,8 @@ const (
 	// wantAnswer: it is answered; wantProbeAnswer: answered as p's probe of our claim.
 	wantAnswer
 	wantProbeAnswer
+	// wantProbeMissing: p's probe of our claim, of an index the node lacks: it decodes (probe_waiting).
+	wantProbeMissing
 )
 
 // wantIndex is on_want for index i of g, in a group wantGroup let through, asked by p, marked a
@@ -127,6 +129,9 @@ func wantIndex[P comparable](env WantEnv[P], peers PeerHoldings[P], served Serve
 		return wantIgnored
 	}
 	if !env.Held(g, i) {
+		if flagged {
+			return wantProbeMissing
+		}
 		return wantMissing
 	}
 	if flagged {

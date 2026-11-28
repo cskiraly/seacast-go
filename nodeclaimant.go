@@ -1,0 +1,110 @@
+package seacast
+
+import (
+	"maps"
+	"slices"
+)
+
+// The claimant's side of the probe (seacast.md §4.6, R5): a peer's ask marked as a probe, of an index
+// our holding claims, is answered whatever the peer's holding says, once per peer and group (the cap),
+// and its answer passes the peer's writer's duplicate cancel once. A probe of an index we claim but
+// have not stored, while we decode, is kept and answered when the cell is stored or rebuilt.
+
+// claimsIndex says whether our holding of g claims index i: held, or any index while g decodes, as
+// the holding's ClaimAll says (holdingOf).
+func (n *Node[P]) claimsIndex(g GroupID, i uint32) bool {
+	if n.mine.Held(g, i) {
+		return true
+	}
+	s := n.m.Lookup(g)
+	return s != nil && s.State == Decoding
+}
+
+// probeOfClaim is probe_of_claim: p's ask of index i of g, marked a probe, is its probe of our claim
+// while we claim i and no marked ask of g from p was answered yet; a later one is a plain ask (the
+// cap).
+func (n *Node[P]) probeOfClaim(p P, g GroupID, i uint32) bool {
+	return !n.probeServed[g][p] && n.claimsIndex(g, i)
+}
+
+// serveProbe is serve_probe: c answers p's probe of g. The cap for p's marked asks of g is taken,
+// and the writer lets c past p's duplicate cancel once, by c's own cell.
+func (n *Node[P]) serveProbe(p P, g GroupID, c Chunk) {
+	if n.probeServed == nil {
+		n.probeServed = map[GroupID]map[P]bool{}
+	}
+	if n.probeServed[g] == nil {
+		n.probeServed[g] = map[P]bool{}
+	}
+	n.probeServed[g][p] = true
+	if end, up := n.ends[p]; up {
+		n.w.exemptAnswer(end, c.Group, c.Index)
+	}
+	n.count(nrProbeServed)
+}
+
+// keepProbe keeps p's probe of index i of g, which we claim and have not stored: we decode. The
+// first per asker and group is kept; it is answered when the cell is stored or rebuilt
+// (serveKeptProbes).
+func (n *Node[P]) keepProbe(p P, g GroupID, i uint32) {
+	if _, kept := n.keptProbes[g][p]; kept {
+		return
+	}
+	if n.keptProbes == nil {
+		n.keptProbes = map[GroupID]map[P]uint32{}
+	}
+	if n.keptProbes[g] == nil {
+		n.keptProbes[g] = map[P]uint32{}
+	}
+	n.keptProbes[g][p] = i
+	n.count(nrProbeKept)
+}
+
+// serveKeptProbes is serve_waiting_probe: chunk i of g is stored, received or rebuilt, and each
+// probe kept for it is answered as a probe is, once, with its exemption, unless its asker's probe of
+// g was answered meanwhile, the asker reached SERVE_LIMIT in g, or its link is down. The answer goes
+// through respond: recorded as pushed, and owed by the writer if its queue refuses it.
+func (n *Node[P]) serveKeptProbes(g GroupID, i uint32) {
+	kept := n.keptProbes[g]
+	if len(kept) == 0 {
+		return
+	}
+	for _, q := range slices.Sorted(maps.Keys(kept)) {
+		if kept[q] != i {
+			continue
+		}
+		delete(kept, q)
+		if n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) {
+			continue
+		}
+		if _, up := n.ends[q]; !up {
+			continue
+		}
+		c, ok := n.chunk(g, i)
+		if !ok {
+			continue
+		}
+		n.served.Note(g, q)
+		n.serveProbe(q, g, c)
+		n.respond(q, nil, []Chunk{c})
+	}
+	if len(kept) == 0 {
+		delete(n.keptProbes, g)
+	}
+}
+
+// claimantClose drops p's answered and kept probes, at its link's close.
+func (n *Node[P]) claimantClose(p P) {
+	for g, byPeer := range n.probeServed {
+		delete(byPeer, p)
+		if len(byPeer) == 0 {
+			delete(n.probeServed, g)
+		}
+	}
+	for g, byPeer := range n.keptProbes {
+		delete(byPeer, p)
+		if len(byPeer) == 0 {
+			delete(n.keptProbes, g)
+		}
+	}
+}

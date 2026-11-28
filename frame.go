@@ -373,16 +373,16 @@ func (fr *IncomingFrame[P]) answered(g GroupID, i uint32) bool {
 	return false
 }
 
-// answeredID says whether the frame's reply answers a copy of c's id: one whose id cell is c's
+// answerOfID is the frame's answer of a copy of c's id, if it has one: one whose id cell is c's
 // (idCell), c's own cell or its twin's in the other orientation.
-func (fr *IncomingFrame[P]) answeredID(c Chunk) bool {
+func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 	g, i, _ := idCell(c.Group, c.Index)
 	for _, a := range fr.answers {
 		if ag, ai, _ := idCell(a.Group, a.Index); ag == g && ai == i {
-			return true
+			return a, true
 		}
 	}
-	return false
+	return Chunk{}, false
 }
 
 // serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
@@ -403,6 +403,9 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
 	fr.askID = ""
+	if v == wantProbeMissing {
+		n.keepProbe(p, g, i) // (R5) claimed, not stored: we decode, and answer it when we store it
+	}
 	if v != wantAnswer && v != wantProbeAnswer {
 		return Chunk{}, "", false
 	}
@@ -410,11 +413,13 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	if !ok {
 		return Chunk{}, "", false
 	}
-	if once && fr.answeredID(c) {
-		if v == wantProbeAnswer {
-			env.ServeProbe(p, g, i) // (R5) the probe's exemption, on the answer already chosen
+	if once {
+		if a, ok := fr.answerOfID(c); ok {
+			if v == wantProbeAnswer {
+				n.serveProbe(p, g, a) // (R5) the probe's exemption, on the answer already chosen
+			}
+			return Chunk{}, "", false
 		}
-		return Chunk{}, "", false
 	}
 	if n.cfg.Retransmissions > 0 {
 		count = n.serveCount(g, i, p) // the cache's count would let a peer pull the limit from each
@@ -436,7 +441,7 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	}
 	n.served.Note(g, p)
 	if v == wantProbeAnswer {
-		env.ServeProbe(p, g, i)
+		n.serveProbe(p, g, c)
 	}
 	n.count(nrServe)
 	return c, cid, true

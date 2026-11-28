@@ -114,21 +114,23 @@ func (e nodeDropEnv) DiscardQueued(g GroupID) { e.w.discardQueued(g) }
 // each axis where its duty is FORWARD (Forward).
 type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) || e.n.isValidating(mid) }
-func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending.Has(mid) }
-func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid].stored }
-func (e nodeChunkEnv[P]) Expired(g GroupID) bool            { return e.n.expired[g] }
-func (e nodeChunkEnv[P]) Live(Chunk) bool                   { return true }
-func (e nodeChunkEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
-func (e nodeChunkEnv[P]) Opened(g GroupID) bool             { return e.n.open[g] }
-func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32)     {}
-func (e nodeChunkEnv[P]) ServeWaitingProbe(GroupID, uint32) {}
-func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool    { return e.n.claim(g, i) }
-func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)         { e.n.m.CheckCompletion(e.n.env(), g) }
-func (e nodeChunkEnv[P]) Scope(g GroupID) []P               { return e.n.scope(g) }
-func (e nodeChunkEnv[P]) MarkSeen(string)                   { panic("seacast: the node marks an id with its group") }
-func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string)  { e.n.markSeen(g, mid) }
-func (e nodeChunkEnv[P]) Duty(g GroupID) Duty               { return e.n.dutyFor(g.Type()) }
+func (e nodeChunkEnv[P]) Seen(mid string) bool          { return e.n.isSeen(mid) || e.n.isValidating(mid) }
+func (e nodeChunkEnv[P]) Pending(mid string) bool       { return e.n.pending.Has(mid) }
+func (e nodeChunkEnv[P]) Accepted(mid string) bool      { return e.n.ids[mid].stored }
+func (e nodeChunkEnv[P]) Expired(g GroupID) bool        { return e.n.expired[g] }
+func (e nodeChunkEnv[P]) Live(Chunk) bool               { return true }
+func (e nodeChunkEnv[P]) Fault(p P, f Fault)            { e.n.fault(p, f) }
+func (e nodeChunkEnv[P]) Opened(g GroupID) bool         { return e.n.open[g] }
+func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32) {}
+func (e nodeChunkEnv[P]) ServeWaitingProbe(g GroupID, i uint32) {
+	e.n.serveKeptProbes(g, i)
+}
+func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool   { return e.n.claim(g, i) }
+func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)        { e.n.m.CheckCompletion(e.n.env(), g) }
+func (e nodeChunkEnv[P]) Scope(g GroupID) []P              { return e.n.scope(g) }
+func (e nodeChunkEnv[P]) MarkSeen(string)                  { panic("seacast: the node marks an id with its group") }
+func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string) { e.n.markSeen(g, mid) }
+func (e nodeChunkEnv[P]) Duty(g GroupID) Duty              { return e.n.dutyFor(g.Type()) }
 
 // ProbeAnswer is probe_answer: p's copy of chunk i of g, accepted or a duplicate (probeAnswer).
 func (e nodeChunkEnv[P]) ProbeAnswer(g GroupID, i uint32, p P) { e.n.probeAnswer(g, i, p) }
@@ -409,15 +411,19 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 // SERVE_LIMIT is the config's. No probe is made.
 type nodeWantEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeWantEnv[P]) Joined(p P, t TypeID) bool            { return e.n.joined(p, t) }
-func (e nodeWantEnv[P]) Expired(g GroupID) bool               { return e.n.expired[g] }
-func (e nodeWantEnv[P]) IndexBound(g GroupID) int             { return e.n.indexCount(g) }
-func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool      { return false }
-func (e nodeWantEnv[P]) AdmittedGroup(P, GroupID) bool        { return true }
-func (e nodeWantEnv[P]) ServeLimit(GroupID) int               { return e.n.cfg.ServeLimit }
-func (e nodeWantEnv[P]) Fault(p P, f Fault)                   { e.n.fault(p, f) }
-func (e nodeWantEnv[P]) ProbeOfClaim(P, GroupID, uint32) bool { return false }
-func (e nodeWantEnv[P]) ServeProbe(P, GroupID, uint32)        {}
+func (e nodeWantEnv[P]) Joined(p P, t TypeID) bool       { return e.n.joined(p, t) }
+func (e nodeWantEnv[P]) Expired(g GroupID) bool          { return e.n.expired[g] }
+func (e nodeWantEnv[P]) IndexBound(g GroupID) int        { return e.n.indexCount(g) }
+func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool { return false }
+func (e nodeWantEnv[P]) AdmittedGroup(P, GroupID) bool   { return true }
+func (e nodeWantEnv[P]) ServeLimit(GroupID) int          { return e.n.cfg.ServeLimit }
+func (e nodeWantEnv[P]) Fault(p P, f Fault)              { e.n.fault(p, f) }
+func (e nodeWantEnv[P]) ProbeOfClaim(p P, g GroupID, i uint32) bool {
+	return e.n.probeOfClaim(p, g, i)
+}
+func (e nodeWantEnv[P]) ServeProbe(p P, g GroupID, i uint32) {
+	e.n.serveProbe(p, g, Chunk{Group: g, Index: i})
+}
 
 // Held is the store's chunk i of g, or, for an ask by id (the frame's askID), the host's message
 // cache's copy under the id: the fetch that follows looks the cache up, once, since its lookup

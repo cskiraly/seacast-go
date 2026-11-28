@@ -315,10 +315,13 @@ func (n *Node[P]) noteAsked(p P, g GroupID, i uint32) {
 	b.Set(i)
 }
 
-// forgetProbe drops g's probe and asks counted, at its expiry, and its probe marks at the writer.
+// forgetProbe drops g's probe and asks counted, at its expiry, our answered and kept probes of it as
+// the claimant, and its probe marks at the writer.
 func (n *Node[P]) forgetProbe(g GroupID) {
 	delete(n.probes, g)
 	delete(n.askedOf, g)
+	delete(n.probeServed, g)
+	delete(n.keptProbes, g)
 	n.w.forgetProbes(g)
 }
 
