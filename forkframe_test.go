@@ -167,6 +167,8 @@ func TestForkTraceFrameNoEligible(t *testing.T) {
 
 // TestForkTraceFrameStoreWireTopic: an ask by id that the message cache misses is answered from the
 // store, and the peer filter sees the topic the chunk was stored under, not its group's placement.
+// The scene's own lookup records the miss, as the recorded binding's scene does; the node's lookup,
+// by the ask's id, is checked beside the trace.
 func TestForkTraceFrameStoreWireTopic(t *testing.T) {
 	r, auth := newFTRigAuth(t, 1)
 	r.rec.topic = auth.WireTopic
@@ -178,6 +180,11 @@ func TestForkTraceFrameStoreWireTopic(t *testing.T) {
 	id := r.ChunkID(c)
 	_, _, inCache := auth.GetForPeer(r.n.ends["B"], id)
 	r.rec.line("in S's message cache %v; the group's placement %s", inCache, auth.placement[g])
+	var looked []string // the node's own lookups
+	r.n.cache = cacheFunc(func(end End, id string) (Chunk, int, bool) {
+		looked = append(looked, id)
+		return auth.GetForPeer(end, id)
+	})
 	fromStore := 0
 	r.n.hooks.rule = func(nr nodeRule) {
 		if nr == nrServeStore {
@@ -196,6 +203,9 @@ func TestForkTraceFrameStoreWireTopic(t *testing.T) {
 	fr.End(HostParts{})
 	auth.filter = nil
 	r.rec.line("served from the store (counter) %d", fromStore)
+	if len(looked) != 1 || looked[0] != id {
+		t.Fatalf("the node's cache lookups %q, want one, by the ask's id", looked)
+	}
 	r.run()
 	ftCheck(t, "frame-store-wire-topic", r.rec)
 }

@@ -218,11 +218,12 @@ func TestForkTraceFramePlainThenProbe(t *testing.T) {
 		}
 	}
 	r.rec.mark("the case: a plain ask for chunk 0, then a probe of index 0")
-	for _, probe := range []bool{false, true} {
-		ask := WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: 0}, Flags: WantFlags{Probe: probe}}
+	plain := WireAsk{WireID: r.ChunkID(c), Cell: Projection{Group: g, Index: 0}} // by id, as the binding's
+	probe := WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: 0}, Flags: WantFlags{Probe: true}}
+	for _, ask := range []WireAsk{plain, probe} {
 		s := r.rec.ask(ask)
-		if !probe {
-			s = strings.TrimPrefix(s, "want:") // the recorded binding's plain ask by index
+		if ask.WireID != "" {
+			s = fmt.Sprintf("%s/%d", r.rec.gname(g), ask.Cell.Index) // an id, named by its group and index
 		}
 		r.rec.line("recv iwant:[%s]", s)
 		fr := r.n.Begin(r.now, r.n.ends["B"])

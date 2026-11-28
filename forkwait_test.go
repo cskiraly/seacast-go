@@ -17,14 +17,17 @@ import (
 // ftHose is the recorded binding's hose as a Room, counted as it counts: frames in flight against
 // its limit, writers waiting in line (first come, first served) and slots taken. A writer with data
 // to choose waits (Before) for a slot, an urgent entry or its context's end; a slot a pop doesn't
-// use goes back and is not counted taken. Each chunk sent holds a slot until a holding of it or the
-// queue's close. A close leaves the queue's waiter waiting: a grant comes, and the writer gives it
-// back. take and release are the test's own slot, another peer's frame in flight.
+// use goes back and is not counted taken. Each chunk sent holds a slot until a holding newly adds
+// it, or the queue's close; a second copy of a cell still in flight gives its slot back at once (one
+// acknowledgement covers both). A close leaves the queue's waiter waiting: a grant comes, and the
+// writer gives it back. take and release are the test's own slot, another peer's frame in flight.
 type ftHose struct {
 	mu                        sync.Mutex
 	limit, inflight, acquires int
 	waiters                   []*ftHoseWaiter
 	flights                   map[QueueRef][]chunkKey
+	// theirs is the peer's holdings as each queue learned them: a release is on new bits only.
+	theirs map[QueueRef]map[chunkKey]bool
 }
 
 type ftHoseWaiter struct {
@@ -36,7 +39,7 @@ type ftHoseWaiter struct {
 type ftHoseGrant struct{}
 
 func newFTHose(limit int) *ftHose {
-	return &ftHose{limit: limit, flights: map[QueueRef][]chunkKey{}}
+	return &ftHose{limit: limit, flights: map[QueueRef][]chunkKey{}, theirs: map[QueueRef]map[chunkKey]bool{}}
 }
 
 func (h *ftHose) note() string {
@@ -139,8 +142,15 @@ func (h *ftHose) Settle(q QueueRef, g Grant, sent []Flight, _ time.Time) {
 	}
 	h.inflight += len(sent) - 1
 	for _, f := range sent {
-		h.flights[q] = append(h.flights[q], chunkKey{f.Group, f.Index})
+		k := chunkKey{f.Group, f.Index}
+		if slices.Contains(h.flights[q], k) { // a second copy of one cell: its slot goes back unused
+			h.inflight--
+			h.acquires--
+			continue
+		}
+		h.flights[q] = append(h.flights[q], k)
 	}
+	h.wakeLocked()
 }
 
 func (h *ftHose) Leave(QueueRef)         {}
@@ -149,13 +159,22 @@ func (h *ftHose) Writing(QueueRef, bool) {}
 func (h *ftHose) Release(q QueueRef, g GroupID, indices []uint32, _ time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.flights[q] = slices.DeleteFunc(h.flights[q], func(k chunkKey) bool {
-		if k.g == g && slices.Contains(indices, k.i) {
-			h.inflight--
-			return true
+	known := h.theirs[q]
+	if known == nil {
+		known = map[chunkKey]bool{}
+		h.theirs[q] = known
+	}
+	for _, i := range indices {
+		k := chunkKey{g, i}
+		if known[k] {
+			continue // not newly added: the fork's hose hears only new bits
 		}
-		return false
-	})
+		known[k] = true
+		if j := slices.Index(h.flights[q], k); j >= 0 {
+			h.flights[q] = slices.Delete(h.flights[q], j, j+1)
+			h.inflight--
+		}
+	}
 	h.wakeLocked()
 }
 
@@ -164,6 +183,7 @@ func (h *ftHose) Close(q QueueRef) {
 	defer h.mu.Unlock()
 	h.inflight -= len(h.flights[q])
 	delete(h.flights, q)
+	delete(h.theirs, q)
 	h.wakeLocked()
 }
 
@@ -397,6 +417,21 @@ func TestForkTraceAskReissued(t *testing.T) {
 		}
 		r.rec.line("%s: promises opened at write (counters): score %d, park %d", when, r.stockAsks, n)
 	}
+	retries := 0 // the retry's runs, and its timers armed
+	r.n.hooks.rule = func(nr nodeRule) {
+		if nr == nrRetry {
+			retries++
+		}
+	}
+	retryTimers := func() int {
+		n := 0
+		for _, k := range r.timers {
+			if k == TimerRetry {
+				n++
+			}
+		}
+		return n
+	}
 	r.rec.mark("the case: B offers chunk 0 of a group, S asks, the report held")
 	r.n.Frame(r.now, r.n.ends["B"], Frame{Have{Group: g, Bits: bitsOf(0), Offer: true}})
 	b, ok := r.pop("B")
@@ -417,6 +452,11 @@ func TestForkTraceAskReissued(t *testing.T) {
 	r.hold() // the writer held on the filler's write
 	r.rec.mark("the ask discipline asks again; the writer is held")
 	r.advance(200 * time.Millisecond)
+	if retries != 1 || retryTimers() != 2 || r.q.occupancy() != "occupancy 0 of 8" {
+		t.Fatalf("at the window's close: %d retries ran, %d retry timers armed, %s; want the one retry, "+
+			"which found the ask outstanding, asked nobody and armed itself again", retries, retryTimers(),
+			r.q.occupancy())
+	}
 	r.rec.line("%s", r.q.occupancy())
 	r.rec.mark("the old report delivered, the new ask still queued")
 	for _, rep := range held {

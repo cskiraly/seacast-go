@@ -82,3 +82,31 @@ func TestWriterControlPopGivesGrantBack(t *testing.T) {
 		t.Fatalf("the pop after the slot: %v %q; %s", st, describe(b.Entry), h.note())
 	}
 }
+
+// TestFTHoseFollowsTheFork: the test's hose counts as the fork's does. A second copy of a cell still
+// in flight to the queue gives its slot back at once: one acknowledgement covers both. A holding
+// releases a flight only on a bit it newly adds: a repeated one releases nothing.
+func TestFTHoseFollowsTheFork(t *testing.T) {
+	const g = GroupID("g")
+	h := newFTHose(4)
+	q := QueueRef{generation: 1}
+	send := func(i uint32) {
+		grant, ok := h.Take(q, nil, 0)
+		if !ok {
+			t.Fatalf("no slot for index %d: %s", i, h.note())
+		}
+		h.Settle(q, grant, []Flight{{Group: g, Index: i}}, time.Time{})
+	}
+	send(1)
+	send(1)
+	if got := h.note(); got != "hose 1 of 4 in flight, 0 waiting, 1 slots taken" {
+		t.Fatalf("after two copies of one cell: %s", got)
+	}
+	h.Release(q, g, []uint32{1}, time.Time{})
+	h.Release(q, g, []uint32{1, 2}, time.Time{}) // the peer holds 2 before its frame leaves
+	send(2)
+	h.Release(q, g, []uint32{1, 2}, time.Time{}) // repeated: nothing new
+	if got := h.note(); got != "hose 1 of 4 in flight, 0 waiting, 2 slots taken" {
+		t.Fatalf("after a repeated holding: %s", got)
+	}
+}
