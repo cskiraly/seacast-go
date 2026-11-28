@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +23,8 @@ type ftPipe struct {
 	limit int
 	seen  map[string]bool
 	held  []ftHeld
+	// delivered is the ids delivered to the application.
+	delivered map[string]bool
 	// counts are the node's rules applied, by the recorded binding's counter names.
 	counts map[string]int
 }
@@ -32,7 +35,8 @@ type ftHeld struct {
 }
 
 func newFTPipe(r *ftRig, limit int) *ftPipe {
-	p := &ftPipe{r: r, topic: "seg/col/0", limit: limit, seen: map[string]bool{}, counts: map[string]int{}}
+	p := &ftPipe{r: r, topic: "seg/col/0", limit: limit, seen: map[string]bool{}, delivered: map[string]bool{},
+		counts: map[string]int{}}
 	names := map[nodeRule]string{nrDelivered: "accepted", nrRejected: "rejected", nrIgnored: "ignored",
 		nrExpiredDropped: "expired-dropped", nrDupUnacked: "dup-unacked", nrDupAcked: "dup-acked",
 		nrKept: "pending", nrTied: "tied", nrReleased: "released", nrThrottled: "throttled"}
@@ -108,6 +112,7 @@ func (p *ftPipe) give(v ObservedVerdict) {
 			break
 		}
 		r.rec.line("deliver %s", p.msg(h.c))
+		p.delivered[r.ChunkID(h.c)] = true
 		r.n.Delivered(r.now, h.a, h.c)
 	case ObservedReject:
 		r.rec.line("reject (validation failed) %s", p.msg(h.c))
@@ -402,3 +407,217 @@ func TestNodeSourceDuplicateNoEmptyHolding(t *testing.T) {
 		t.Fatalf("written to B for a copy after the acknowledgement: %q, want %q", w, want)
 	}
 }
+
+// TestNodeSourceAckedAtTimeout: a paced source pushes its chunk 0 to B, and no holding comes back.
+// At the room's timeout the chunk counts as acknowledged, and the source's holding names it. When
+// B's link closes first, its flight's room goes back with no timeout, and the chunk is not
+// acknowledged: a chunk whose pushes all went with their connections is the spec's open case of a
+// chunk never acknowledged.
+func TestNodeSourceAckedAtTimeout(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		g := rigGroup(1)
+		sized := func() Queue { return NewQueue(8, func(End, Entry) int { return 100 }) } // a chunk takes room
+		r := newNodeRig(t, Config{Paced: true, SourceR: 1}, sized, "B")
+		r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0)}})
+		if w := r.drain("B", map[GroupID]string{g: "g"}); !slices.Contains(w, "g/0") {
+			t.Fatalf("written to B: %q, want the push of chunk 0", w)
+		}
+		if closed {
+			r.n.LinkDown(r.now, Link{end: r.n.ends["B"]})
+		}
+		r.now = r.now.Add(2 * time.Second)
+		r.n.w.room.(TimedRoom).Tick(r.now)
+		r.written()
+		if got := r.n.origin[g].Acked().Has(0); got == closed {
+			t.Errorf("closed %v: the source's chunk 0 acknowledged %v, want %v", closed, got, !closed)
+		}
+	}
+}
+
+// ftTimedHose is the recorded binding's hose of one frame and its window timeout, as the core's
+// byte room of one chunk's bytes, counted as the hose counts: chunks in flight against a limit of
+// one, and slots taken. A close gives its queue's slots back. Each timeout the room posts is
+// recorded, and the report it makes waits for the rig's written, as the recorded binding's post
+// waited for its router.
+type ftTimedHose struct {
+	TimedRoom
+	rec    *ftRec
+	out    map[QueueRef]map[chunkKey]bool
+	taken  int
+	posted int
+	push   time.Time
+}
+
+func newFTTimedHose(rec *ftRec, chunk Chunk, timeout time.Duration, now func() time.Time) *ftTimedHose {
+	return &ftTimedHose{TimedRoom: NewByteRoom(ftSize([]EntryItem{{Msg: chunk}}), timeout, now, nil), rec: rec,
+		out: map[QueueRef]map[chunkKey]bool{}}
+}
+
+func (h *ftTimedHose) note() string {
+	n := 0
+	for _, out := range h.out {
+		n += len(out)
+	}
+	return fmt.Sprintf("hose %d of 1 in flight, 0 waiting, %d slots taken", n, h.taken)
+}
+
+func (h *ftTimedHose) Open(q QueueRef, ev RoomEvents) {
+	h.out[q] = map[chunkKey]bool{}
+	timedOut := ev.TimedOut
+	ev.TimedOut = func(f Flight, at time.Time) {
+		delete(h.out[q], chunkKey{f.Group, f.Index})
+		h.posted++
+		h.rec.line("the window's timeout posts for chunk %d", f.Index)
+		h.rec.line("the post taken %v after the push", at.Sub(h.push))
+		timedOut(f, at)
+	}
+	h.TimedRoom.Open(q, ev)
+}
+
+func (h *ftTimedHose) Take(q QueueRef, held Grant, need int) (Grant, bool) {
+	g, ok := h.TimedRoom.Take(q, held, need)
+	if ok && need > 0 {
+		h.taken++
+	}
+	return g, ok
+}
+
+func (h *ftTimedHose) Settle(q QueueRef, g Grant, sent []Flight, at time.Time) {
+	for _, f := range sent {
+		if f.Bytes > 0 && h.out[q] != nil {
+			h.out[q][chunkKey{f.Group, f.Index}] = true
+		}
+	}
+	h.TimedRoom.Settle(q, g, sent, at)
+}
+
+func (h *ftTimedHose) Release(q QueueRef, g GroupID, indices []uint32, at time.Time) {
+	for _, i := range indices {
+		delete(h.out[q], chunkKey{g, i})
+	}
+	h.TimedRoom.Release(q, g, indices, at)
+}
+
+func (h *ftTimedHose) Close(q QueueRef) {
+	delete(h.out, q)
+	h.TimedRoom.Close(q)
+}
+
+// TestForkTraceOriginTimeout: S publishes chunk 0 as its source, with a hose of one frame and a
+// 500 ms window timeout, and pushes it to B, whose validation holds it: no holding comes back. In
+// one scene the timeout posts, B disconnects, and then the post reaches S: the chunk counts as
+// acknowledged. In the other B disconnects first: the close gives the slot back and nothing posts,
+// so the chunk is never acknowledged.
+func TestForkTraceOriginTimeout(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		closeFirst bool
+	}{
+		{"origin-close-before-timeout", true},
+		{"origin-timeout-post-then-close", false},
+	} {
+		name, closeFirst := c.name, c.closeFirst
+		t.Run(name, func(t *testing.T) {
+			g := rigGroup(1)
+			rec := newFTRec()
+			var h *ftTimedHose
+			var r *ftRig
+			clock := func() time.Time { return r.now }
+			h = newFTTimedHose(rec, rigChunk(g, 0), 500*time.Millisecond, clock)
+			r = newFTRigRoom(t, Config{Paced: true, SourceR: 1}, h, "B", 8)
+			h.rec = r.rec
+			r.rec.detail = true
+			r.rec.wire4 = true
+			acked := func() int { return r.n.origin[g].Acked().Count() }
+			r.rec.line("before: %s", h.note())
+			r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0)}})
+			h.push = r.now
+			r.run()
+			r.rec.line("validation of msg:a held")
+			r.rec.line("chunk 0 pushed to B: %s", h.note())
+			r.rec.line("after the push: origin-acked %d", acked())
+			close := func() {
+				r.n.LinkDown(r.now, Link{end: r.n.ends["B"]})
+				r.rec.line("B disconnected: S has no queue to B")
+				r.rec.line("after the close: %s", h.note())
+			}
+			if closeFirst {
+				close()
+				posted := h.posted
+				r.now = h.push.Add(630 * time.Millisecond)
+				h.Tick(r.now)
+				if h.posted == posted {
+					r.rec.line("no window timeout posted by 630ms after the push")
+				}
+				r.written()
+			} else {
+				r.now = h.push.Add(500 * time.Millisecond)
+				h.Tick(r.now)
+				r.rec.line("after the timeout: %s", h.note())
+				close()
+				r.written()
+				r.rec.line("the post delivered to S's router")
+			}
+			r.rec.line("at the end: origin-acked %d", acked())
+			ftCheck(t, name, r.rec)
+		})
+	}
+}
+
+// TestForkTraceLocalBatchAbort: S builds a local batch of chunks 0 and 1 of its group on seg/col/1,
+// and its validator rejects chunk 1, so the batch is never published. The local validation of
+// chunk 0 marked its id seen, and the recorded binding kept it: B's copy of chunk 0 was dropped as a
+// duplicate, and S never held the chunk. The host forgets an aborted batch's ids here, as it forgets
+// a throttled id, so B's copy is validated and fills chunk 0. S knows its own group. The group's
+// placement and registration at its first sight, and the recorded binding's count of its own
+// publications, are the host's records and are left out of the comparison.
+func TestForkTraceLocalBatchAbort(t *testing.T) {
+	r := newFTRig(t, Config{}, "B", 8)
+	r.rec.detail = true
+	p := newFTPipe(r, 0)
+	p.topic = "seg/col/1"
+	g := rigGroup(1)
+	r.n.Known(r.now, g)
+	c0 := rigChunk(g, 0)
+	state := func(when string) {
+		id := r.ChunkID(c0)
+		r.rec.line("%s: chunk 0 held %v, seen %v, delivered %v", when, r.n.mine.Held(g, 0), p.seen[id], p.delivered[id])
+	}
+	r.rec.mark("the case: a local batch of chunks 0 and 1 on seg/col/1, chunk 1 rejected by S's validator")
+	state("before")
+	var marked []string
+	for _, c := range []Chunk{c0, rigChunk(g, 1)} {
+		id := r.ChunkID(c)
+		p.seen[id] = true // the local validation marks the id
+		marked = append(marked, id)
+		r.rec.line("chunk %d added to the batch: error %v", c.Index, c.Index == 1)
+	}
+	for _, id := range marked {
+		delete(p.seen, id)
+	}
+	r.rec.line("the batch aborted: the host forgets the ids its validation marked")
+	state("after the abort")
+	r.rec.mark("B's copy of chunk 0 on seg/col/1")
+	p.recv("B", c0)
+	if len(p.held) > 0 {
+		p.give(ObservedAccept)
+	}
+	state("after B's copy")
+	p.note("after B's copy", "accepted", "dup-unacked", "dup-acked")
+	firstSight := regexp.MustCompile(`placed on "[^"]*", registered at slot \d+ \((?:true|false)\), known_at [^;]*; own root (?:true|false), own \d+; `)
+	ftCheckProjected(t, "local-batch-abort", r.rec, func(l string) string { return firstSight.ReplaceAllString(l, "") },
+		ftDiff{At: 3, With: []string{"the batch aborted: the host forgets the ids its validation marked"}, Insert: true,
+			Why: abortForgotten},
+		ftDiff{At: 3, With: []string{"after the abort: chunk 0 held false, seen false, delivered false"}, Why: abortForgotten},
+		ftDiff{At: 5, With: []string{"validate msg:a on seg/col/1", "validation of msg:a held", "verdict given: accept",
+			"deliver msg:a on seg/col/1", "admit idontwant:[have4:G1{0}]", "written idontwant:[have4:G1{0}]"},
+			Why: abortForgotten},
+		ftDiff{At: 6, With: []string{"after B's copy: chunk 0 held true, seen true, delivered true"}, Why: abortForgotten},
+		ftDiff{At: 7, With: []string{"after B's copy: accepted 1, dup-unacked 0, dup-acked 0"}, Why: abortForgotten})
+}
+
+// abortForgotten is why B's copy of a chunk from an aborted local batch is validated: the host
+// forgets the ids the batch's local validation marked, as it forgets a throttled id. The recorded
+// binding kept them in its seen cache, and dropped the network's copies as duplicates for as long as
+// it kept them, without asking for the chunks.
+const abortForgotten = "the host forgets an aborted batch's ids"

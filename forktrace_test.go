@@ -462,7 +462,19 @@ type ftDiff struct {
 // ftCheck compares the scene's lines with the recorded trace after the scene's differences.
 func ftCheck(t *testing.T, name string, rec *ftRec, diffs ...ftDiff) {
 	t.Helper()
+	ftCheckProjected(t, name, rec, nil, diffs...)
+}
+
+// ftCheckProjected is ftCheck on the recorded lines as project renders them, when it is set: the
+// parts of a line the node keeps no record of are left out.
+func ftCheckProjected(t *testing.T, name string, rec *ftRec, project func(string) string, diffs ...ftDiff) {
+	t.Helper()
 	want := ftData(t, name)
+	if project != nil {
+		for k, l := range want {
+			want[k] = project(l)
+		}
+	}
 	for k := len(diffs) - 1; k >= 0; k-- { // from the end, so that each index is the recorded one
 		d := diffs[k]
 		switch {
