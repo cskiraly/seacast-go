@@ -24,9 +24,11 @@ import (
 type Config struct {
 	// Node is the node's settings (seacast.NewNode). Relations and HostHeartbeat are off on this
 	// binding: the relations are gossipsub's mesh, and the node keeps its own heartbeat. JoinedByLink
-	// and KeepAsked are on: gossipsub takes a peer's control entries whether or not it subscribes to
-	// the topic, and a node that doesn't subscribe takes a chunk only as the answer to its ask
-	// (seacast.md §6).
+	// and KeepAsked are on (seacast-bindings.md §6): where the node subscribes to a type's topic, a
+	// peer that doesn't counts as joined, its WANTs served; a node that doesn't subscribe takes a
+	// chunk on the topic only as the answer to its ask. A group's state stays until the group
+	// expires: give the node a LiveWindow and advance its slot through Do (Node.AdvanceSlot), or
+	// expire groups (Node.Expire).
 	Node seacast.Config
 	// Writer is the node's writer's settings (seacast.NewWriter).
 	Writer seacast.WriterConfig
@@ -53,10 +55,12 @@ type Config struct {
 
 // The driver's limits.
 const (
-	// EarlyMessages is the messages kept per peer that arrive before its link is up, and EarlyPeers
-	// the peers they are kept for; a frame that would pass either is dropped whole.
+	// EarlyMessages is the messages kept per peer that arrive before its link is up, EarlyPeers the
+	// peers they are kept for, and EarlyTTL how long, from the first; an RPC that would pass either
+	// count is dropped whole.
 	EarlyMessages = 64
 	EarlyPeers    = 64
+	EarlyTTL      = 10 * time.Second
 	// RetryFull is how long a link whose queue the router found full waits before its next batch.
 	RetryFull = 10 * time.Millisecond
 )
@@ -88,10 +92,19 @@ type Driver struct {
 
 	// The loop's.
 	links   map[peer.ID]*link
-	early   map[peer.ID][]seacast.Frame // what a peer sent before its link came up
+	early   map[peer.ID]*earlyFrames // what a peer sent before its link came up
 	timer   *time.Timer
 	rpc     seacast.Frame // what the RPC the router is handling brought so far, from rpcFrom
 	rpcFrom peer.ID
+	held    bool // the writers wait for the RPC's end: its holdings come after its asks' answers
+}
+
+// earlyFrames is a peer's frames kept for its link, with their messages' count and when the first
+// came.
+type earlyFrames struct {
+	at     time.Time
+	n      int
+	frames []seacast.Frame
 }
 
 type report struct {
@@ -109,7 +122,10 @@ type link struct {
 	full time.Time
 }
 
-var _ pubsub.RouterHooks = (*Driver)(nil)
+var (
+	_ pubsub.RouterHooks = (*Driver)(nil)
+	_ seacast.LinkJoins  = host{}
+)
 
 // New makes a driver and its node. The node runs once the driver is given to a router.
 func New(cfg Config) *Driver {
@@ -132,7 +148,7 @@ func New(cfg Config) *Driver {
 		types:    map[string]seacast.TypeID{},
 		attached: make(chan struct{}),
 		links:    map[peer.ID]*link{},
-		early:    map[peer.ID][]seacast.Frame{},
+		early:    map[peer.ID]*earlyFrames{},
 	}
 	for t, topic := range cfg.Topics {
 		d.types[topic] = t
@@ -199,8 +215,12 @@ func (d *Driver) post(end seacast.End, r seacast.Report) {
 }
 
 // after follows every call into the node or the writer: it gives the node the writer's reports,
-// starts each idle link's next write, and arms the timer for the next deadline. The loop's.
+// starts each idle link's next write, and arms the timer for the next deadline. Between an RPC's
+// EndAsks and its EndRPC it does nothing: EndRPC runs it. The loop's.
 func (d *Driver) after() {
+	if d.held {
+		return
+	}
 	for {
 		d.mu.Lock()
 		rs := d.reports
@@ -427,50 +447,83 @@ func (d *Driver) add(from peer.ID, ms ...wire.Message) {
 		return
 	}
 	if len(d.rpc) > 0 && d.rpcFrom != from {
-		d.flush() // not expected: the router ends each RPC before it reads the next
+		// Not expected: the router ends each RPC before it reads the next.
+		d.held = false
+		if d.flush() {
+			d.after()
+		}
 	}
 	d.rpcFrom = from
 	d.rpc = append(d.rpc, ms...)
 }
 
-// EndAsks hands the node an RPC's chunks, offers and asks as one frame, with one reply. On
-// gossipsub's wires a frame is gossipsub's RPC (seacast-bindings.md §0), and gossipsub's phases
-// come in the order of seacast.md §4's on_frame, so the node handles them here, before the router
-// commits the RPC's GRAFTs and PRUNEs and keeps its opaque IDONTWANT ids, which on_frame handles
-// after the asks.
-func (d *Driver) EndAsks(peer.ID) { d.flush() }
-
-// EndRPC hands the node the RPC's holdings, the rest of its frame.
-func (d *Driver) EndRPC(peer.ID) { d.flush() }
-
-// flush hands the node what the current RPC brought since the last flush.
-func (d *Driver) flush() {
-	f, from := d.rpc, d.rpcFrom
-	d.rpc = nil
-	d.frame(from, f)
+// EndAsks hands the node an RPC's chunks, offers and asks as one frame. On gossipsub's wires a
+// frame is gossipsub's RPC (seacast-bindings.md §0), and gossipsub's phases come in the order of
+// seacast.md §4's on_frame, so the node handles them here, before the router commits the RPC's
+// GRAFTs and PRUNEs and keeps its opaque IDONTWANT ids, which on_frame handles after the asks. The
+// writers wait for EndRPC, so the frame's one reply leaves after its holdings. Before from's link
+// is up, the RPC is kept whole, at EndRPC.
+func (d *Driver) EndAsks(from peer.ID) {
+	if d.links[from] == nil {
+		return
+	}
+	d.held = d.flush()
 }
 
-// frame hands the node f, read from from, if it has anything. Before from's link is up, f is kept
-// for PeerUp, within EarlyMessages and EarlyPeers.
-func (d *Driver) frame(from peer.ID, f seacast.Frame) {
+// EndRPC hands the node the RPC's holdings, the rest of its frame, and lets the writers go.
+func (d *Driver) EndRPC(peer.ID) {
+	held := d.held
+	d.held = false
+	if d.flush() || held {
+		d.after()
+	}
+}
+
+// flush hands the node what the current RPC brought since the last flush, and says whether the
+// node took a frame.
+func (d *Driver) flush() bool {
+	f, from := d.rpc, d.rpcFrom
+	d.rpc = nil
+	return d.frame(from, f)
+}
+
+// frame hands the node f, read from from, if it has anything, and says whether it did. Before
+// from's link is up, f is kept for PeerUp instead (keep). The caller runs after.
+func (d *Driver) frame(from peer.ID, f seacast.Frame) bool {
 	if len(f) == 0 {
-		return
+		return false
 	}
 	lk := d.links[from]
 	if lk == nil {
-		kept, ok := d.early[from]
-		n := len(f)
-		for _, k := range kept {
-			n += len(k)
-		}
-		if (!ok && len(d.early) >= EarlyPeers) || n > EarlyMessages {
-			return
-		}
-		d.early[from] = append(kept, f)
-		return
+		d.keep(from, f)
+		return false
 	}
 	d.node.Frame(time.Now(), lk.l.End(), f)
-	d.after()
+	return true
+}
+
+// keep keeps f, read from from before its link is up, for PeerUp, within EarlyMessages and
+// EarlyPeers; first it drops the frames kept longer than EarlyTTL, whose link never came.
+func (d *Driver) keep(from peer.ID, f seacast.Frame) {
+	now := time.Now()
+	for p, e := range d.early {
+		if now.Sub(e.at) >= EarlyTTL {
+			delete(d.early, p)
+		}
+	}
+	e := d.early[from]
+	if e == nil {
+		if len(d.early) >= EarlyPeers {
+			return
+		}
+		e = &earlyFrames{at: now}
+	}
+	if e.n+len(f) > EarlyMessages {
+		return
+	}
+	e.n += len(f)
+	e.frames = append(e.frames, f)
+	d.early[from] = e
 }
 
 // PeerUp brings p's link up, with p's subscriptions to the node's topics so far and what p sent
@@ -488,8 +541,10 @@ func (d *Driver) PeerUp(p peer.ID, _ protocol.ID) {
 			d.subscribed(now, l, topic, true)
 		}
 	}
-	for _, f := range d.early[p] {
-		d.node.Frame(now, l.End(), f)
+	if e := d.early[p]; e != nil && now.Sub(e.at) < EarlyTTL {
+		for _, f := range e.frames {
+			d.node.Frame(now, l.End(), f)
+		}
 	}
 	delete(d.early, p)
 	// A GRAFT accepted while p's stream was opening found no link: open its relations now.
@@ -704,6 +759,14 @@ func (h host) ChunkID(c seacast.Chunk) string {
 func (h host) Unwanted(end seacast.End, id string) bool {
 	p, ok := h.d.node.Peer(end)
 	return ok && h.d.h.Unwanted(p, id)
+}
+
+// JoinedByLink says whether a peer that subscribed to none of t's topics counts as joined: where
+// the node subscribes to t's topic or relays it, as (DECLARED, NONE), whose WANTs it serves; not
+// where it only samples t, whose links are the peers that subscribed (seacast-bindings.md §6).
+func (h host) JoinedByLink(t seacast.TypeID) bool {
+	topic, ok := h.d.cfg.Topics[t]
+	return ok && h.d.h.Subscribed(topic)
 }
 
 // Scope is the mesh of g's topic.

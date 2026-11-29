@@ -51,6 +51,31 @@ func TestUnsubscribedAsksAnswered(t *testing.T) {
 	}
 }
 
+// A node that doesn't subscribe to the topic has as its links only the peers that do
+// (seacast-bindings.md §6): it doesn't ask a peer that doesn't subscribe either.
+func TestUnsubscribedAsksOnlySubscribers(t *testing.T) {
+	rec := &recorder{}
+	nt := newNetOpts(t, 2, netOpts{
+		stock:        map[int][]pubsub.Option{0: {pubsub.WithRouterHooks(rec)}},
+		unsubscribed: map[int]bool{0: true, 1: true},
+	})
+	nt.connect(0, 1)
+	time.Sleep(time.Second)
+	g := seacasttest.Payload(14, chunks)[0].Group
+	tp := topic
+	rec.send(t, nt.hosts[1].ID(), &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+		Ihave: []*pb.ControlIHave{{TopicID: &tp, MessageIDs: []string{offerID(t, g, 0)}}},
+	}}})
+	time.Sleep(time.Second)
+	for _, r := range rec.take() {
+		for _, id := range r.asks {
+			if w, ok := gossipsub.ParseWantIndex(id, 0); ok && w.Key == g.Key() {
+				t.Fatalf("the node asked a peer not subscribed for chunk %d of the group it offered", w.Index)
+			}
+		}
+	}
+}
+
 // A node that doesn't subscribe to the topic takes a chunk only as the answer to its ask (seacast.md
 // §6): a group pushed to it unasked isn't taken, and a group offered to it is, by its asks' answers.
 func TestUnsubscribedTakesOnlyAnswers(t *testing.T) {

@@ -109,9 +109,12 @@ func (r *recorder) send(t *testing.T, p peer.ID, rpc *pubsub.RPC) {
 
 // newRecNet is two hosts: host 0 runs a recorder as its router's hooks, host 1 a driver, both
 // subscribed to the payload's topic and connected, their mesh formed.
-func newRecNet(t *testing.T) (*net, *recorder) {
+func newRecNet(t *testing.T) (*net, *recorder) { return newRecNetWith(t, nil) }
+
+// newRecNetWith is newRecNet with set given the driver's configuration.
+func newRecNetWith(t *testing.T, set func(*gossipsub.Config)) (*net, *recorder) {
 	rec := &recorder{}
-	nt := newMixedNet(t, 2, nil, map[int][]pubsub.Option{0: {pubsub.WithRouterHooks(rec)}})
+	nt := newMixedNet(t, 2, set, map[int][]pubsub.Option{0: {pubsub.WithRouterHooks(rec)}})
 	nt.connect(0, 1)
 	time.Sleep(2 * time.Second)
 	return nt, rec
@@ -263,5 +266,34 @@ func TestUnwantedAfterAsks(t *testing.T) {
 	time.Sleep(time.Second)
 	if got := answeredOf(rec.take(), h[0].Group); len(got) != 1 || got[0] != 2 {
 		t.Fatalf("a later WANT of 1 and 2, with 1's id unwanted: answered %v, want [2]", got)
+	}
+}
+
+// An RPC's holding cancels its own asks' answers, with the writer's Cancel: the reply leaves after
+// the whole frame, its holdings included (seacast.md §4's on_frame).
+func TestHoldingCancelsOwnAnswer(t *testing.T) {
+	nt, rec := newRecNetWith(t, func(c *gossipsub.Config) { c.Writer.Cancel = true })
+	h := seacasttest.Payload(7, chunks)
+	if res, err := nt.ds[1].Publish(t.Context(), seacast.PublishInput{Shards: h}); err != nil || res.Refused {
+		t.Fatalf("publish: %+v, %v", res, err)
+	}
+	time.Sleep(time.Second)
+	rec.take()
+
+	key := h[0].Group.Key()
+	want := func(i uint32) string { return gossipsub.WantIndex{Key: key, Index: i}.Encode() }
+	var bits wire.Bits
+	bits.Set(1)
+	holding, err := gossipsub.HaveBitmap{Version: gossipsub.Version1, Key: key, Bits: bits}.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.send(t, nt.hosts[1].ID(), &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+		Iwant:     []*pb.ControlIWant{{MessageIDs: []string{want(1), want(2)}}},
+		Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{holding}}},
+	}}})
+	time.Sleep(time.Second)
+	if got := answeredOf(rec.take(), h[0].Group); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("an RPC with WANTs of 1 and 2 and a holding of 1: answered %v, want [2]", got)
 	}
 }
