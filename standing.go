@@ -102,7 +102,8 @@ func (n *Node[P]) serveStandingOf(p P) {
 // not if q's holding names the index, q is at SERVE_LIMIT in g, its link is down, g was dropped, or
 // the host's ServePolicy refuses the answer. While q's link is up and its end has no queue, the request stays:
 // its answer would be dropped, not owed. The answer goes through respond: recorded as pushed, so
-// that no offer follows it, and owed by the writer if q's queue refuses it.
+// that no offer follows it, and noted under every group the chunk fills (notePush), and owed by the
+// writer if q's queue refuses it.
 func (n *Node[P]) serveStandingTo(q P, g GroupID, i uint32) {
 	c, ok := n.chunk(g, i)
 	if !ok {
@@ -120,6 +121,7 @@ func (n *Node[P]) serveStandingTo(q P, g GroupID, i uint32) {
 	}
 	n.served.Note(g, q)
 	n.count(nrStandingServed)
+	n.notePush(q, c)
 	n.respond(q, nil, []Chunk{c})
 }
 
@@ -141,8 +143,8 @@ func (n *Node[P]) standingClose(p P) {
 	delete(n.wantGroups, p)
 }
 
-// dropWantsBeyond is drop_wants_beyond(g), g's count known: as it opens at its first chunk
-// (dropBeyond), at its publication, and when it is made known.
+// dropWantsBeyond is drop_wants_beyond(g) when g is made known, by its type's count; at its first
+// chunk dropBeyond does it, and at its publication publish, by the chunks published.
 func (n *Node[P]) dropWantsBeyond(g GroupID) {
 	if c := n.indexCount(g); c > 0 {
 		n.standBeyond(g, uint32(c)) // lint:ignore uintcast -- a group's index count.

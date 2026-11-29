@@ -86,9 +86,10 @@ func (n *Node[P]) keepProbe(p P, g GroupID, i uint32) {
 
 // serveKeptProbes is serve_waiting_probe: chunk i of g is stored, received, rebuilt or published,
 // and each probe kept for it is answered as a probe is, once, with its exemption, unless its asker's
-// probe of g was answered meanwhile, the asker reached SERVE_LIMIT in g, or its link is down; while
-// the asker's end has no queue, the probe stays kept (serveKept). The answer goes through respond:
-// recorded as pushed, and owed by the writer if its queue refuses it.
+// probe of g was answered meanwhile, the asker reached SERVE_LIMIT in g, its link is down, g was
+// dropped, or the host's ServePolicy refuses the answer; while the asker's end has no queue, the
+// probe stays kept (serveKept). The answer is noted as pushed under every group its chunk fills, and
+// goes through respond, which owes it if the asker's queue refuses it.
 func (n *Node[P]) serveKeptProbes(g GroupID, i uint32) {
 	kept := n.keptProbes[g]
 	if len(kept) == 0 {
@@ -130,11 +131,13 @@ func (n *Node[P]) serveKept(q P, g GroupID, i uint32) {
 	if len(kept) == 0 {
 		delete(n.keptProbes, g)
 	}
-	if !up || n.invalid(g) || n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) {
+	if !up || n.invalid(g) || n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) ||
+		!n.allowServe(end, c) {
 		return
 	}
 	n.served.Note(g, q)
 	n.serveProbe(q, g, c)
+	n.notePush(q, c) // under every group c fills, unlike an answer from on_want
 	n.respond(q, nil, []Chunk{c})
 }
 

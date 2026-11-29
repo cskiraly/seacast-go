@@ -408,3 +408,44 @@ func TestNodeClaimantKeptDropped(t *testing.T) {
 		t.Errorf("c's probe still kept after the attach")
 	}
 }
+
+// TestNodeClaimantKeptNoted: on a row of cells, the node decodes row 0 and c's probe of its 7 is
+// kept. Column 7's cell 0 fills row 0 at 7: c gets it, noted as pushed under both groups.
+func TestNodeClaimantKeptNoted(t *testing.T) {
+	pr := newCellProbeRig(t)
+	pr.at(2500 * time.Millisecond)
+	col7 := NewGroupID(TypeColumn, [32]byte{3}, 7)
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(7), Probe: true})
+	if pr.n.keptProbes[pr.g]["c"] != 7 {
+		t.Fatalf("c's probe of row 0's 7: kept %v, want c's 7", pr.n.keptProbes)
+	}
+	pr.writes("c")
+	pr.frame("a", rigCell(col7, 0))
+	items := pr.writes("c")
+	if got := chunksOf(items, col7, 0) + chunksOf(items, pr.g, 7); got != 1 || pr.rules[nrProbeServed] != 1 {
+		t.Fatalf("column 7's cell 0 filled: written to c %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
+	}
+	row, col := pr.n.pushed.Of("c", pr.g), pr.n.pushed.Of("c", col7)
+	if row == nil || !row.Bits.Has(7) || col == nil || !col.Bits.Has(0) {
+		t.Errorf("pushed to c: row 0 %v, column 7 %v; want 7 and 0", row, col)
+	}
+}
+
+// TestNodeClaimantKeptPolicy: the host's ServePolicy refuses every answer to c. c's probe of 5,
+// kept while the node decodes, is not answered when 5 arrives, and goes.
+func TestNodeClaimantKeptPolicy(t *testing.T) {
+	pr := decoding(t, Config{})
+	pr.n.servePolicy = refuseServe{pr.n.ends["c"]}
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	if pr.n.keptProbes[pr.g]["c"] != 5 {
+		t.Fatalf("c's probe of 5: kept %v, want c's 5", pr.n.keptProbes)
+	}
+	pr.writes("c")
+	pr.frame("a", rigChunk(pr.g, 5))
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 0 || pr.rules[nrProbeServed] != 0 {
+		t.Errorf("5 filled, the policy refusing c: written %d, served %d; want 0, 0", got, pr.rules[nrProbeServed])
+	}
+	if _, kept := pr.n.keptProbes[pr.g]["c"]; kept {
+		t.Errorf("c's probe still kept after 5 arrived")
+	}
+}

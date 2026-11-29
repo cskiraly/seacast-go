@@ -368,8 +368,8 @@ func TestStandingNotedUnderEveryGroup(t *testing.T) {
 }
 
 // standingBeyond is the probe rig with c's standing requests of G2's 5 and 10 kept at a count of 16,
-// and the count then 8.
-func standingBeyond(t *testing.T) (*probeRig, GroupID) {
+// and the count then final.
+func standingBeyond(t *testing.T, final int) (*probeRig, GroupID) {
 	t.Helper()
 	pr := newProbeRig(t, Config{}, 2*time.Second)
 	g2 := rigGroup(2)
@@ -380,14 +380,14 @@ func standingBeyond(t *testing.T) (*probeRig, GroupID) {
 	if !pr.stands("c", g2, 5) || !pr.stands("c", g2, 10) {
 		t.Fatalf("count 16: kept 5 %v, 10 %v; want both", pr.stands("c", g2, 5), pr.stands("c", g2, 10))
 	}
-	pr.count = 8
+	pr.count = final
 	return pr, g2
 }
 
-// TestStandingBeyondPublished: the node publishes G2's 8 chunks: c's request of 5 is answered, and
-// the one of 10 goes.
+// TestStandingBeyondPublished: the type's count still 16, the node publishes G2's 8 chunks: c's
+// request of 5 is answered, and the one of 10 goes, past the count the publication gives.
 func TestStandingBeyondPublished(t *testing.T) {
-	pr, g2 := standingBeyond(t)
+	pr, g2 := standingBeyond(t, 16)
 	var shards []Chunk
 	for i := range uint32(8) {
 		shards = append(shards, rigChunk(g2, i))
@@ -399,11 +399,28 @@ func TestStandingBeyondPublished(t *testing.T) {
 	}
 }
 
-// TestStandingBeyondKnown: G2 made known: c's request of 10 goes, and the one of 5 stays.
+// TestStandingBeyondKnown: the type's count 8, G2 made known: c's request of 10 goes, and the one of
+// 5 stays.
 func TestStandingBeyondKnown(t *testing.T) {
-	pr, g2 := standingBeyond(t)
+	pr, g2 := standingBeyond(t, 8)
 	pr.n.Known(pr.now, g2)
 	if !pr.stands("c", g2, 5) || pr.stands("c", g2, 10) {
 		t.Errorf("G2 known: kept 5 %v, 10 %v; want 5 only", pr.stands("c", g2, 5), pr.stands("c", g2, 10))
+	}
+}
+
+// TestAnswerNotNotedAcross: on a row of cells, c's plain WANT of row 0's 1, which the node holds, is
+// answered, and the answer is not noted as pushed through column 1 (seacast.md: an answer from
+// on_want is not noted).
+func TestAnswerNotNotedAcross(t *testing.T) {
+	pr := newCellProbeRig(t)
+	col1 := NewGroupID(TypeColumn, [32]byte{3}, 1)
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(1)})
+	items := pr.writes("c")
+	if got := chunksOf(items, pr.g, 1) + chunksOf(items, col1, 0); got != 1 {
+		t.Fatalf("c's WANT of row 0's 1: written %d, want 1", got)
+	}
+	if e := pr.n.pushed.Of("c", col1); e != nil && e.Bits.Has(0) {
+		t.Errorf("the answer noted as pushed through column 1: %v", e)
 	}
 }
