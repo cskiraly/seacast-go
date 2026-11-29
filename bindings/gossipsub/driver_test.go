@@ -22,7 +22,7 @@ const (
 )
 
 // net is n libp2p hosts on loopback TCP, each with gossipsub and, unless it runs stock gossipsub,
-// a driver as its hooks, its application subscribed to the payload's topic.
+// a driver as its hooks, its application subscribed to the payload's topic unless netOpts says not.
 type net struct {
 	t     *testing.T
 	hosts []host.Host
@@ -42,6 +42,20 @@ func newNetWith(t *testing.T, n int, set func(*gossipsub.Config)) *net {
 // newMixedNet is newNetWith with each host that stock names running stock gossipsub, with the
 // options stock gives it, and no driver.
 func newMixedNet(t *testing.T, n int, set func(*gossipsub.Config), stock map[int][]pubsub.Option) *net {
+	return newNetOpts(t, n, netOpts{set: set, stock: stock})
+}
+
+// netOpts is a net's options: set, stock as for newMixedNet, and the hosts whose application
+// doesn't subscribe to the payload's topic.
+type netOpts struct {
+	set          func(*gossipsub.Config)
+	stock        map[int][]pubsub.Option
+	unsubscribed map[int]bool
+}
+
+// newNetOpts is newNet with o. An unsubscribed host's entry in subs is nil.
+func newNetOpts(t *testing.T, n int, o netOpts) *net {
+	set, stock := o.set, o.stock
 	nt := &net{t: t, rec: &seacasttest.Record{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() {
@@ -76,6 +90,11 @@ func newMixedNet(t *testing.T, n int, set func(*gossipsub.Config), stock map[int
 		if err != nil {
 			t.Fatal(err)
 		}
+		nt.ds = append(nt.ds, d)
+		if o.unsubscribed[i] {
+			nt.subs = append(nt.subs, nil)
+			continue
+		}
 		tp, err := ps.Join(topic)
 		if err != nil {
 			t.Fatal(err)
@@ -84,7 +103,6 @@ func newMixedNet(t *testing.T, n int, set func(*gossipsub.Config), stock map[int
 		if err != nil {
 			t.Fatal(err)
 		}
-		nt.ds = append(nt.ds, d)
 		nt.subs = append(nt.subs, sub)
 	}
 	return nt

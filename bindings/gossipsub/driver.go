@@ -23,7 +23,10 @@ import (
 // Config is a driver's settings.
 type Config struct {
 	// Node is the node's settings (seacast.NewNode). Relations and HostHeartbeat are off on this
-	// binding: the relations are gossipsub's mesh, and the node keeps its own heartbeat.
+	// binding: the relations are gossipsub's mesh, and the node keeps its own heartbeat. JoinedByLink
+	// and KeepAsked are on: gossipsub takes a peer's control entries whether or not it subscribes to
+	// the topic, and a node that doesn't subscribe takes a chunk only as the answer to its ask
+	// (seacast.md §6).
 	Node seacast.Config
 	// Writer is the node's writer's settings (seacast.NewWriter).
 	Writer seacast.WriterConfig
@@ -121,6 +124,8 @@ func New(cfg Config) *Driver {
 	}
 	cfg.Node.Relations = false
 	cfg.Node.HostHeartbeat = false
+	cfg.Node.JoinedByLink = true
+	cfg.Node.KeepAsked = true
 	cfg.Topics = maps.Clone(cfg.Topics)
 	d := &Driver{
 		cfg:      cfg,
@@ -329,6 +334,11 @@ func (d *Driver) Message(from peer.ID, msg *pb.Message) {
 	m, err := wire.DecodeBody(chunkKind(t), msg.GetData())
 	c, ok := m.(wire.Chunk)
 	if err != nil || !ok || c.Group.Type() != t {
+		return
+	}
+	// On a topic the node doesn't subscribe to, a chunk is taken only as the answer to an ask of it
+	// to from (seacast.md §6).
+	if !d.h.Subscribed(msg.GetTopic()) && !d.node.Asked(from, c.Group, c.Index) {
 		return
 	}
 	c.Ref = msg
