@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/snappy"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -165,5 +166,57 @@ func TestOneReplyPerRPC(t *testing.T) {
 	if answered < 0 || asked < 0 || answered != asked || len(rpcs) != 1 {
 		t.Fatalf("the driver's reply: %d RPCs, the answer in RPC %d and the ask in RPC %d; want one RPC with both",
 			len(rpcs), answered, asked)
+	}
+}
+
+// structuredID is chunk c's structured message id, as the driver gives it: its content id over its
+// SSZ, decompressed from the data it travels as.
+func structuredID(t *testing.T, c seacast.Chunk) string {
+	t.Helper()
+	enc, err := wire.Encode(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssz, err := snappy.Decode(nil, enc[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gossipsub.MessageID{Key: c.Group.Key(), Index: c.Index,
+		Content: gossipsub.AltairID(topic, ssz, true)}.Encode()
+}
+
+// An IDONTWANT entry that is not a holding is an opaque id: the driver doesn't answer an ask of a
+// chunk whose id its peer sent that way.
+func TestUnwantedNotAnswered(t *testing.T) {
+	nt, rec := newRecNet(t)
+	h := seacasttest.Payload(5, chunks)
+	if res, err := nt.ds[1].Publish(t.Context(), seacast.PublishInput{Shards: h}); err != nil || res.Refused {
+		t.Fatalf("publish: %+v, %v", res, err)
+	}
+	time.Sleep(time.Second)
+	rec.take()
+
+	b := nt.hosts[1].ID()
+	rec.send(t, b, &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+		Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{structuredID(t, h[1])}}},
+	}}})
+	time.Sleep(500 * time.Millisecond)
+	key := h[0].Group.Key()
+	rec.send(t, b, &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+		Iwant: []*pb.ControlIWant{{MessageIDs: []string{
+			gossipsub.WantIndex{Key: key, Index: 1}.Encode(), gossipsub.WantIndex{Key: key, Index: 2}.Encode()}}},
+	}}})
+	time.Sleep(time.Second)
+
+	var answered []uint32
+	for _, r := range rec.take() {
+		for _, c := range r.chunks {
+			if c.Group == h[0].Group {
+				answered = append(answered, c.Index)
+			}
+		}
+	}
+	if len(answered) != 1 || answered[0] != 2 {
+		t.Fatalf("the driver answered %v of the WANTs of 1 and 2, with 1's id unwanted; want [2]", answered)
 	}
 }

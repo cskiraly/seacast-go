@@ -677,6 +677,13 @@ func (h host) ChunkID(c seacast.Chunk) string {
 	return MessageID{Key: c.Group.Key(), Index: c.Index, Content: content}.Encode()
 }
 
+// Unwanted reports whether end's peer sent id in an IDONTWANT as an opaque id, one that is not a
+// holding, which gossipsub keeps with its own admission and lifetime (§4).
+func (h host) Unwanted(end seacast.End, id string) bool {
+	p, ok := h.d.node.Peer(end)
+	return ok && h.d.h.Unwanted(p, id)
+}
+
 // Scope is the mesh of g's topic.
 func (h host) Scope(g seacast.GroupID) []peer.ID { return h.mesh(g.Type()) }
 
