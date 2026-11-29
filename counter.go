@@ -111,4 +111,9 @@ var counterNames = [nrRules]string{
 	// drop_offer's: a promise closed with the offer that drew it, and a queued ask dropped with it.
 	nrPromiseClosedWithOffer: "PromiseClosedWithOffer",
 	nrAskDroppedWithOffer:    "AskDroppedWithOffer",
+	// A standing request kept and one answered (serve_standing), and a WANT ignored past the asker's
+	// groups not yet open (admitted_group).
+	nrStandingKept:     "StandingKept",
+	nrStandingServed:   "StandingServed",
+	nrWantGroupRefused: "WantGroupRefused",
 }

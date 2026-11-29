@@ -365,7 +365,7 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 		if a.Stock {
 			continue
 		}
-		c, id, probed, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
+		c, id, probed, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false, false)
 		if !ok {
 			continue
 		}
@@ -408,8 +408,9 @@ func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 // chunk a cell, and a chunk's id is its id cell's and its content's (ChunkID), so a row's copy of a
 // cell and its column's twin are one id, which the frame need not hash. probed says that the answer
 // is a probe's (R5): with once, serve takes the probe's cap and exemption on it; without, the caller
-// does, on the answer it keeps.
-func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (c Chunk, cid string, probed, ok bool) {
+// does, on the answer it keeps. An index the node lacks is kept for later (missing): p's probe of
+// our claim while we decode, or a standing request, for an ask marked standing or a DECLARED asker.
+func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, standing, once bool) (c Chunk, cid string, probed, ok bool) {
 	n, p := fr.n, fr.p
 	n.register(g)
 	env := nodeWantEnv[P]{n}
@@ -419,11 +420,14 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
 	fr.askID = ""
-	if v == wantProbeMissing || v == wantProbeAnswer && !n.w.attached(fr.end) {
-		n.keepProbe(p, g, i) // (R5) not stored (we decode), or no queue: answered when stored, or at the attach
+	switch {
+	case v == wantMissing || v == wantProbeMissing:
+		n.missing(p, g, i, v == wantProbeMissing, standing) // answered when stored
 		return Chunk{}, "", false, false
-	}
-	if v != wantAnswer && v != wantProbeAnswer {
+	case v == wantProbeAnswer && !n.w.attached(fr.end):
+		n.keepProbe(p, g, i) // (R5) no queue: answered at the attach
+		return Chunk{}, "", false, false
+	case v != wantAnswer && v != wantProbeAnswer:
 		return Chunk{}, "", false, false
 	}
 	c, cid, count, fromStore, ok := n.fetch(fr.end, g, i, id)
@@ -450,14 +454,8 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	if n.cfg.Retransmissions > 0 {
 		count = n.serveCount(g, i, p) // the cache's count would let a peer pull the limit from each
 	}
-	if n.servePolicy != nil {
-		var t Topic
-		if n.wireTopics != nil {
-			t = n.wireTopics.WireTopic(c)
-		}
-		if !n.servePolicy.AllowServe(fr.end, t) {
-			return Chunk{}, "", false, false
-		}
+	if !n.allowServe(fr.end, c) {
+		return Chunk{}, "", false, false
 	}
 	if n.cfg.Retransmissions > 0 && count > n.cfg.Retransmissions {
 		return Chunk{}, "", false, false
@@ -472,6 +470,19 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	}
 	n.count(nrServe)
 	return c, cid, probed, true
+}
+
+// allowServe is the host's ServePolicy on an answer of c to end, on c's wire topic; true where the
+// host has none.
+func (n *Node[P]) allowServe(end End, c Chunk) bool {
+	if n.servePolicy == nil {
+		return true
+	}
+	var t Topic
+	if n.wireTopics != nil {
+		t = n.wireTopics.WireTopic(c)
+	}
+	return n.servePolicy.AllowServe(end, t)
 }
 
 // serveCount counts an ask of chunk i of g by p that found a copy, and returns its count.

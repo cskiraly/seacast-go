@@ -438,6 +438,8 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.met, g)
 	n.endValidations(g)
 	n.forgetProbe(g)
+	delete(n.standing, g)
+	n.releaseWantGroup(g)
 	n.host.Event(NodeEvent{Kind: EventExpired, Group: g})
 }
 

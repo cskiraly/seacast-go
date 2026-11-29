@@ -88,6 +88,11 @@ type Config struct {
 	// OfferGroupsPerPeer is the most groups whose offers are kept per peer: a further group's offers
 	// are not kept until one of the peer's ages out (OfferTTL) or expires. Zero: no bound.
 	OfferGroupsPerPeer int
+	// WantGroupsPerPeer is the most groups not yet open that one peer's WANTs may name at a time
+	// (seacast.md §4.5's admitted_group, MAX_PENDING_GROUPS): a WANT of a further group is ignored. A
+	// group's place frees when it opens, when the peer's link closes, or when it expires. Zero: no
+	// bound.
+	WantGroupsPerPeer int
 	// OfferTTL is an offer's lifetime from the peer's last offer of its group (seacast-lite.md §8.1):
 	// at the heartbeat's BeatSweep the offers past it go, as drop_offer, and the retry runs for each
 	// chunk whose ask or promise went with them; the tries and the last resorts' counts go OfferTTL

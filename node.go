@@ -119,6 +119,11 @@ type Node[P cmp.Ordered] struct {
 	// (nodeclaimant.go).
 	probeServed map[GroupID]map[P]bool
 	keptProbes  map[GroupID]map[P]uint32
+	// standing is each group's standing requests by index, the peers waiting for the chunk in the
+	// order they asked, and wantGroups each peer's places for groups not yet open that its WANTs
+	// named, kept while WantGroupsPerPeer is set (standing.go).
+	standing   map[GroupID]map[uint32][]P
+	wantGroups map[P]map[GroupID]struct{}
 	// fr is the frame open between Begin and End.
 	fr IncomingFrame[P]
 	// released says whether on_holding, for the holding at hand, released an index (Release): it
@@ -245,6 +250,9 @@ const (
 	nrRetryDeferred
 	nrPromiseClosedWithOffer
 	nrAskDroppedWithOffer
+	nrStandingKept
+	nrStandingServed
+	nrWantGroupRefused
 	nrRules
 )
 
@@ -322,6 +330,7 @@ func (n *Node[P]) AttachQueue(now time.Time, end End, q Queue) QueueRef {
 	if p, ok := n.endPeer[end]; ok {
 		n.rel.QueueOwedRelations(n.relEnv(), p)
 		n.serveKeptOf(p)
+		n.serveStandingOf(p)
 	}
 	return ref
 }
@@ -348,6 +357,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	delete(n.lastOffer, p)
 	n.probesClose(p)
 	n.claimantClose(p)
+	n.standingClose(p)
 	n.rel.Close(p)
 	delete(n.subs, p)
 	for k := range n.queued {
@@ -379,6 +389,7 @@ func (n *Node[P]) Asked(p P, g GroupID, i uint32) bool {
 func (n *Node[P]) Known(now time.Time, g GroupID) {
 	n.now = now
 	n.open[g] = true
+	n.releaseWantGroup(g)
 }
 
 // Frame is one frame from the peer at end (§4's on_frame), through the frame's stages (Begin): its
@@ -439,8 +450,8 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 			if slices.Contains(fr.taken, k) {
 				continue // §4.5: an index is answered once a frame, the index asked
 			}
-			probe := w.Probe || probed && probedIn(ms, w.Group, i)        // (R5) the frame's probe of the index
-			if c, _, _, ok := fr.serve(w.Group, i, "", probe, true); ok { // and an id once
+			probe := w.Probe || probed && probedIn(ms, w.Group, i)                    // (R5) the frame's probe of the index
+			if c, _, _, ok := fr.serve(w.Group, i, "", probe, w.Standing, true); ok { // and an id once
 				fr.answers = append(fr.answers, c)
 				fr.taken = append(fr.taken, k)
 			}
@@ -702,7 +713,9 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		n.hold(c)
 		n.remember(c)
 	}
+	n.releaseWantGroup(chunks[0].Group)
 	for _, c := range chunks {
+		n.serveStanding(c.Group, c.Index)   // §4.10: the WANTs that came before the chunks
 		n.serveKeptProbes(c.Group, c.Index) // (R5) a probe kept while we decoded: its cell is stored (§4.6)
 	}
 	g := chunks[0].Group
