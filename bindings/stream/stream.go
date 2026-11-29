@@ -4,11 +4,12 @@
 // A [Binding] runs one node on a libp2p host through package driver. When a connection to a peer
 // comes up, or the peer opens its stream first, the binding opens one outbound stream to the peer,
 // brings the peer's link up and writes the link's frames there. It reads the peer's frames on the
-// stream the peer opened. A link and its two streams live and end together: when either stream
-// ends or a write on it fails, the link goes down, and while the peer stays connected it comes back
-// after RelinkDelay, with a new stream each way, so both ends start the link afresh and send their
-// JOINs on it. When the last connection to the peer goes, the link goes down. A peer that doesn't
-// speak the protocol gets no link.
+// stream the peer opened last (§2.1: one outbound stream per peer); a peer that opens a new one has
+// started its side of the link afresh. A link and its two streams live and end together: when
+// either stream ends, a write on the outbound one fails, or the peer opens a new stream, the link
+// goes down, and while the peer stays connected it comes back with new streams both ways, so both
+// ends start the link afresh and send their JOINs on it. When the last connection to the peer goes,
+// the link goes down. A peer that doesn't speak the protocol gets no link.
 //
 // The binding has no mesh of its own: the node keeps its own relations, so the Node settings in its
 // driver.Config set Relations.
@@ -27,6 +28,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
+	msmux "github.com/multiformats/go-multistream"
 
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/driver"
@@ -54,7 +56,8 @@ type Config struct {
 	// OpenTimeout bounds the opening of the outbound stream. Zero: DefaultOpenTimeout.
 	OpenTimeout time.Duration
 	// RelinkDelay is the wait, after a link went down while its peer stayed connected, before the
-	// link comes back. Zero: DefaultRelinkDelay.
+	// binding opens its stream again, unless the peer opens its own first. Zero:
+	// DefaultRelinkDelay.
 	RelinkDelay time.Duration
 	// Violation, when set, is told of each frame a peer sent that breaks §1 or §2.2 (an error that
 	// is wire.ErrViolation), before the stream is reset: for the application's peer scoring. It must
@@ -62,23 +65,29 @@ type Config struct {
 	Violation func(p peer.ID, err error)
 }
 
+// errSuperseded ends the reader of a stream that is no longer its peer's current one.
+var errSuperseded = errors.New("stream: the peer's stream was replaced or its link ended")
+
 // Binding is one node on one libp2p host.
 type Binding struct {
 	cfg Config
 	h   host.Host
 	d   *driver.Driver[peer.ID]
 	ctx context.Context // Run's; set before any goroutine of the binding starts
-	wg  sync.WaitGroup  // the readers and the relinks, which Run waits for
+	wg  sync.WaitGroup  // the readers and the binding's own goroutines, which Run waits for
 
-	// lmu orders a peer's link changes, the driver's LinkUp and LinkDown, as the binding decides
-	// them; it is held across those calls. mu guards the maps and is never held across a driver
-	// call, so Peers and the transport's callbacks never wait for the node.
+	// lmu orders what changes a peer's link and what reaches its node: the driver's LinkUp,
+	// LinkDown and Receive are called under it, so no frame of an ended stream reaches a later
+	// link. mu guards the maps and is never held across a driver call, so Peers and the
+	// transport's callbacks never wait for the node.
 	lmu  sync.Mutex
 	mu   sync.Mutex
-	outs map[peer.ID]*sender       // each linked peer's outbound stream
-	busy map[peer.ID]bool          // peers a stream is being opened to
-	gens map[peer.ID]uint64        // each peer's links so far: a link's generation
-	ins  map[network.Stream]uint64 // the streams peers opened, each with its link's generation
+	outs map[peer.ID]*sender        // each linked peer's outbound stream
+	ins  map[peer.ID]network.Stream // the stream each peer opened last, while it lasts
+	busy map[peer.ID]bool           // peers a stream is being opened to
+	// ends counts each peer's link endings: a link or a current stream that ended, a new stream
+	// from the peer, a disconnection. An outbound stream opened across one belongs to no link.
+	ends map[peer.ID]uint64
 }
 
 // New makes a binding of h. The node runs once Run is called.
@@ -97,9 +106,9 @@ func New(h host.Host, cfg Config) *Binding {
 		h:    h,
 		d:    driver.New[peer.ID](cfg.Driver),
 		outs: map[peer.ID]*sender{},
+		ins:  map[peer.ID]network.Stream{},
 		busy: map[peer.ID]bool{},
-		gens: map[peer.ID]uint64{},
-		ins:  map[network.Stream]uint64{},
+		ends: map[peer.ID]uint64{},
 	}
 }
 
@@ -136,17 +145,18 @@ func (b *Binding) Run(ctx context.Context) error {
 	for _, o := range b.outs {
 		o.s.Reset()
 	}
-	clear(b.outs)
-	for s := range b.ins {
+	for _, s := range b.ins {
 		s.Reset()
 	}
+	clear(b.outs)
+	clear(b.ins)
 	b.mu.Unlock()
 	b.wg.Wait()
 	return err
 }
 
 // spawn runs f on a goroutine Run waits for, unless Run is ending. Run's end takes mu once ctx has
-// ended, so a goroutine spawned under mu is one Run waits for.
+// ended, so a goroutine added under mu is one Run waits for.
 func (b *Binding) spawn(f func()) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -157,19 +167,20 @@ func (b *Binding) spawn(f func()) {
 }
 
 // connect opens the outbound stream to p and brings p's link up, unless p is linked or a stream to
-// it is being opened. It never dials: a peer the host is no longer connected to gets no link. An
-// opening that timed out is tried again after RelinkDelay while p stays connected; one p refused
-// is not: a peer that doesn't speak the protocol gets no link.
+// it is being opened. It never dials: a peer the host is no longer connected to gets no link. A
+// stream opened across one of p's link endings is dropped and opened again. An opening that
+// failed is tried again after RelinkDelay while p stays connected, unless p refused the protocol.
 func (b *Binding) connect(p peer.ID) {
-	if p == b.h.ID() || b.ctx.Err() != nil {
+	if p == b.h.ID() {
 		return
 	}
 	b.mu.Lock()
-	if b.outs[p] != nil || b.busy[p] {
+	if b.ctx.Err() != nil || b.outs[p] != nil || b.busy[p] {
 		b.mu.Unlock()
 		return
 	}
 	b.busy[p] = true
+	ends := b.ends[p]
 	b.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(network.WithNoDial(b.ctx, "seacast: a link on a connection"), b.cfg.OpenTimeout)
@@ -180,20 +191,25 @@ func (b *Binding) connect(p peer.ID) {
 	defer b.lmu.Unlock()
 	b.mu.Lock()
 	delete(b.busy, p)
-	if err != nil {
+	connected := b.h.Network().Connectedness(p) == network.Connected
+	switch {
+	case err != nil:
 		b.mu.Unlock()
-		if errors.Is(err, context.DeadlineExceeded) {
+		if connected && !errors.Is(err, msmux.ErrNotSupported[protocol.ID]{}) {
 			b.relinkLater(p)
 		}
 		return
-	}
-	if b.outs[p] != nil || b.h.Network().Connectedness(p) != network.Connected {
+	case b.outs[p] != nil || !connected:
 		b.mu.Unlock()
 		s.Reset()
 		return
+	case b.ends[p] != ends:
+		b.mu.Unlock()
+		s.Reset()
+		b.spawn(func() { b.connect(p) })
+		return
 	}
-	b.gens[p]++
-	o := &sender{b: b, p: p, s: s, gen: b.gens[p]}
+	o := &sender{b: b, p: p, s: s}
 	b.outs[p] = o
 	b.mu.Unlock()
 	if b.d.LinkUp(p, o) != nil {
@@ -204,31 +220,22 @@ func (b *Binding) connect(p peer.ID) {
 	}
 }
 
-// retire takes p's link of generation gen down, with its streams both ways; gen 0 is any link p
-// has. It reports whether it took one down.
-func (b *Binding) retire(p peer.ID, gen uint64) bool {
-	b.lmu.Lock()
-	defer b.lmu.Unlock()
+// endLink takes p's link down, if it has one, with its outbound stream and p's current stream,
+// and counts the ending; it drops what the driver kept from p before a link. lmu is held.
+func (b *Binding) endLink(p peer.ID) {
 	b.mu.Lock()
-	o := b.outs[p]
-	if o == nil || (gen != 0 && o.gen != gen) {
-		b.mu.Unlock()
-		return false
-	}
+	o, in := b.outs[p], b.ins[p]
 	delete(b.outs, p)
-	var ins []network.Stream
-	for s, g := range b.ins {
-		if g == o.gen && s.Conn().RemotePeer() == p {
-			ins = append(ins, s)
-		}
-	}
+	delete(b.ins, p)
+	b.ends[p]++
 	b.mu.Unlock()
 	b.d.LinkDown(p)
-	o.s.Reset()
-	for _, s := range ins {
-		s.Reset() // its reader ends; its link is gone already
+	if o != nil {
+		o.s.Reset()
 	}
-	return true
+	if in != nil {
+		in.Reset()
+	}
 }
 
 // relinkLater brings p's link back after RelinkDelay, if p is still connected.
@@ -246,48 +253,42 @@ func (b *Binding) relinkLater(p peer.ID) {
 	})
 }
 
-// disconnect takes p's link down once the host has no connection to p left, and drops the frames
-// the driver kept from p before a link.
+// disconnect takes p's link down once the host has no connection to p left.
 func (b *Binding) disconnect(p peer.ID) {
+	b.lmu.Lock()
+	defer b.lmu.Unlock()
 	if b.h.Network().Connectedness(p) == network.Connected {
 		return
 	}
-	if !b.retire(p, 0) {
-		b.lmu.Lock()
-		b.d.LinkDown(p) // no link: drops what the driver kept from p
-		b.lmu.Unlock()
-	}
+	b.endLink(p)
 }
 
 // inbound reads the frames a peer writes on a stream it opened and hands each message to the node
 // as a frame of its own (§2.2). A message of a kind this version doesn't define is skipped (§1.1).
-// A stream that ends, or breaks a rule, ends its link too: the link it belongs to is the one up
-// when it was opened, or else the next.
+// The stream becomes the peer's current one: an older one ends, and its link with it. When the
+// current stream ends, or breaks a rule, its link ends too.
 func (b *Binding) inbound(s network.Stream) {
 	p := s.Conn().RemotePeer()
+	b.lmu.Lock()
 	b.mu.Lock()
 	if b.ctx.Err() != nil {
 		b.mu.Unlock()
+		b.lmu.Unlock()
 		s.Reset()
 		return
 	}
 	b.wg.Add(1)
 	defer b.wg.Done()
-	gen := b.gens[p] + 1
-	if o := b.outs[p]; o != nil {
-		gen = o.gen
-	}
-	b.ins[s] = gen
-	linked := b.outs[p] != nil
+	reopened := b.ins[p] != nil
 	b.mu.Unlock()
-	if !linked {
-		b.spawn(func() { b.connect(p) }) // the peer linked first
+	if reopened {
+		b.endLink(p) // the peer started its side afresh
 	}
-	defer func() {
-		b.mu.Lock()
-		delete(b.ins, s)
-		b.mu.Unlock()
-	}()
+	b.mu.Lock()
+	b.ins[p] = s
+	b.mu.Unlock()
+	b.lmu.Unlock()
+	b.spawn(func() { b.connect(p) })
 
 	r := bufio.NewReader(s)
 	for {
@@ -300,19 +301,45 @@ func (b *Binding) inbound(s network.Stream) {
 			}
 		}
 		if err == nil {
-			if b.d.Receive(p, seacast.Frame{m}) == nil {
+			if err = b.deliver(p, s, m); err == nil {
 				continue
 			}
-			err = driver.ErrStopped
 		}
 		if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
 			b.cfg.Violation(p, err)
 		}
 		s.Reset()
-		if b.ctx.Err() == nil && b.retire(p, gen) {
-			b.relinkLater(p)
-		}
+		b.ended(p, s)
 		return
+	}
+}
+
+// deliver hands the node m from s, if s is still p's current stream.
+func (b *Binding) deliver(p peer.ID, s network.Stream, m wire.Message) error {
+	b.lmu.Lock()
+	defer b.lmu.Unlock()
+	b.mu.Lock()
+	current := b.ins[p] == s
+	b.mu.Unlock()
+	if !current {
+		return errSuperseded
+	}
+	return b.d.Receive(p, seacast.Frame{m})
+}
+
+// ended ends p's link after s, its current stream, ended, and brings it back after RelinkDelay.
+// A stream that is no longer current ended with its link already.
+func (b *Binding) ended(p peer.ID, s network.Stream) {
+	b.lmu.Lock()
+	b.mu.Lock()
+	current := b.ctx.Err() == nil && b.ins[p] == s
+	b.mu.Unlock()
+	if current {
+		b.endLink(p)
+	}
+	b.lmu.Unlock()
+	if current {
+		b.relinkLater(p)
 	}
 }
 
@@ -321,7 +348,6 @@ type sender struct {
 	b   *Binding
 	p   peer.ID
 	s   network.Stream
-	gen uint64
 	buf []byte
 }
 
@@ -330,13 +356,24 @@ type sender struct {
 func (o *sender) Send(ctx context.Context, msgs []wire.Message) error {
 	err := o.send(ctx, msgs)
 	if err != nil && ctx.Err() == nil {
-		o.b.spawn(func() {
-			if o.b.retire(o.p, o.gen) {
-				o.b.relinkLater(o.p)
-			}
-		})
+		o.b.spawn(func() { o.b.fail(o) })
 	}
 	return err
+}
+
+// fail ends o's link, if o is still its peer's sender, and brings it back after RelinkDelay.
+func (b *Binding) fail(o *sender) {
+	b.lmu.Lock()
+	b.mu.Lock()
+	current := b.outs[o.p] == o
+	b.mu.Unlock()
+	if current {
+		b.endLink(o.p)
+	}
+	b.lmu.Unlock()
+	if current {
+		b.relinkLater(o.p)
+	}
 }
 
 func (o *sender) send(ctx context.Context, msgs []wire.Message) error {
@@ -347,10 +384,17 @@ func (o *sender) send(ctx context.Context, msgs []wire.Message) error {
 			return err
 		}
 	}
-	// A stream that takes no deadline writes until ctx ends, which the AfterFunc turns into a reset.
+	// A stream that takes no deadline writes until ctx ends, which the AfterFunc turns into a
+	// reset; Send returns only after a reset it started.
 	_ = o.s.SetWriteDeadline(time.Now().Add(o.b.cfg.WriteTimeout))
-	stop := context.AfterFunc(ctx, func() { o.s.Reset() })
-	defer stop()
+	reset := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		o.s.Reset()
+		close(reset)
+	})
 	_, err := o.s.Write(o.buf)
+	if !stop() {
+		<-reset
+	}
 	return err
 }
