@@ -58,6 +58,7 @@ const (
 	payloadFixed = PayloadContextLen + 32 + DescriptorLen + 4 + 4 + 4
 	cellFixed    = GroupIDLen + 4 + BytesPerCell + KZGProofLen + 4
 	maxHeaderLen = HeaderFixedLen + MaxBlobCommitments*KZGCommitmentLen
+	maxCellBody  = cellFixed + 4 + maxHeaderLen
 )
 
 // MaxBody is a kind's bound on its body, uncompressed (§1.4): 17, 7 and 6 for JOIN, GRAFT and
@@ -78,7 +79,7 @@ func MaxBody(k Kind) int {
 	case KindPayloadChunk:
 		return payloadFixed + MaxProofSteps*32 + MaxSegmentSize
 	case KindCellChunk:
-		return cellFixed + 4 + maxHeaderLen
+		return maxCellBody
 	}
 	return 0
 }
@@ -95,9 +96,9 @@ func maxWireBody(k Kind) int {
 	return n
 }
 
-// MaxFrameLen is the longest len(kind || body) that a known kind allows. A frame of an unknown kind
-// is held to it too (§1.1, §1.4).
-var MaxFrameLen = 1 + maxWireBody(KindCellChunk)
+// MaxFrameLen is the longest len(kind || body) that a known kind allows: a cell's, at its snappy
+// worst case (maxWireBody). A frame of an unknown kind is held to it too (§1.1, §1.4).
+const MaxFrameLen = 1 + 32 + maxCellBody + maxCellBody/6
 
 var (
 	// ErrUnknownKind is a message of a kind this version doesn't define, or of the reserved
@@ -454,10 +455,10 @@ func readUvarint(r *bufio.Reader) (uint64, error) {
 			}
 			return 0, err
 		}
-		if i == 3 {
-			return 0, violation("a frame's length of more than 3 bytes")
-		}
 		x |= uint64(b&0x7f) << (7 * i)
+		if b >= 0x80 && i == 2 {
+			return 0, violation("a frame's length of more than 3 bytes") // decided without a fourth
+		}
 		if b < 0x80 {
 			if b == 0 && i > 0 {
 				return 0, violation("a frame's length not minimally encoded")

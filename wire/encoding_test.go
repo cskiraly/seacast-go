@@ -394,6 +394,7 @@ func TestEncodingFrames(t *testing.T) {
 		"length 0":            {0x00},
 		"not minimal":         {0x81, 0x00, 0x09}, // 1, not minimally: the frame would read
 		"4 bytes":             {0x80, 0x80, 0x80, 0x01},
+		"3 continuing bytes":  {0x80, 0x80, 0x80},                              // refused before a fourth is read
 		"over MaxFrameLen":    append(binary.AppendUvarint(nil, 232306), 0x09), // nothing after: refused unread
 		"JOIN over its bound": {19, 0x01},
 		"HAVE over its bound": append(binary.AppendUvarint(nil, 1066), 0x04),
