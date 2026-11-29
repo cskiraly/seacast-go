@@ -3,7 +3,7 @@ module github.com/cskiraly/seacast-go/bindings/stream
 go 1.26.6
 
 require (
-	github.com/cskiraly/seacast-go v0.2.0
+	github.com/cskiraly/seacast-go v0.3.0
 	github.com/libp2p/go-libp2p v0.51.0
 	github.com/multiformats/go-multistream v0.6.1
 )
@@ -95,7 +95,3 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
-
-// The core this binding is developed against, until the core's release that has the driver and
-// wire packages: at that release this replace goes, and the require names it.
-replace github.com/cskiraly/seacast-go => ../..
