@@ -1569,6 +1569,73 @@ func (w *Writer) dropTiedAsks(end End, g GroupID, i uint32) []endAsk {
 	return dropAsks([]*writerEnd{we}, func(a AskItem) bool { return a.Ask.Cell.Group == g && a.Ask.Cell.Index == i })
 }
 
+// DropStockAsks takes the asks of stock message id out of end's queue, unwritten, as the host drops
+// the offer they answered (seacast.md §4.2's bullet): each stock ask of id (an AskItem with Stock)
+// with its item, and, through strip, those the host's own parts carry (an item's Wire). strip
+// returns the part without id's asks and how many it took, nil when nothing else is left in it; nil
+// strip leaves the parts alone. An item left with nothing goes, and an entry left with no item. The
+// node's own asks stay, which the node drops itself, and so does a batch the writer has popped. It
+// returns how many asks it took.
+func (w *Writer) DropStockAsks(end End, id string, strip func(wire any) (rest any, took int)) int {
+	w.mu.Lock()
+	we := w.ends[end]
+	w.mu.Unlock()
+	if we == nil {
+		return 0
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	q := we.q
+	if q == nil {
+		return 0
+	}
+	n := 0
+	q.Lock()
+	defer q.Unlock()
+	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
+		for k := q.Len(lane) - 1; k >= 0; k-- {
+			e := q.At(lane, k)
+			var kept []EntryItem
+			changed := false
+			for j, it := range e.Items {
+				took := 0
+				if a := it.Ask; a != nil && a.Ask.Stock && a.Ask.WireID == id {
+					took, it = 1, EntryItem{}
+				} else if it.Wire != nil && strip != nil {
+					var rest any
+					if rest, took = strip(it.Wire); took > 0 {
+						it.Wire = rest
+					}
+				}
+				if took == 0 {
+					if changed {
+						kept = append(kept, it)
+					}
+					continue
+				}
+				n += took
+				if !changed {
+					changed = true
+					kept = append(make([]EntryItem, 0, len(e.Items)), e.Items[:j]...)
+				}
+				if it.Msg != nil || it.Ask != nil || it.Wire != nil {
+					kept = append(kept, it)
+				}
+			}
+			if !changed {
+				continue
+			}
+			if len(kept) == 0 {
+				q.Remove(lane, k)
+			} else {
+				e.Items = kept
+				q.Replace(lane, k, e)
+			}
+		}
+	}
+	return n
+}
+
 // queueOwed is queue_owed_relations and the owed answers of next_to_send, under we's lock: owed
 // relations in order while the queue takes them, a JOIN on the urgent lane, then the owed answers
 // while the queue takes them, each marked a replay, which takes no place from a later push. Each

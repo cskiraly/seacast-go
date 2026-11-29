@@ -1,6 +1,7 @@
 package seacast
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -115,5 +116,104 @@ func TestWriterDropQueuedAsks(t *testing.T) {
 	}
 	if len(taken) != 2 || taken[1] != e1 || taken[5] != e2 {
 		t.Errorf("asks taken: %v", taken)
+	}
+}
+
+// stockWire is a test host's own part: the stock ids it asks.
+type stockWire []string
+
+// TestWriterDropStockAsks: the host drops the asks of a stock message still queued to a peer, as when
+// it drops the offer they answered. Each stock ask of the id leaves with its item, and the host's own
+// parts lose the id's asks through its strip; an item left with nothing goes, and an entry left with
+// no item. The node's own ask by the same id stays, as does what else an entry carries, and another
+// peer's queue.
+func TestWriterDropStockAsks(t *testing.T) {
+	const g = GroupID("g")
+	stock := func(id ItemID, wid string) EntryItem {
+		return EntryItem{ID: id, Ask: &AskItem{Item: id, Ask: WireAsk{WireID: wid, Stock: true}, Purpose: AskOnOffer}}
+	}
+	own := askOf(5, g, 0)
+	own.Ask.Ask.WireID, own.Ask.Ask.ByIndex = "m", false // the node's ask by the chunk's id
+	strip := func(w any) (any, int) {
+		ids, ok := w.(stockWire)
+		if !ok {
+			return w, 0
+		}
+		var rest stockWire
+		for _, id := range ids {
+			if id != "m" {
+				rest = append(rest, id)
+			}
+		}
+		if len(rest) == len(ids) {
+			return w, 0
+		}
+		if len(rest) == 0 {
+			return nil, len(ids)
+		}
+		return rest, len(ids) - len(rest)
+	}
+	queued := func(q Queue) string {
+		q.Lock()
+		defer q.Unlock()
+		var entries []string
+		for _, l := range [...]Lane{LaneUrgent, LaneNormal} {
+			for k := range q.Len(l) {
+				var parts []string
+				for _, it := range q.At(l, k).Items {
+					switch {
+					case it.Ask != nil && it.Ask.Ask.Stock:
+						parts = append(parts, "stock:"+it.Ask.Ask.WireID)
+					case it.Wire != nil:
+						parts = append(parts, fmt.Sprintf("wire:%v", it.Wire))
+					default:
+						parts = append(parts, describe(Entry{Items: []EntryItem{it}}))
+					}
+				}
+				entries = append(entries, strings.Join(parts, " "))
+			}
+		}
+		return strings.Join(entries, " | ")
+	}
+	fill := func(r *writerRig, e1, e2 End) {
+		r.w.Enqueue(e1, Entry{ID: 1, Items: []EntryItem{stock(1, "m"), stock(2, "o")}})
+		r.w.Enqueue(e1, Entry{ID: 2, Items: []EntryItem{{ID: 3, Wire: stockWire{"m", "o"}}}})
+		r.w.Enqueue(e1, Entry{ID: 3, Items: []EntryItem{{ID: 4, Wire: stockWire{"m"}}}})
+		r.w.Enqueue(e1, Entry{ID: 4, Items: []EntryItem{own, pushOf(6, g, 1)}})
+		r.w.Enqueue(e2, Entry{ID: 5, Items: []EntryItem{stock(7, "m")}})
+	}
+
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	q1, q2 := NewQueue(8, nil), NewQueue(8, nil)
+	e1, _ := r.end(1, q1)
+	e2, _ := r.end(2, q2)
+	fill(r, e1, e2)
+	if n := r.w.DropStockAsks(e1, "m", strip); n != 3 {
+		t.Errorf("asks taken: %d, want 3", n)
+	}
+	if got, want := queued(q1), "stock:o | wire:[o] | ask:g/0 g/1"; got != want {
+		t.Errorf("queued to 1: %q, want %q", got, want)
+	}
+	if got, want := queued(q2), "stock:m"; got != want {
+		t.Errorf("queued to 2: %q, want %q", got, want)
+	}
+	if n := r.w.DropStockAsks(e1, "m", strip); n != 0 {
+		t.Errorf("a second drop took %d, want 0", n)
+	}
+	if n := r.w.DropStockAsks(End{kind: ExchangeLink, number: 9, generation: 1}, "m", strip); n != 0 {
+		t.Errorf("a drop at an unknown end took %d, want 0", n)
+	}
+
+	// Without a strip, only the typed stock asks go.
+	r = newWriterRig(t, wideRoom, WriterConfig{})
+	q1, q2 = NewQueue(8, nil), NewQueue(8, nil)
+	e1, _ = r.end(1, q1)
+	e2, _ = r.end(2, q2)
+	fill(r, e1, e2)
+	if n := r.w.DropStockAsks(e1, "m", nil); n != 1 {
+		t.Errorf("asks taken without a strip: %d, want 1", n)
+	}
+	if got, want := queued(q1), "stock:o | wire:[m o] | wire:[m] | ask:g/0 g/1"; got != want {
+		t.Errorf("queued to 1 without a strip: %q, want %q", got, want)
 	}
 }
