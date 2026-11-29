@@ -10,4 +10,8 @@
 //
 // A message is a value of one of the types [Join], [Graft], [Prune], [Have], [Want], [Chunk] and
 // [Evidence], never a pointer to one.
+//
+// The encoding of the messages without a chunk, and the frame, are shared by broadcast and
+// sampling. Of the two chunk kinds, the payload's (payload.go) is broadcast's alone, and a cell's
+// with its header and [IDCell] (cell.go) is sampling's alone.
 package wire

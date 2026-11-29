@@ -31,34 +31,14 @@ const (
 	KindEvidence     Kind = 0x08 // reserved: no object type defines evidence in this version ([D6])
 )
 
-// The sizes the bounds are made of (§1.2, §1.4).
+// The sizes the bounds of the messages without a chunk are made of (§1.2, §1.4). The chunks' are
+// with their encodings, in payload.go and cell.go.
 const (
-	// DescriptorLen is the payload's SegmentDescriptor, which its chunk carries under design A
-	// (seacast-lite.md §1), the design this encoding implements.
-	DescriptorLen = 51
-	// PayloadContextLen is what the payload's chunk carries before its group: the slot (uint64) and
-	// the beacon block root. The core passes it through as Chunk.Context.
-	PayloadContextLen = 8 + 32
-	MaxProofSteps     = 14        // the payload's proof: List[Bytes32, 14]
-	MaxSegmentSize    = 32 * 1024 // the payload's data: ByteList[MAX_SEGMENT_SIZE]
-	BytesPerCell      = 2048
-	KZGProofLen       = 48
-	// HeaderFixedLen is the fixed part of a cell's PartialDataColumnHeader: the commitments'
-	// offset, the SignedBeaconBlockHeader (208) and the inclusion proof (4 × 32). Each commitment
-	// adds KZGCommitmentLen.
-	HeaderFixedLen     = 4 + 208 + 4*32
-	KZGCommitmentLen   = 48
-	MaxBlobCommitments = 4096 // MAX_BLOB_COMMITMENTS_PER_BLOCK
-
-	joinLen      = 1 + 4 + 1 + 8 + 1 + 2
-	graftLen     = 1 + 2 + 2 + 1 + 1
-	pruneLen     = 1 + 2 + 2 + 1
-	haveFixed    = GroupIDLen + 1 + 4
-	wantFixed    = GroupIDLen + 1 + 1 + 4
-	payloadFixed = PayloadContextLen + 32 + DescriptorLen + 4 + 4 + 4
-	cellFixed    = GroupIDLen + 4 + BytesPerCell + KZGProofLen + 4
-	maxHeaderLen = HeaderFixedLen + MaxBlobCommitments*KZGCommitmentLen
-	maxCellBody  = cellFixed + 4 + maxHeaderLen
+	joinLen   = 1 + 4 + 1 + 8 + 1 + 2
+	graftLen  = 1 + 2 + 2 + 1 + 1
+	pruneLen  = 1 + 2 + 2 + 1
+	haveFixed = GroupIDLen + 1 + 4
+	wantFixed = GroupIDLen + 1 + 1 + 4
 )
 
 // MaxBody is a kind's bound on its body, uncompressed (§1.4): 17, 7 and 6 for JOIN, GRAFT and
@@ -209,61 +189,31 @@ func boolByte(b bool) byte {
 	return 0
 }
 
-// chunkSSZ is a chunk's kind and its SSZ, uncompressed.
-//   - The payload's (0x06) is seacast-lite.md §2's Chunk under design A: Context (the slot and the
-//     beacon block root), the group's key, Header (the descriptor), the index, the proof (Proof,
-//     its steps of 32 bytes in order) and Data. Its group is GroupId(0, key, 0) (§1.2).
-//   - A cell's (0x07) is CellChunk: the group, the index, the cell (Data), the KZG proof (Proof),
-//     and the header list: empty, or Header, one PartialDataColumnHeader's SSZ.
+// chunkSSZ is a chunk's kind and its SSZ, uncompressed: the payload's (0x06, payloadSSZ) or a
+// cell's (0x07, cellSSZ), by its group's type.
 func chunkSSZ(c Chunk) (Kind, []byte, error) {
 	if !c.Group.Valid() {
 		return 0, nil, errors.New("seacast: a chunk's group is not a GroupId")
 	}
+	var (
+		k   Kind
+		b   []byte
+		err error
+	)
 	switch c.Group.Type() {
 	case TypePayload:
-		switch {
-		case c.Group.Index() != 0:
-			return 0, nil, errors.New("seacast: the payload's group has index 0")
-		case len(c.Context) != PayloadContextLen || len(c.Header) != DescriptorLen:
-			return 0, nil, errors.New("seacast: the payload's chunk needs its slot, block root and descriptor")
-		case len(c.Proof)%32 != 0 || len(c.Proof) > MaxProofSteps*32 || len(c.Data) > MaxSegmentSize:
-			return 0, nil, errors.New("seacast: the payload's proof or data out of bounds")
-		}
-		key := c.Group.Key()
-		b := make([]byte, 0, payloadFixed+len(c.Proof)+len(c.Data))
-		b = append(append(append(b, c.Context...), key[:]...), c.Header...)
-		b = binary.LittleEndian.AppendUint32(b, c.Index)
-		b = binary.LittleEndian.AppendUint32(b, payloadFixed)
-		b = binary.LittleEndian.AppendUint32(b, uint32(payloadFixed+len(c.Proof)))
-		return KindPayloadChunk, append(append(b, c.Proof...), c.Data...), nil
+		k = KindPayloadChunk
+		b, err = payloadSSZ(c)
 	case TypeColumn, TypeRow:
-		switch {
-		case len(c.Data) != BytesPerCell || len(c.Proof) != KZGProofLen:
-			return 0, nil, errors.New("seacast: a cell is 2 048 bytes and its proof 48")
-		case len(c.Header) > 0 && !validHeader(c.Header):
-			return 0, nil, errors.New("seacast: a cell's header is not a PartialDataColumnHeader")
-		}
-		b := make([]byte, 0, cellFixed+4+len(c.Header))
-		b = binary.LittleEndian.AppendUint32(append(b, c.Group...), c.Index)
-		b = append(append(b, c.Data...), c.Proof...)
-		b = binary.LittleEndian.AppendUint32(b, cellFixed)
-		if len(c.Header) > 0 {
-			b = append(binary.LittleEndian.AppendUint32(b, 4), c.Header...)
-		}
-		return KindCellChunk, b, nil
+		k = KindCellChunk
+		b, err = cellSSZ(c)
+	default:
+		return 0, nil, fmt.Errorf("seacast: object type %d has no chunk kind", c.Group.Type())
 	}
-	return 0, nil, fmt.Errorf("seacast: object type %d has no chunk kind", c.Group.Type())
-}
-
-// validHeader says whether h has a PartialDataColumnHeader's shape: the fixed part, with the
-// commitments' offset at its end, then whole commitments, at most MaxBlobCommitments. Its
-// contents are the object type's to check.
-func validHeader(h []byte) bool {
-	if len(h) < HeaderFixedLen || binary.LittleEndian.Uint32(h) != HeaderFixedLen {
-		return false
+	if err != nil {
+		return 0, nil, err
 	}
-	n := len(h) - HeaderFixedLen
-	return n%KZGCommitmentLen == 0 && n/KZGCommitmentLen <= MaxBlobCommitments
+	return k, b, nil
 }
 
 // Decode reads one encoded message, kind || body.
@@ -352,51 +302,6 @@ func DecodeBody(k Kind, body []byte) (Message, error) {
 }
 
 func clone(b []byte) []byte { return append([]byte(nil), b...) }
-
-func payloadChunkOf(b []byte) (Message, error) {
-	if len(b) < payloadFixed {
-		return nil, violation("the payload's chunk of %d bytes", len(b))
-	}
-	po := binary.LittleEndian.Uint32(b[payloadFixed-8:])
-	do := binary.LittleEndian.Uint32(b[payloadFixed-4:])
-	switch {
-	case po != payloadFixed || do < po || uint64(do) > uint64(len(b)):
-		return nil, violation("the payload's chunk: offsets %d, %d", po, do)
-	case (do-po)%32 != 0 || (do-po)/32 > MaxProofSteps:
-		return nil, violation("the payload's chunk: a proof of %d bytes", do-po)
-	case len(b)-int(do) > MaxSegmentSize:
-		return nil, violation("the payload's chunk: %d bytes of data", len(b)-int(do))
-	}
-	var key [32]byte
-	copy(key[:], b[PayloadContextLen:])
-	return Chunk{
-		Group:   NewGroupID(TypePayload, key, 0),
-		Index:   binary.LittleEndian.Uint32(b[PayloadContextLen+32+DescriptorLen:]),
-		Context: clone(b[:PayloadContextLen]),
-		Header:  clone(b[PayloadContextLen+32 : PayloadContextLen+32+DescriptorLen]),
-		Proof:   clone(b[po:do]),
-		Data:    clone(b[do:]),
-	}, nil
-}
-
-func cellChunkOf(b []byte) (Message, error) {
-	if len(b) < cellFixed || binary.LittleEndian.Uint32(b[cellFixed-4:]) != cellFixed {
-		return nil, violation("a cell's chunk: its fixed part")
-	}
-	c := Chunk{
-		Group: GroupID(b[:GroupIDLen]),
-		Index: binary.LittleEndian.Uint32(b[GroupIDLen:]),
-		Data:  clone(b[GroupIDLen+4 : GroupIDLen+4+BytesPerCell]),
-		Proof: clone(b[GroupIDLen+4+BytesPerCell : cellFixed-4]),
-	}
-	if h := b[cellFixed:]; len(h) > 0 { // a list of one: its element's offset, then the element
-		if len(h) < 4 || binary.LittleEndian.Uint32(h) != 4 || !validHeader(h[4:]) {
-			return nil, violation("a cell's header list")
-		}
-		c.Header = clone(h[4:])
-	}
-	return c, nil
-}
 
 // AppendFrame appends m's frame on the libp2p stream binding's stream (§2.2):
 // uvarint(len(kind || body)) || kind || body.
@@ -492,18 +397,4 @@ func ChunkID(c Chunk) (string, error) {
 	}
 	id := binary.LittleEndian.AppendUint32([]byte(g), row)
 	return string(append(id, h[:20]...)), nil
-}
-
-// IDCell is the cell that names index i of g in its chunk's id (ChunkID): its own, but a row's cell
-// is named in its column, whose GroupId is the cell's index in the row and whose index is the row's.
-// A row's copy of a cell and its column's twin so share one id cell. ok is false for a row's index
-// past a GroupId's.
-func IDCell(g GroupID, i uint32) (GroupID, uint32, bool) {
-	if g.Type() != TypeRow {
-		return g, i, true
-	}
-	if i > 0xffff {
-		return "", 0, false
-	}
-	return NewGroupID(TypeColumn, g.Key(), uint16(i)), uint32(g.Index()), true
 }
