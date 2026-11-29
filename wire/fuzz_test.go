@@ -7,6 +7,8 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/golang/snappy"
+
 	"github.com/cskiraly/seacast-go/wire"
 )
 
@@ -24,7 +26,29 @@ func seeds() []wire.Message {
 		wire.Want{Group: g, Bits: bits, Standing: true, Hops: 2},
 		wire.Chunk{Group: g, Index: 1, Context: make([]byte, wire.PayloadContextLen),
 			Header: make([]byte, wire.DescriptorLen), Data: []byte("a chunk's data")},
+		cell(),
 	}
+}
+
+// cell is a column's cell chunk, with no header.
+func cell() wire.Chunk {
+	return wire.Chunk{Group: wire.NewGroupID(wire.TypeColumn, [32]byte{0xce}, 3), Index: 1,
+		Data: make([]byte, wire.BytesPerCell), Proof: make([]byte, wire.KZGProofLen)}
+}
+
+// payloadNamedCell is the body of a cell chunk whose group names the payload type, which has no
+// cells.
+func payloadNamedCell(t testing.TB) []byte {
+	enc, err := wire.Encode(cell())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssz, err := snappy.Decode(nil, enc[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	ssz[0] = byte(wire.TypePayload)
+	return snappy.Encode(nil, ssz)
 }
 
 // FuzzDecode checks that Decode never panics, and that an encoding is a fixed point after one
@@ -41,6 +65,7 @@ func FuzzDecode(f *testing.F) {
 	f.Add([]byte{0x09, 0x01})                  // an unknown kind
 	f.Add([]byte{byte(wire.KindHave), 0x00})   // a body too short
 	f.Add([]byte{byte(wire.KindPayloadChunk)}) // a chunk with no body
+	f.Add(append([]byte{byte(wire.KindCellChunk)}, payloadNamedCell(f)...))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		m, err := wire.Decode(b)
 		if err != nil {

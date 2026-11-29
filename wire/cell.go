@@ -55,9 +55,14 @@ func validHeader(h []byte) bool {
 	return n%KZGCommitmentLen == 0 && n/KZGCommitmentLen <= MaxBlobCommitments
 }
 
+// cellChunkOf is the cell chunk whose SSZ is b. Its group names a column or a row, the types with
+// cells.
 func cellChunkOf(b []byte) (Message, error) {
 	if len(b) < cellFixed || binary.LittleEndian.Uint32(b[cellFixed-4:]) != cellFixed {
 		return nil, violation("a cell's chunk: its fixed part")
+	}
+	if t := TypeID(b[0]); t != TypeColumn && t != TypeRow {
+		return nil, violation("a cell's chunk naming type %d", t)
 	}
 	c := Chunk{
 		Group: GroupID(b[:GroupIDLen]),
