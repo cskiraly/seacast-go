@@ -10,6 +10,8 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -32,9 +34,10 @@ import (
 	"github.com/cskiraly/seacast-go/wire"
 )
 
-// pq-silver's topic ids for the payload: the fork digest's 4 bytes, then the topic's name.
+// pq-silver's topic ids for the payload: the fork digest's 4 bytes, then the topic's name. The digest
+// is the one the test nodes put in their JOINs (seacasttest.NodeConfig).
 var (
-	silverDigest       = "\xaa\xbb\xcc\xdd"
+	silverDigest       = "\x01\x02\x03\x04"
 	silverChunkTopic   = silverDigest + "execution_payload_segment"
 	silverControlTopic = silverDigest + "execution_payload_segment_control"
 )
@@ -322,6 +325,11 @@ func TestSilverSingleStream(t *testing.T) {
 		if f.topic != c {
 			t.Errorf("%T on %q, want everything on %q", f.msg, f.topic, c)
 		}
+	}
+	sn.sp.mu.Lock()
+	defer sn.sp.mu.Unlock()
+	if len(sn.sp.in) != 1 || sn.sp.in[c] == nil {
+		t.Errorf("our node opened streams for %v, want only %q", slices.Collect(maps.Keys(sn.sp.in)), c)
 	}
 }
 

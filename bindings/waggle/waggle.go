@@ -80,7 +80,7 @@ type Config struct {
 	// type but not its name. Nil: DefaultTopicName.
 	TopicName func(seacast.TypeID) string
 	// ControlTopicName is a type's control topic, which carries its messages without pieces. Nil:
-	// DefaultControlTopicName.
+	// the type's TopicName and "/control".
 	ControlTopicName func(seacast.TypeID) string
 	// SingleStream puts all of a type's messages on its topic, as §3 has it, with no control topic.
 	SingleStream bool
@@ -153,7 +153,8 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		cfg.TopicName = DefaultTopicName
 	}
 	if cfg.ControlTopicName == nil {
-		cfg.ControlTopicName = DefaultControlTopicName
+		topic := cfg.TopicName
+		cfg.ControlTopicName = func(t seacast.TypeID) string { return topic(t) + "/control" }
 	}
 	var types []seacast.TypeID
 	var names []string

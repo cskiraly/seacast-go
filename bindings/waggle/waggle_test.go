@@ -439,3 +439,39 @@ func TestEncodeFailureRelinks(t *testing.T) {
 		t.Errorf("node 1 completed the valid group %d times, want 1", k)
 	}
 }
+
+// TestControlTopicFollowsTopicName checks that the control topic's default name is the configured
+// topic name and "/control", so that bindings with names of their own don't collide on one Waggle.
+func TestControlTopicFollowsTopicName(t *testing.T) {
+	name := func(ty seacast.TypeID) string { return fmt.Sprintf("/custom/%d", ty) }
+	run := func(taken string) error {
+		h, err := libp2p.New(libp2p.NoListenAddrs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		w := gw.NewWaggle()
+		w.Start()
+		defer w.Close()
+		tp, err := w.NewTopic(taken, 0, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tp.Close()
+		b, err := waggle.New(h, w, waggle.Config{TopicName: name, Driver: driver.Config{
+			Node: seacasttest.NodeConfig(), Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		return b.Run(ctx)
+	}
+	if err := run(waggle.DefaultControlTopicName(seacast.TypePayload)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("with the default control topic taken, Run returned %v, want context.Canceled", err)
+	}
+	ctl := name(seacast.TypePayload) + "/control"
+	if err := run(ctl); err == nil || errors.Is(err, context.Canceled) {
+		t.Fatalf("with %s taken, Run returned %v, want the topic's error", ctl, err)
+	}
+}
