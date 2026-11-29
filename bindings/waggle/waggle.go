@@ -3,11 +3,15 @@
 // binding.
 //
 // A [Binding] runs one node through package driver on a [gw.Waggle] that the application has set
-// up on its libp2p host (go-waggle's libp2p.ConfigureHost). It makes a topic for each object type
-// it runs and subscribes to it. A peer's link comes up once the peer has subscribed to all of them,
-// which is when Waggle lets the node send to it, and goes down when the peer's subscription or its
-// connection goes. Waggle sends to a peer only on the stream of that peer's subscription, so the
-// node's JOIN, the first message on a new link, is the first the peer reads on the topic.
+// up on its libp2p host (go-waggle's libp2p.ConfigureHost). For each object type it runs, it makes
+// two topics and subscribes to them: the type's chunks go on one, and the messages without pieces
+// (JOIN, GRAFT, PRUNE, HAVE, WANT) on the other, its control topic, so that they don't wait behind
+// chunks. With Config.SingleStream it makes one topic per type, as §3 has it. A peer's link comes
+// up once Waggle can send to the peer on every topic, and goes down when it no longer can or the
+// connection goes. When that is depends on the Waggle's stream direction: by default a peer's
+// subscription opens the stream Waggle sends on, and with WithOutboundSendStreams (an option
+// proposed to go-waggle) the node's own subscription does, when the peer connects. Either way the node's JOIN, the first
+// message on a new link, is the first the peer reads on the control topic.
 //
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
@@ -72,9 +76,14 @@ type Config struct {
 	Driver driver.Config
 	// Types is the object types the node runs, a topic each. Nil: the payload alone.
 	Types []seacast.TypeID
-	// TopicName is a type's topic. seacast-bindings.md §3 fixes a topic per type but not its name.
-	// Nil: DefaultTopicName.
+	// TopicName is a type's topic, which carries its chunks. seacast-bindings.md §3 fixes a topic per
+	// type but not its name. Nil: DefaultTopicName.
 	TopicName func(seacast.TypeID) string
+	// ControlTopicName is a type's control topic, which carries its messages without pieces. Nil:
+	// DefaultControlTopicName.
+	ControlTopicName func(seacast.TypeID) string
+	// SingleStream puts all of a type's messages on its topic, as §3 has it, with no control topic.
+	SingleStream bool
 	// SendQueue is the messages in Waggle's queue to one peer on one topic. Zero: DefaultSendQueue.
 	SendQueue int
 	// WriteTimeout bounds the wait for a batch's messages to be written once queued: past it the
@@ -95,13 +104,21 @@ type Config struct {
 // DefaultTopicName is the topic of type t: "/seacast/2.0.0/type/" and t's number.
 func DefaultTopicName(t seacast.TypeID) string { return fmt.Sprintf("/seacast/2.0.0/type/%d", t) }
 
+// DefaultControlTopicName is the control topic of type t: its DefaultTopicName and "/control".
+func DefaultControlTopicName(t seacast.TypeID) string { return DefaultTopicName(t) + "/control" }
+
 // Binding is one node on one Waggle.
 type Binding struct {
 	cfg    Config
 	h      host.Host
 	w      *gw.Waggle
 	d      *driver.Driver[peer.ID]
-	topics []*gw.Topic // Run's; one per cfg.Types, in order
+	topics []*gw.Topic // Run's; topicTypes[i] is topic i's type
+
+	// topicTypes and topicNames list the topics in cfg.Types' order: per type its topic and then,
+	// unless cfg.SingleStream, its control topic.
+	topicTypes []seacast.TypeID
+	topicNames []string
 
 	// lmu orders a peer's link changes, the driver's LinkUp and LinkDown, as the binding decides
 	// them; it is held across those calls. mu guards the maps and is never held across a driver
@@ -135,6 +152,17 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.TopicName == nil {
 		cfg.TopicName = DefaultTopicName
 	}
+	if cfg.ControlTopicName == nil {
+		cfg.ControlTopicName = DefaultControlTopicName
+	}
+	var types []seacast.TypeID
+	var names []string
+	for _, t := range cfg.Types {
+		types, names = append(types, t), append(names, cfg.TopicName(t))
+		if !cfg.SingleStream {
+			types, names = append(types, t), append(names, cfg.ControlTopicName(t))
+		}
+	}
 	if cfg.SendQueue == 0 {
 		cfg.SendQueue = DefaultSendQueue
 	}
@@ -149,13 +177,29 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		cfg.RelinkDelay = DefaultRelinkDelay
 	}
 	return &Binding{
-		cfg:     cfg,
-		h:       h,
-		w:       w,
-		d:       driver.New[peer.ID](cfg.Driver),
-		senders: map[peer.ID]*sender{},
-		resting: map[peer.ID]time.Time{},
+		cfg:        cfg,
+		h:          h,
+		w:          w,
+		d:          driver.New[peer.ID](cfg.Driver),
+		topicTypes: types,
+		topicNames: names,
+		senders:    map[peer.ID]*sender{},
+		resting:    map[peer.ID]time.Time{},
 	}, nil
+}
+
+// topicOf is the index of the topic that carries m, of type t.
+func (b *Binding) topicOf(m wire.Message, t seacast.TypeID) int {
+	for i, tt := range b.topicTypes {
+		if tt != t {
+			continue
+		}
+		if _, chunk := m.(wire.Chunk); chunk || b.cfg.SingleStream {
+			return i
+		}
+		return i + 1
+	}
+	return -1
 }
 
 // Driver is the binding's driver, for what the application asks of the node: Publish, and Do for
@@ -174,8 +218,8 @@ func (b *Binding) Peers() []peer.ID {
 // node stops at once, so the driver's calls return driver.ErrStopped, and Run returns the error.
 // Run is called once.
 func (b *Binding) Run(ctx context.Context) error {
-	for i, t := range b.cfg.Types {
-		topic, err := b.w.NewTopic(b.cfg.TopicName(t), b.cfg.SendQueue, func(ctx context.Context, p peer.ID) {
+	for i, name := range b.topicNames {
+		topic, err := b.w.NewTopic(name, b.cfg.SendQueue, func(ctx context.Context, p peer.ID) {
 			b.written(i, ctx, p)
 		})
 		if err != nil {
@@ -185,7 +229,7 @@ func (b *Binding) Run(ctx context.Context) error {
 			stopped, stop := context.WithCancel(ctx)
 			stop()
 			b.d.Run(stopped)
-			return fmt.Errorf("waggle: topic for type %d: %w", t, err)
+			return fmt.Errorf("waggle: topic %q of type %d: %w", name, b.topicTypes[i], err)
 		}
 		b.topics = append(b.topics, topic)
 	}
@@ -203,8 +247,8 @@ func (b *Binding) Run(ctx context.Context) error {
 	return err
 }
 
-// watch brings a peer's link up once the peer has subscribed to every topic, and takes it down
-// when a subscription or the connection goes, looking every Poll.
+// watch brings a peer's link up once Waggle can send to the peer on every topic, and takes it down
+// when it no longer can or the connection goes, looking every Poll.
 func (b *Binding) watch(ctx context.Context) {
 	tick := time.NewTicker(b.cfg.Poll)
 	defer tick.Stop()
@@ -253,7 +297,7 @@ func (b *Binding) watch(ctx context.Context) {
 	}
 }
 
-// subscribed reports whether p has subscribed to every topic: Waggle can send to it on each.
+// subscribed reports whether Waggle can send to p on every topic.
 func (b *Binding) subscribed(p peer.ID) bool {
 	for _, t := range b.topics {
 		if _, err := t.GetPeerCapacity(p); err != nil {
@@ -333,7 +377,7 @@ func (b *Binding) read(i int, t *gw.Topic) {
 		if op == nil {
 			return // the topic closed
 		}
-		m, err := Decode(b.cfg.Types[i], op)
+		m, err := Decode(b.topicTypes[i], op)
 		if err != nil {
 			if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
 				b.cfg.Violation(p, err)
@@ -418,7 +462,7 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) error {
 		if err != nil {
 			return err
 		}
-		i := slices.Index(s.b.cfg.Types, t)
+		i := s.b.topicOf(m, t)
 		if i < 0 {
 			return errNoTopic
 		}
