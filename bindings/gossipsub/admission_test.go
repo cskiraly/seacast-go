@@ -1,6 +1,7 @@
 package gossipsub_test
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -56,9 +57,17 @@ func TestUnsubscribedAsksAnswered(t *testing.T) {
 // the peer.
 func TestUnsubscribedWantStands(t *testing.T) {
 	rec := &recorder{}
+	var kept atomic.Int32 // the standing requests B's node kept
 	nt := newNetOpts(t, 2, netOpts{
 		stock:        map[int][]pubsub.Option{0: {pubsub.WithRouterHooks(rec)}},
 		unsubscribed: map[int]bool{0: true},
+		set: func(cfg *gossipsub.Config) {
+			cfg.Node.Counted = func(c seacast.Counter) {
+				if seacast.CounterName(c) == "StandingKept" {
+					kept.Add(1)
+				}
+			}
+		},
 	})
 	nt.connect(0, 1)
 	time.Sleep(time.Second)
@@ -67,7 +76,11 @@ func TestUnsubscribedWantStands(t *testing.T) {
 	rec.send(t, nt.hosts[1].ID(), &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
 		Iwant: []*pb.ControlIWant{{MessageIDs: []string{want}}},
 	}}})
-	time.Sleep(200 * time.Millisecond)
+	for deadline := time.Now().Add(2 * time.Second); kept.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("B's node kept no standing request within 2 s of the WANT")
+		}
+	}
 	rec.take()
 	if res, err := nt.ds[1].Publish(t.Context(), seacast.PublishInput{Shards: h}); err != nil || res.Refused {
 		t.Fatalf("publish: %+v, %v", res, err)
