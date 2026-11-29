@@ -124,13 +124,26 @@ func TestBindingRelinks(t *testing.T) {
 	nt.connect(1, 2)
 	time.Sleep(1500 * time.Millisecond)
 	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.linked("before the close", 1, 2, 1)
 
 	if err := nt.hosts[2].Network().ClosePeer(nt.hosts[1].ID()); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(time.Second)
+	nt.linked("after the close", 1, 1, 0)
 	nt.connect(2, 1)
 	time.Sleep(1500 * time.Millisecond)
+	nt.linked("after the redial", 1, 2, 1)
 	nt.await(nt.publish(0, 2), 10*time.Second)
 	nt.noFaults()
+}
+
+// linked checks each node's count of linked peers.
+func (nt *net) linked(when string, want ...int) {
+	nt.t.Helper()
+	for i, w := range want {
+		if n := len(nt.bs[i].Peers()); n != w {
+			nt.t.Errorf("%s: node %d has %d linked peers, want %d", when, i, n, w)
+		}
+	}
 }

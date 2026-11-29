@@ -13,6 +13,8 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -88,6 +90,13 @@ func New(h host.Host, cfg Config) *Binding {
 // Driver is the binding's driver, for what the application asks of the node: Publish, and Do for
 // the rest.
 func (b *Binding) Driver() *driver.Driver[peer.ID] { return b.d }
+
+// Peers is the peers whose links are up, in no order.
+func (b *Binding) Peers() []peer.ID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Collect(maps.Keys(b.outs))
+}
 
 // Run runs the node until ctx ends. It takes the binding's protocol on the host, links every peer
 // the host is connected to and each one that connects later, and once ctx ends takes every link
