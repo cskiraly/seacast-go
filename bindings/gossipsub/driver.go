@@ -50,10 +50,10 @@ type Config struct {
 
 // The driver's limits.
 const (
-	// EarlyFrames is the frames kept per peer that arrive before its link is up, and EarlyPeers the
-	// peers they are kept for; past either, the newest frame is dropped.
-	EarlyFrames = 64
-	EarlyPeers  = 64
+	// EarlyMessages is the messages kept per peer that arrive before its link is up, and EarlyPeers
+	// the peers they are kept for; a frame that would pass either is dropped whole.
+	EarlyMessages = 64
+	EarlyPeers    = 64
 	// RetryFull is how long a link whose queue the router found full waits before its next batch.
 	RetryFull = 10 * time.Millisecond
 )
@@ -410,30 +410,38 @@ func (d *Driver) Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.
 	return idontwant
 }
 
-// add puts ms, read from from, into the frame of the RPC the router is handling, which EndRPC
-// hands the node whole.
+// add puts ms, read from from, into the frame the router's current RPC is building, which EndAsks
+// or EndRPC hands the node.
 func (d *Driver) add(from peer.ID, ms ...wire.Message) {
 	if len(ms) == 0 {
 		return
 	}
 	if len(d.rpc) > 0 && d.rpcFrom != from {
-		d.EndRPC(d.rpcFrom) // not expected: the router ends each RPC before it reads the next
+		d.flush() // not expected: the router ends each RPC before it reads the next
 	}
 	d.rpcFrom = from
 	d.rpc = append(d.rpc, ms...)
 }
 
-// EndRPC hands the node what one RPC brought as one frame: on gossipsub's wires a frame is
-// gossipsub's RPC (seacast-bindings.md §0), whose messages the node handles in seacast.md §4's
-// order, with one reply.
-func (d *Driver) EndRPC(peer.ID) {
+// EndAsks hands the node an RPC's chunks, offers and asks as one frame, with one reply. On
+// gossipsub's wires a frame is gossipsub's RPC (seacast-bindings.md §0), and gossipsub's phases
+// come in the order of seacast.md §4's on_frame, so the node handles them here, before the router
+// commits the RPC's GRAFTs and PRUNEs and keeps its opaque IDONTWANT ids, which on_frame handles
+// after the asks.
+func (d *Driver) EndAsks(peer.ID) { d.flush() }
+
+// EndRPC hands the node the RPC's holdings, the rest of its frame.
+func (d *Driver) EndRPC(peer.ID) { d.flush() }
+
+// flush hands the node what the current RPC brought since the last flush.
+func (d *Driver) flush() {
 	f, from := d.rpc, d.rpcFrom
 	d.rpc = nil
 	d.frame(from, f)
 }
 
 // frame hands the node f, read from from, if it has anything. Before from's link is up, f is kept
-// for PeerUp, within EarlyFrames and EarlyPeers.
+// for PeerUp, within EarlyMessages and EarlyPeers.
 func (d *Driver) frame(from peer.ID, f seacast.Frame) {
 	if len(f) == 0 {
 		return
@@ -441,7 +449,11 @@ func (d *Driver) frame(from peer.ID, f seacast.Frame) {
 	lk := d.links[from]
 	if lk == nil {
 		kept, ok := d.early[from]
-		if (!ok && len(d.early) >= EarlyPeers) || len(kept) >= EarlyFrames {
+		n := len(f)
+		for _, k := range kept {
+			n += len(k)
+		}
+		if (!ok && len(d.early) >= EarlyPeers) || n > EarlyMessages {
 			return
 		}
 		d.early[from] = append(kept, f)

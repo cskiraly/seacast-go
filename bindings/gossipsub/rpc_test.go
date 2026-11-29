@@ -220,3 +220,48 @@ func TestUnwantedNotAnswered(t *testing.T) {
 		t.Fatalf("the driver answered %v of the WANTs of 1 and 2, with 1's id unwanted; want [2]", answered)
 	}
 }
+
+// answeredOf is the indices of g's chunks that rpcs brought, in order.
+func answeredOf(rpcs []recRPC, g seacast.GroupID) []uint32 {
+	var out []uint32
+	for _, r := range rpcs {
+		for _, c := range r.chunks {
+			if c.Group == g {
+				out = append(out, c.Index)
+			}
+		}
+	}
+	return out
+}
+
+// An RPC's own IDONTWANT doesn't suppress its asks: the node serves them before gossipsub keeps the
+// RPC's opaque ids (seacast-bindings.md §4: holdings come after the frame's asks). A later ask of
+// the chunk goes unanswered.
+func TestUnwantedAfterAsks(t *testing.T) {
+	nt, rec := newRecNet(t)
+	h := seacasttest.Payload(6, chunks)
+	if res, err := nt.ds[1].Publish(t.Context(), seacast.PublishInput{Shards: h}); err != nil || res.Refused {
+		t.Fatalf("publish: %+v, %v", res, err)
+	}
+	time.Sleep(time.Second)
+	rec.take()
+
+	b, key := nt.hosts[1].ID(), h[0].Group.Key()
+	want := func(i uint32) string { return gossipsub.WantIndex{Key: key, Index: i}.Encode() }
+	rec.send(t, b, &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+		Iwant:     []*pb.ControlIWant{{MessageIDs: []string{want(1)}}},
+		Idontwant: []*pb.ControlIDontWant{{MessageIDs: []string{structuredID(t, h[1])}}},
+	}}})
+	time.Sleep(time.Second)
+	if got := answeredOf(rec.take(), h[0].Group); len(got) != 1 || got[0] != 1 {
+		t.Fatalf("an RPC with a WANT of 1 and an IDONTWANT of 1's id: answered %v, want [1]", got)
+	}
+
+	rec.send(t, b, &pubsub.RPC{RPC: pb.RPC{Control: &pb.ControlMessage{
+		Iwant: []*pb.ControlIWant{{MessageIDs: []string{want(1), want(2)}}},
+	}}})
+	time.Sleep(time.Second)
+	if got := answeredOf(rec.take(), h[0].Group); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("a later WANT of 1 and 2, with 1's id unwanted: answered %v, want [2]", got)
+	}
+}
