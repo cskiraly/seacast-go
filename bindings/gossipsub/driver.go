@@ -3,9 +3,12 @@ package gossipsub
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/golang/snappy"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -18,15 +21,15 @@ import (
 
 // Config is a driver's settings.
 type Config struct {
-	// Node is the node's settings (seacast.NewNode). Relations is off on this binding: the
-	// relations are gossipsub's mesh.
+	// Node is the node's settings (seacast.NewNode). Relations and HostHeartbeat are off on this
+	// binding: the relations are gossipsub's mesh, and the node keeps its own heartbeat.
 	Node seacast.Config
 	// Writer is the node's writer's settings (seacast.NewWriter).
 	Writer seacast.WriterConfig
 	// Registry is the object types the node runs.
 	Registry seacast.Registry
 	// Topics is each object type's topic. The driver claims these topics in the router: their
-	// messages and their control entries are the node's.
+	// messages and their control entries are the node's. New keeps a copy.
 	Topics map[seacast.TypeID]string
 	// KeyType is the type whose groups the strings' 32-byte keys name: the payload's. §4 leaves how
 	// the strings name other types' groups open.
@@ -44,13 +47,29 @@ type Config struct {
 	Events func(seacast.NodeEvent)
 }
 
-// ErrNotAttached is a call made before the driver is attached to a router (pubsub.WithRouterHooks).
-var ErrNotAttached = errors.New("gossipsub: driver not attached to a router")
+// The driver's limits.
+const (
+	// EarlyFrames is the frames kept per peer that arrive before its link is up, and EarlyPeers the
+	// peers they are kept for; past either, the newest frame is dropped.
+	EarlyFrames = 64
+	EarlyPeers  = 64
+	// RetryFull is how soon a batch the router's full queue refused is offered again.
+	RetryFull = 10 * time.Millisecond
+)
+
+// Errors of the driver's calls.
+var (
+	// ErrNotAttached is a call made before the driver is attached to a router
+	// (pubsub.WithRouterHooks).
+	ErrNotAttached = errors.New("gossipsub: driver not attached to a router")
+	// ErrStopped is a call made after the router stopped.
+	ErrStopped = errors.New("gossipsub: router stopped")
+)
 
 // Driver runs a SEACAST node on gossipsub's router (seacast-bindings.md §4), as the router's hooks:
-// give it to pubsub.WithRouterHooks. The node runs on the router's event loop, where every hook
-// runs, and so do its writers, which take a link's next batch once the router has written the one
-// before. The relations are the topics' meshes.
+// give it to pubsub.WithRouterHooks, once. The node runs on the router's event loop, where every
+// hook runs, and so do its writers, which take a link's next batch once the router has written the
+// one before. The relations are the topics' meshes.
 type Driver struct {
 	cfg   Config
 	types map[string]seacast.TypeID // each claimed topic's type
@@ -65,6 +84,7 @@ type Driver struct {
 
 	// The loop's.
 	links map[peer.ID]*link
+	early map[peer.ID][]seacast.Frame // what a peer sent before its link came up
 	timer *time.Timer
 }
 
@@ -73,13 +93,19 @@ type report struct {
 	r   seacast.Report
 }
 
-// link is one peer's link at the node: its end and its queue, and whether the router is writing
-// one of its batches.
+// link is one peer's link at the node: its end and its queue, whether the router is writing one
+// of its batches, and the batch the router's full queue refused, to offer again.
 type link struct {
 	p    peer.ID
 	l    seacast.Link
 	ref  seacast.QueueRef
 	busy bool
+	held *held
+}
+
+type held struct {
+	rpc *pubsub.RPC
+	b   seacast.Batch
 }
 
 var _ pubsub.RouterHooks = (*Driver)(nil)
@@ -96,11 +122,14 @@ func New(cfg Config) *Driver {
 		cfg.RoomTimeout = driver.DefaultRoomTimeout
 	}
 	cfg.Node.Relations = false
+	cfg.Node.HostHeartbeat = false
+	cfg.Topics = maps.Clone(cfg.Topics)
 	d := &Driver{
 		cfg:      cfg,
 		types:    map[string]seacast.TypeID{},
 		attached: make(chan struct{}),
 		links:    map[peer.ID]*link{},
+		early:    map[peer.ID][]seacast.Frame{},
 	}
 	for t, topic := range cfg.Topics {
 		d.types[topic] = t
@@ -113,16 +142,21 @@ func New(cfg Config) *Driver {
 	return d
 }
 
-// Do runs f with the node on the router's loop and waits for it, or for ctx to end. It must not be
-// called from the loop (from Events, say).
+// Do runs f with the node on the router's loop and waits for it. It must not be called from the
+// loop (from Events, say). If ctx ends before the loop takes f, f never runs and Do returns ctx's
+// error; once the loop has taken f, Do waits for it to finish.
 func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now time.Time)) error {
 	select {
 	case <-d.attached:
 	default:
 		return ErrNotAttached
 	}
+	var taken atomic.Bool
 	ran := make(chan struct{})
 	d.h.Do(func() {
+		if !taken.CompareAndSwap(false, true) {
+			return // the caller gave up first
+		}
 		f(d.node, time.Now())
 		d.after()
 		close(ran)
@@ -130,9 +164,17 @@ func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now ti
 	select {
 	case <-ran:
 		return nil
+	case <-d.h.Done():
+		if taken.CompareAndSwap(false, true) {
+			return ErrStopped
+		}
 	case <-ctx.Done():
-		return ctx.Err()
+		if taken.CompareAndSwap(false, true) {
+			return ctx.Err()
+		}
 	}
+	<-ran // the loop took f before the caller gave up: it runs to the end
+	return nil
 }
 
 // Publish publishes one group's chunks (seacast.md §4.7).
@@ -177,11 +219,20 @@ func (d *Driver) after() {
 	d.arm()
 }
 
-// arm sets the timer for the earlier of the node's and the writer's deadlines. The loop's.
+// arm sets the timer for the earliest of the node's and the writer's deadlines, and of a refused
+// batch's next offer. The loop's.
 func (d *Driver) arm() {
 	at, ok := d.node.Deadline()
 	if wat, wok := d.w.Deadline(); wok && (!ok || wat.Before(at)) {
 		at, ok = wat, true
+	}
+	for _, lk := range d.links {
+		if lk.held != nil {
+			if rat := time.Now().Add(RetryFull); !ok || rat.Before(at) {
+				at, ok = rat, true
+			}
+			break
+		}
 	}
 	if d.timer != nil {
 		d.timer.Stop()
@@ -200,30 +251,45 @@ func (d *Driver) tick() {
 	d.after()
 }
 
-// write hands the router lk's next batch, unless the router is writing one. The loop's.
+// write hands the router lk's next batch, unless the router is writing one. A batch the router's
+// full queue refuses is kept and offered again, first. The loop's.
 func (d *Driver) write(lk *link) {
 	for !lk.busy {
-		b, ok, err := d.w.Poll(lk.ref)
-		if err != nil || !ok {
-			return
-		}
-		b, mode := d.w.Finalize(lk.ref, b)
-		switch mode {
-		case seacast.SkipWrite:
-			continue
-		case seacast.LostOnly:
-			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
-			continue
-		}
-		rpc := d.encode(b.Entry.Items)
-		if rpc == nil {
-			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
-			continue
+		var rpc *pubsub.RPC
+		var b seacast.Batch
+		if h := lk.held; h != nil {
+			rpc, b = h.rpc, h.b
+		} else {
+			var ok bool
+			var err error
+			b, ok, err = d.w.Poll(lk.ref)
+			if err != nil || !ok {
+				return
+			}
+			var mode seacast.WriteMode
+			b, mode = d.w.Finalize(lk.ref, b)
+			switch mode {
+			case seacast.SkipWrite:
+				continue
+			case seacast.LostOnly:
+				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+				continue
+			}
+			if rpc = d.encode(b.Entry.Items); rpc == nil {
+				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+				continue
+			}
 		}
 		ref := lk.ref
-		lk.busy = true
-		if !d.h.Send(lk.p, rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) }) {
-			lk.busy = false
+		err := d.h.Send(lk.p, rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
+		switch {
+		case err == nil:
+			lk.held, lk.busy = nil, true
+		case errors.Is(err, pubsub.ErrQueueFull):
+			lk.held = &held{rpc, b}
+			return
+		default:
+			lk.held = nil
 			d.w.Done(ref, b, seacast.WriteFailed, time.Now())
 			return
 		}
@@ -246,8 +312,13 @@ func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, err er
 	d.after()
 }
 
-// Attach is the router's handle, before any other hook.
+// Attach is the router's handle, before any other hook. A driver serves one router.
 func (d *Driver) Attach(h *pubsub.HookHandle) {
+	select {
+	case <-d.attached:
+		panic("gossipsub: driver attached to a second router")
+	default:
+	}
 	d.h = h
 	close(d.attached)
 }
@@ -258,24 +329,29 @@ func (d *Driver) Claims(topic string) bool {
 	return ok
 }
 
-// Message is a chunk on one of the node's topics.
+// Message is a chunk on one of the node's topics: its data is the chunk's SSZ, compressed
+// (seacast-lite.md §2). A chunk of another type than the topic's is dropped.
 func (d *Driver) Message(from peer.ID, msg *pb.Message) {
-	lk := d.links[from]
-	if lk == nil {
-		return // before the peer's link: the node has no end for it yet
-	}
-	m, err := wire.Decode(msg.GetData())
+	t := d.types[msg.GetTopic()]
+	m, err := wire.DecodeBody(chunkKind(t), msg.GetData())
 	c, ok := m.(wire.Chunk)
-	if err != nil || !ok {
+	if err != nil || !ok || c.Group.Type() != t {
 		return
 	}
 	c.Ref = msg
-	d.node.Frame(time.Now(), lk.l.End(), seacast.Frame{c})
-	d.after()
+	d.frame(from, seacast.Frame{c})
 }
 
-// Offers takes the IHAVEs on the node's topics: a HaveBitmap is an offer, and any other entry is
-// ignored without penalty (§4).
+// chunkKind is the encoding's kind for a chunk of type t.
+func chunkKind(t seacast.TypeID) wire.Kind {
+	if t == seacast.TypePayload {
+		return wire.KindPayloadChunk
+	}
+	return wire.KindCellChunk
+}
+
+// Offers takes the IHAVEs on the node's topics: a version 1 HaveBitmap is an offer, and any other
+// entry is ignored without penalty (§4).
 func (d *Driver) Offers(from peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave {
 	rest := ihave[:0]
 	var f seacast.Frame
@@ -287,7 +363,7 @@ func (d *Driver) Offers(from peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHa
 		}
 		for _, id := range e.GetMessageIDs() {
 			h, err := ParseHaveBitmap(id)
-			if err != nil {
+			if err != nil || h.Version != Version1 {
 				continue
 			}
 			f = append(f, wire.Have{Group: wire.NewGroupID(t, h.Key, 0), Bits: h.Bits, Offer: true})
@@ -341,17 +417,27 @@ func (d *Driver) Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.
 	return idontwant
 }
 
-// frame hands the node f, read from from, if it has anything.
+// frame hands the node f, read from from, if it has anything. Before from's link is up, f is kept
+// for PeerUp, within EarlyFrames and EarlyPeers.
 func (d *Driver) frame(from peer.ID, f seacast.Frame) {
+	if len(f) == 0 {
+		return
+	}
 	lk := d.links[from]
-	if lk == nil || len(f) == 0 {
+	if lk == nil {
+		kept, ok := d.early[from]
+		if (!ok && len(d.early) >= EarlyPeers) || len(kept) >= EarlyFrames {
+			return
+		}
+		d.early[from] = append(kept, f)
 		return
 	}
 	d.node.Frame(time.Now(), lk.l.End(), f)
 	d.after()
 }
 
-// PeerUp brings p's link up, with p's subscriptions to the node's topics so far.
+// PeerUp brings p's link up, with p's subscriptions to the node's topics so far and what p sent
+// before.
 func (d *Driver) PeerUp(p peer.ID, _ protocol.ID) {
 	now := time.Now()
 	if old := d.links[p]; old != nil {
@@ -367,11 +453,16 @@ func (d *Driver) PeerUp(p peer.ID, _ protocol.ID) {
 			}
 		}
 	}
+	for _, f := range d.early[p] {
+		d.node.Frame(now, l.End(), f)
+	}
+	delete(d.early, p)
 	d.after()
 }
 
 // PeerDown takes p's link down.
 func (d *Driver) PeerDown(p peer.ID) {
+	delete(d.early, p)
 	if lk := d.links[p]; lk != nil {
 		d.down(time.Now(), lk)
 		d.after()
@@ -379,6 +470,10 @@ func (d *Driver) PeerDown(p peer.ID) {
 }
 
 func (d *Driver) down(now time.Time, lk *link) {
+	if h := lk.held; h != nil {
+		lk.held = nil
+		d.w.Done(lk.ref, h.b, seacast.WriteAborted, now)
+	}
 	d.node.DetachQueue(now, lk.ref)
 	d.node.LinkDown(now, lk.l)
 	delete(d.links, lk.p)
@@ -404,6 +499,25 @@ func (d *Driver) subscribed(now time.Time, l seacast.Link, topic string, on bool
 		Join: wire.Join{ObjectType: t, Interest: wire.InterestAll}})
 	return true
 }
+
+// Grafted is a relation the mesh opened: the node runs join_push on it (Config.Node.JoinPush). The
+// node reads the relations themselves from the mesh.
+func (d *Driver) Grafted(p peer.ID, topic string, cause pubsub.GraftCause) {
+	t, ok := d.types[topic]
+	lk := d.links[p]
+	if !ok || lk == nil {
+		return
+	}
+	open := seacast.OpenHeartbeat // the node reads no cause; an accepted GRAFT opens at once too
+	if cause == pubsub.GraftJoined {
+		open = seacast.OpenJoined
+	}
+	d.node.RelationOpened(time.Now(), lk.l, seacast.RelationKey{Topic: seacast.Topic(topic), Type: t}, open)
+	d.after()
+}
+
+// Pruned: the node reads the relations from the mesh.
+func (d *Driver) Pruned(peer.ID, string) {}
 
 // Heartbeat: the node keeps its own heartbeat.
 func (d *Driver) Heartbeat() {}
@@ -492,12 +606,22 @@ func (d *Driver) message(c wire.Chunk) *pb.Message {
 	if !ok {
 		return nil
 	}
-	c.Ref = nil
-	data, err := wire.Encode(c)
+	data, err := chunkData(c)
 	if err != nil {
 		return nil
 	}
 	return &pb.Message{Topic: &topic, Data: data}
+}
+
+// chunkData is a gossipsub message's data for c: its SSZ, compressed (seacast-lite.md §2), which is
+// the encoding's message less its kind byte.
+func chunkData(c wire.Chunk) ([]byte, error) {
+	c.Ref = nil
+	enc, err := wire.Encode(c)
+	if err != nil {
+		return nil, err
+	}
+	return enc[1:], nil
 }
 
 // host is the node's host: the relations are the topics' meshes.
@@ -509,7 +633,8 @@ func (h host) Event(e seacast.NodeEvent) {
 	}
 }
 
-// ChunkID is a chunk's structured message id (seacast-lite.md §2), over the bytes it travels in.
+// ChunkID is a chunk's structured message id (seacast-lite.md §2): its group's key and its index,
+// with the content id over the SSZ it travels in, decompressed.
 func (h host) ChunkID(c seacast.Chunk) string {
 	topic, ok := h.d.cfg.Topics[c.Group.Type()]
 	if !ok {
@@ -519,13 +644,16 @@ func (h host) ChunkID(c seacast.Chunk) string {
 	if pm, ok := c.Ref.(*pb.Message); ok {
 		data = pm.GetData()
 	} else {
-		c.Ref = nil
 		var err error
-		if data, err = wire.Encode(c); err != nil {
+		if data, err = chunkData(c); err != nil {
 			return ""
 		}
 	}
-	return MessageID{Key: c.Group.Key(), Index: c.Index, Content: AltairID(topic, data, true)}.Encode()
+	content := AltairID(topic, data, false)
+	if ssz, err := snappy.Decode(nil, data); err == nil {
+		content = AltairID(topic, ssz, true)
+	}
+	return MessageID{Key: c.Group.Key(), Index: c.Index, Content: content}.Encode()
 }
 
 // Scope is the mesh of g's topic.
