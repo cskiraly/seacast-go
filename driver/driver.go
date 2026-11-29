@@ -86,6 +86,7 @@ type Driver[P cmp.Ordered] struct {
 
 	mu      sync.Mutex
 	reports []report
+	failed  []*link[P] // links whose sender failed, posted by their writers
 
 	// The node's goroutine's own.
 	links   map[P]*link[P]
@@ -152,6 +153,10 @@ func (d *Driver[P]) Run(ctx context.Context) error {
 	timer.Stop()
 	defer timer.Stop()
 	for {
+		if ctx.Err() != nil { // before any call: a stopped driver serves none
+			d.stop()
+			return ctx.Err()
+		}
 		d.arm(timer)
 		select {
 		case f := <-d.calls:
@@ -213,18 +218,24 @@ func (d *Driver[P]) post(end seacast.End, r seacast.Report) {
 	d.signal()
 }
 
-// drain gives the node the reports posted so far, in order. Node's goroutine.
+// drain gives the node the reports posted so far, in order, then takes down each link whose
+// sender failed, if it is still its peer's. Node's goroutine.
 func (d *Driver[P]) drain() {
 	d.mu.Lock()
-	rs := d.reports
-	d.reports = nil
+	rs, fs := d.reports, d.failed
+	d.reports, d.failed = nil, nil
 	d.mu.Unlock()
-	if len(rs) == 0 {
+	if len(rs) == 0 && len(fs) == 0 {
 		return
 	}
 	now := time.Now()
 	for _, r := range rs {
 		d.node.Written(now, r.end, r.r)
+	}
+	for _, lk := range fs {
+		if d.links[lk.p] == lk {
+			d.down(now, lk.p, lk)
+		}
 	}
 }
 
@@ -278,13 +289,13 @@ func (d *Driver[P]) LinkDown(p P) error {
 	})
 }
 
-// linkFailed takes lk down if it is still p's link: its sender failed. Writer goroutine.
+// linkFailed posts lk, whose sender failed, for the node's goroutine to take down. Writer
+// goroutine.
 func (d *Driver[P]) linkFailed(lk *link[P]) {
-	go d.call(func(now time.Time) {
-		if d.links[lk.p] == lk {
-			d.down(now, lk.p, lk)
-		}
-	})
+	d.mu.Lock()
+	d.failed = append(d.failed, lk)
+	d.mu.Unlock()
+	d.signal()
 }
 
 // down is LinkDown's work. Node's goroutine.

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -108,5 +109,29 @@ func TestDriverDelivers(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestRunStoppedRefuses starts Run with a context already cancelled while a Do waits on the call
+// channel: the Do returns ErrStopped and its function never runs, every round.
+func TestRunStoppedRefuses(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	ran := 0
+	for range 200 {
+		d := driver.New[int](driver.Config{Node: seacasttest.NodeConfig(),
+			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: 4}}})
+		done := make(chan error, 1)
+		go func() {
+			done <- d.Do(func(*seacast.Node[int], time.Time) { ran++ })
+		}()
+		time.Sleep(time.Millisecond)
+		d.Run(cancelled)
+		if err := <-done; !errors.Is(err, driver.ErrStopped) && err != nil {
+			t.Fatalf("Do: %v", err)
+		}
+	}
+	if ran > 0 {
+		t.Errorf("the Do's function ran in %d of 200 rounds on a stopped driver", ran)
 	}
 }
