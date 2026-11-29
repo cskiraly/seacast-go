@@ -295,6 +295,7 @@ func (n *Node[P]) LinkUp(now time.Time, p P, _ ConnDirection, _ *OpenRequest) Li
 	n.w.open(e)
 	if n.cfg.Relations {
 		n.joinLink(p)
+		n.armBeat() // the relations are kept at each heartbeat (§4.8)
 	}
 	return Link{end: e}
 }
@@ -1439,21 +1440,29 @@ func (n *Node[P]) remember(c Chunk) {
 }
 
 // armBeat arms the node's next heartbeat if it isn't armed, at the next whole multiple of Heartbeat.
+// Without a Heartbeat the node has none.
 func (n *Node[P]) armBeat() {
-	if !n.beat && !n.cfg.HostHeartbeat {
+	if !n.beat && !n.cfg.HostHeartbeat && n.cfg.Heartbeat > 0 {
 		n.beat = true
 		hb := n.cfg.Heartbeat
 		n.after(TimerHeartbeat, hb-time.Duration(n.now.UnixNano())%hb, n.heartbeat)
 	}
 }
 
-// heartbeat is the node's heartbeat: heartbeatLimits, whose retry is the node's, and, with Gossip,
-// heartbeatGossip, or with PacedGossip paceHeartbeat; the next heartbeat armed while the history
-// holds a chunk.
+// heartbeat is the node's heartbeat (§4.8's on_heartbeat): heartbeatLimits, whose retry is the
+// node's; with Relations the relations' upkeep; and, with Gossip, heartbeatGossip, or with
+// PacedGossip paceHeartbeat. The next heartbeat is armed while the history holds a chunk, and with
+// Relations while the node has a link.
 func (n *Node[P]) heartbeat() {
 	n.count(nrHeartbeat)
 	n.beat = false
 	heartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
+	if n.cfg.Relations {
+		n.upkeep(n.now)
+		if len(n.links) > 0 {
+			n.armBeat()
+		}
+	}
 	if n.cfg.Gossip {
 		if n.cfg.PacedGossip {
 			paceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,

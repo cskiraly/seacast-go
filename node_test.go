@@ -433,3 +433,30 @@ func TestNodeFrameOrder(t *testing.T) {
 		t.Fatalf("written %q, want %q", got, want)
 	}
 }
+
+// TestNodeHeartbeatKeepsRelations: with its own relations, the node's heartbeat runs the relations'
+// upkeep (seacast.md §4.8's on_heartbeat, maintain_relations), so the node grafts with no host
+// heartbeat and no test calling the upkeep. Its JOIN goes at the link's coming up; the peer's JOIN
+// makes the link joined; the first heartbeat, at the next whole Heartbeat, grafts the peer, the
+// node being below its floor; and the heartbeat stays armed while a link is up.
+func TestNodeHeartbeatKeepsRelations(t *testing.T) {
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	cfg := Config{Duty: DutyForward, Relations: true, RelationParams: params, ForkDigest: [4]byte{1, 2, 3, 4},
+		Heartbeat: 700 * time.Millisecond}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "p")
+	names := map[GroupID]string{}
+	if got := r.drain("p", names); !slices.Equal(got, []string{"join"}) {
+		t.Fatalf("at the link's coming up, written %q; want our JOIN", got)
+	}
+	r.frame("p", Join{ObjectType: TypePayload, ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward, Colours: 1})
+	if got := r.drain("p", names); len(got) != 0 {
+		t.Fatalf("at the peer's JOIN, written %q; want nothing before the heartbeat", got)
+	}
+	r.advance(700 * time.Millisecond)
+	if got := r.drain("p", names); !slices.Equal(got, []string{"graft"}) {
+		t.Fatalf("after one heartbeat, written %q; want a GRAFT", got)
+	}
+	if _, ok := r.n.Deadline(); !ok {
+		t.Fatal("no heartbeat armed while the link is up")
+	}
+}

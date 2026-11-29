@@ -24,6 +24,9 @@ const (
 	BeatGossip
 	// BeatPace: one tick of the paced gossip.
 	BeatPace
+	// BeatRelations: with Relations, the relations' upkeep (§4.1's maintain_relations), which
+	// §4.8's heartbeat runs after the limits and before the gossip.
+	BeatRelations
 )
 
 // Heartbeat runs one phase of the node's heartbeat at now, for a host that runs the heartbeat.
@@ -43,6 +46,10 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	case BeatPace:
 		n.count(nrPace)
 		n.paceOne()
+	case BeatRelations:
+		if n.cfg.Relations {
+			n.upkeep(now)
+		}
 	}
 }
 
