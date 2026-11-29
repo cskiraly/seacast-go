@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,7 +54,7 @@ const (
 	// peers they are kept for; past either, the newest frame is dropped.
 	EarlyFrames = 64
 	EarlyPeers  = 64
-	// RetryFull is how soon a batch the router's full queue refused is offered again.
+	// RetryFull is how long a link whose queue the router found full waits before its next batch.
 	RetryFull = 10 * time.Millisecond
 )
 
@@ -94,18 +95,13 @@ type report struct {
 }
 
 // link is one peer's link at the node: its end and its queue, whether the router is writing one
-// of its batches, and the batch the router's full queue refused, to offer again.
+// of its batches, and until when it waits after the router found its queue full.
 type link struct {
 	p    peer.ID
 	l    seacast.Link
 	ref  seacast.QueueRef
 	busy bool
-	held *held
-}
-
-type held struct {
-	rpc *pubsub.RPC
-	b   seacast.Batch
+	full time.Time
 }
 
 var _ pubsub.RouterHooks = (*Driver)(nil)
@@ -150,6 +146,9 @@ func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now ti
 	case <-d.attached:
 	default:
 		return ErrNotAttached
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	var taken atomic.Bool
 	ran := make(chan struct{})
@@ -219,19 +218,17 @@ func (d *Driver) after() {
 	d.arm()
 }
 
-// arm sets the timer for the earliest of the node's and the writer's deadlines, and of a refused
-// batch's next offer. The loop's.
+// arm sets the timer for the earliest of the node's and the writer's deadlines, and of the end of
+// a link's wait after a full queue. The loop's.
 func (d *Driver) arm() {
 	at, ok := d.node.Deadline()
 	if wat, wok := d.w.Deadline(); wok && (!ok || wat.Before(at)) {
 		at, ok = wat, true
 	}
+	now := time.Now()
 	for _, lk := range d.links {
-		if lk.held != nil {
-			if rat := time.Now().Add(RetryFull); !ok || rat.Before(at) {
-				at, ok = rat, true
-			}
-			break
+		if !lk.busy && lk.full.After(now) && (!ok || lk.full.Before(at)) {
+			at, ok = lk.full, true
 		}
 	}
 	if d.timer != nil {
@@ -251,48 +248,40 @@ func (d *Driver) tick() {
 	d.after()
 }
 
-// write hands the router lk's next batch, unless the router is writing one. A batch the router's
-// full queue refuses is kept and offered again, first. The loop's.
+// write hands the router lk's next batch, unless the router is writing one or lk waits after a
+// full queue. A batch the router refuses is a failed write, the writer's case of a batch nothing of
+// which left: it isn't kept, since what the writer finalized for it may be stale by the next try.
+// The loop's.
 func (d *Driver) write(lk *link) {
-	for !lk.busy {
-		var rpc *pubsub.RPC
-		var b seacast.Batch
-		if h := lk.held; h != nil {
-			rpc, b = h.rpc, h.b
-		} else {
-			var ok bool
-			var err error
-			b, ok, err = d.w.Poll(lk.ref)
-			if err != nil || !ok {
-				return
-			}
-			var mode seacast.WriteMode
-			b, mode = d.w.Finalize(lk.ref, b)
-			switch mode {
-			case seacast.SkipWrite:
-				continue
-			case seacast.LostOnly:
-				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
-				continue
-			}
-			if rpc = d.encode(b.Entry.Items); rpc == nil {
-				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
-				continue
-			}
+	for !lk.busy && !time.Now().Before(lk.full) {
+		b, ok, err := d.w.Poll(lk.ref)
+		if err != nil || !ok {
+			return
+		}
+		b, mode := d.w.Finalize(lk.ref, b)
+		switch mode {
+		case seacast.SkipWrite:
+			continue
+		case seacast.LostOnly:
+			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+			continue
+		}
+		rpc := d.encode(b.Entry.Items)
+		if rpc == nil {
+			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+			continue
 		}
 		ref := lk.ref
-		err := d.h.Send(lk.p, rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
-		switch {
-		case err == nil:
-			lk.held, lk.busy = nil, true
-		case errors.Is(err, pubsub.ErrQueueFull):
-			lk.held = &held{rpc, b}
-			return
-		default:
-			lk.held = nil
-			d.w.Done(ref, b, seacast.WriteFailed, time.Now())
-			return
+		err = d.h.Send(lk.p, rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
+		if err == nil {
+			lk.busy = true
+			continue
 		}
+		if errors.Is(err, pubsub.ErrQueueFull) {
+			lk.full = time.Now().Add(RetryFull)
+		}
+		d.w.Done(ref, b, seacast.WriteFailed, time.Now())
+		return
 	}
 }
 
@@ -447,16 +436,20 @@ func (d *Driver) PeerUp(p peer.ID, _ protocol.ID) {
 	ref := d.node.AttachQueue(now, l.End(), seacast.NewQueue(d.cfg.QueueCap, driver.EstimateSize))
 	d.links[p] = &link{p: p, l: l, ref: ref}
 	for topic := range d.types {
-		for _, q := range d.h.Peers(topic) {
-			if q == p {
-				d.subscribed(now, l, topic, true)
-			}
+		if slices.Contains(d.h.Peers(topic), p) {
+			d.subscribed(now, l, topic, true)
 		}
 	}
 	for _, f := range d.early[p] {
 		d.node.Frame(now, l.End(), f)
 	}
 	delete(d.early, p)
+	// A GRAFT accepted while p's stream was opening found no link: open its relations now.
+	for topic := range d.types {
+		if slices.Contains(d.h.Mesh(topic), p) {
+			d.Grafted(p, topic, pubsub.GraftAccepted)
+		}
+	}
 	d.after()
 }
 
@@ -470,10 +463,6 @@ func (d *Driver) PeerDown(p peer.ID) {
 }
 
 func (d *Driver) down(now time.Time, lk *link) {
-	if h := lk.held; h != nil {
-		lk.held = nil
-		d.w.Done(lk.ref, h.b, seacast.WriteAborted, now)
-	}
 	d.node.DetachQueue(now, lk.ref)
 	d.node.LinkDown(now, lk.l)
 	delete(d.links, lk.p)
@@ -501,7 +490,8 @@ func (d *Driver) subscribed(now time.Time, l seacast.Link, topic string, on bool
 }
 
 // Grafted is a relation the mesh opened: the node runs join_push on it (Config.Node.JoinPush). The
-// node reads the relations themselves from the mesh.
+// node reads the relations themselves from the mesh. The node hears of it after the router's
+// current event, so that the router's own GRAFT goes into p's queue before the node's offer.
 func (d *Driver) Grafted(p peer.ID, topic string, cause pubsub.GraftCause) {
 	t, ok := d.types[topic]
 	lk := d.links[p]
@@ -512,8 +502,13 @@ func (d *Driver) Grafted(p peer.ID, topic string, cause pubsub.GraftCause) {
 	if cause == pubsub.GraftJoined {
 		open = seacast.OpenJoined
 	}
-	d.node.RelationOpened(time.Now(), lk.l, seacast.RelationKey{Topic: seacast.Topic(topic), Type: t}, open)
-	d.after()
+	d.h.Do(func() {
+		if d.links[p] != lk || !slices.Contains(d.h.Mesh(topic), p) {
+			return // the link or the relation went meanwhile
+		}
+		d.node.RelationOpened(time.Now(), lk.l, seacast.RelationKey{Topic: seacast.Topic(topic), Type: t}, open)
+		d.after()
+	})
 }
 
 // Pruned: the node reads the relations from the mesh.

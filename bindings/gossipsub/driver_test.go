@@ -7,6 +7,7 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 
@@ -20,12 +21,13 @@ const (
 	topic  = "/seacast/test/payload"
 )
 
-// net is n libp2p hosts on loopback TCP, each with gossipsub and a driver as its hooks, its
-// application subscribed to the payload's topic.
+// net is n libp2p hosts on loopback TCP, each with gossipsub and, unless it runs stock gossipsub,
+// a driver as its hooks, its application subscribed to the payload's topic.
 type net struct {
 	t     *testing.T
 	hosts []host.Host
-	ds    []*gossipsub.Driver
+	ds    []*gossipsub.Driver // nil at a stock host
+	subs  []*pubsub.Subscription
 	rec   *seacasttest.Record
 }
 
@@ -34,6 +36,12 @@ func newNet(t *testing.T, n int) *net { return newNetWith(t, n, nil) }
 // newNetWith is newNet with set, if not nil, given each driver's configuration before the driver
 // is made.
 func newNetWith(t *testing.T, n int, set func(*gossipsub.Config)) *net {
+	return newMixedNet(t, n, set, nil)
+}
+
+// newMixedNet is newNetWith with each host that stock names running stock gossipsub, with the
+// options stock gives it, and no driver.
+func newMixedNet(t *testing.T, n int, set func(*gossipsub.Config), stock map[int][]pubsub.Option) *net {
 	nt := &net{t: t, rec: &seacasttest.Record{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(func() {
@@ -47,18 +55,24 @@ func newNetWith(t *testing.T, n int, set func(*gossipsub.Config)) *net {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg := gossipsub.Config{
-			Node:     seacasttest.NodeConfig(),
-			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
-			Topics:   map[seacast.TypeID]string{seacast.TypePayload: topic},
-			KeyType:  seacast.TypePayload,
-			Events:   nt.rec.Events(i),
+		nt.hosts = append(nt.hosts, h)
+		opts, isStock := stock[i]
+		var d *gossipsub.Driver
+		if !isStock {
+			cfg := gossipsub.Config{
+				Node:     seacasttest.NodeConfig(),
+				Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
+				Topics:   map[seacast.TypeID]string{seacast.TypePayload: topic},
+				KeyType:  seacast.TypePayload,
+				Events:   nt.rec.Events(i),
+			}
+			if set != nil {
+				set(&cfg)
+			}
+			d = gossipsub.New(cfg)
+			opts = []pubsub.Option{pubsub.WithRouterHooks(d)}
 		}
-		if set != nil {
-			set(&cfg)
-		}
-		d := gossipsub.New(cfg)
-		ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithRouterHooks(d))
+		ps, err := pubsub.NewGossipSub(ctx, h, opts...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -66,11 +80,12 @@ func newNetWith(t *testing.T, n int, set func(*gossipsub.Config)) *net {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := tp.Subscribe(); err != nil {
+		sub, err := tp.Subscribe()
+		if err != nil {
 			t.Fatal(err)
 		}
-		nt.hosts = append(nt.hosts, h)
 		nt.ds = append(nt.ds, d)
+		nt.subs = append(nt.subs, sub)
 	}
 	return nt
 }
@@ -140,6 +155,58 @@ func TestJoinPush(t *testing.T) {
 	nt.connect(2, 1)
 	if k := nt.awaitCompleted(2, g, 5*time.Second); k != 1 {
 		t.Fatalf("node 2, connected after the group, completed it %d times, want 1", k)
+	}
+	if f := nt.rec.Faults(); len(f) > 0 {
+		t.Errorf("faults: %v", f)
+	}
+}
+
+// A group crosses a host that runs stock gossipsub, with no driver: to that host each chunk is an
+// ordinary message, which it delivers to its application and forwards.
+func TestStockRelay(t *testing.T) {
+	altair := func(m *pb.Message) string {
+		id := gossipsub.AltairID(m.GetTopic(), m.GetData(), false)
+		return string(id[:])
+	}
+	nt := newMixedNet(t, 3, nil, map[int][]pubsub.Option{1: {
+		pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign),
+		pubsub.WithMessageIdFn(altair),
+	}})
+	got := make(chan []byte, 4*chunks)
+	go func() {
+		for {
+			m, err := nt.subs[1].Next(t.Context())
+			if err != nil {
+				return
+			}
+			select {
+			case got <- m.GetData():
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	nt.connect(0, 1)
+	nt.connect(1, 2)
+	time.Sleep(2 * time.Second)
+
+	shards := seacasttest.Payload(3, chunks)
+	res, err := nt.ds[0].Publish(t.Context(), seacast.PublishInput{Shards: shards})
+	if err != nil || res.Refused {
+		t.Fatalf("publish: %+v, %v", res, err)
+	}
+	g := shards[0].Group
+	if k := nt.awaitCompleted(2, g, 10*time.Second); k != 1 {
+		t.Errorf("node 2, behind the stock host, completed the group %d times, want 1", k)
+	}
+	time.Sleep(500 * time.Millisecond)
+	n, distinct := 0, map[string]bool{}
+	for len(got) > 0 {
+		distinct[string(<-got)] = true
+		n++
+	}
+	if n != chunks || len(distinct) != chunks {
+		t.Errorf("the stock host's application got %d messages, %d distinct, want %d of each", n, len(distinct), chunks)
 	}
 	if f := nt.rec.Faults(); len(f) > 0 {
 		t.Errorf("faults: %v", f)
