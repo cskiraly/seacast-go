@@ -58,6 +58,10 @@ go get github.com/cskiraly/seacast-go/bindings/waggle
 The bindings are modules of their own so that go-libp2p's requirements enter the builds of only the importers that use
 one. The gossipsub binding (§4) lives in a fork of go-libp2p-pubsub, since it needs the router's own state.
 
+v0.3.0 moves the byte encoding from `seacast` to `wire`, with no forwards left in `seacast`: `Encode`, `Decode`,
+`ReadFrame`, `ChunkID`, the message kinds, the encoding's errors and the chunks' sizes are now `wire`'s alone, so
+their callers import `wire`. The messages and their types keep their names in `seacast`, as aliases of `wire`'s.
+
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
 specified and not yet implemented. Its policy is meant for a package of its own when it lands.
@@ -116,13 +120,13 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.2.0, 2026-11-29. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.3.0, 2026-11-29. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,
   author  = {Csaba Kiraly},
   title   = {seacast-go: the core of {SEACAST} in Go},
-  version = {0.2.0},
+  version = {0.3.0},
   year    = {2026},
   month   = nov,
   url     = {https://github.com/cskiraly/seacast-go}
