@@ -34,7 +34,7 @@ const (
 // may change or be removed in any release.
 func Rarest(n int, entry func(i int) (holders int, kind EntryKind)) int {
 	best, bestHolders := -1, 0
-	for i := 0; i < n; i++ {
+	for i := range n {
 		holders, kind := entry(i)
 		if kind == Stop {
 			break
