@@ -267,6 +267,7 @@ func (b *Binding) linkUp(p peer.ID) {
 	s := &sender{b: b, p: p, sent: make([]int, len(b.topics)), done: make([]int, len(b.topics)),
 		streams: make([]context.Context, len(b.topics)), progress: make(chan struct{}, 1),
 		dead: make(chan struct{})}
+	s.die = sync.OnceFunc(func() { close(s.dead) })
 	b.lmu.Lock()
 	defer b.lmu.Unlock()
 	b.mu.Lock()
@@ -356,14 +357,19 @@ type sender struct {
 	streams  []context.Context // per topic, the stream the link's first written message went on
 	progress chan struct{}     // a message was written
 	dead     chan struct{}     // closed once the sender failed
-	died     bool
+	die      func()            // closes dead, once
 }
 
 // written counts one of topic i's messages written on the stream whose context is ctx, never more
-// than were queued. A message written on another stream than the link's first ends the link.
+// than were queued. A message written on another stream than the link's first ends the link. The
+// context is checked again here, under s.mu, since Waggle may have replaced the stream after
+// Binding.written looked.
 func (s *sender) written(i int, ctx context.Context) {
 	s.mu.Lock()
 	switch {
+	case ctx.Err() != nil:
+		s.mu.Unlock()
+		return
 	case s.streams[i] == nil:
 		s.streams[i] = ctx
 	case s.streams[i] != ctx:
@@ -378,16 +384,6 @@ func (s *sender) written(i int, ctx context.Context) {
 	select {
 	case s.progress <- struct{}{}:
 	default:
-	}
-}
-
-// die makes s's Send fail from now on. b.mu is held.
-func (s *sender) die() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.died {
-		s.died = true
-		close(s.dead)
 	}
 }
 
