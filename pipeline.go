@@ -249,23 +249,6 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 	return work
 }
 
-// HeaderValidated is on_header_validated for root (seacast.md §4.2): the gates of root's cell
-// groups open, those the registry now finds authenticable, and the header commits each of them.
-// First, what named an index beyond a group's count goes (drop_beyond), as the gossipsub binding
-// does before it opens the gates. The kept copies go as at BlockInstalled; the groups whose ledger
-// is retried are root's offered or tied ones, whose ties the release turns into offers.
-func (n *Node[P]) HeaderValidated(now time.Time, root [32]byte) GateWork[P] {
-	n.now = now
-	n.count(nrGate)
-	gate := func(g GroupID) bool { return g.Type() != TypePayload && g.Key() == root && n.authenticable(g) }
-	groups := n.gateGroups(root, gate)
-	for _, g := range groups {
-		n.dropBeyond(g)
-		delete(n.met, g)
-	}
-	return n.openGate(root, gate, gate, groups, false)
-}
-
 // GroupKnown is g's shape known: its type learned g's index count and threshold, and answers them
 // from now on (as the gossipsub binding's payload type notes a group's shape before it tells its
 // router). What named an index of g the count has not goes (drop_beyond). Then, if something met

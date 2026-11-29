@@ -177,13 +177,6 @@ type ObjectType interface {
 	Authenticable(g GroupID) bool
 }
 
-// Projector is an optional part of an ObjectType: project (R4), every group and index a chunk of
-// the type fills, its own among them. A chunk of a type without it fills its own group at its own
-// index.
-type Projector interface {
-	Project(c Chunk) []Projection
-}
-
 // Families is an optional part of an ObjectType: family(g), the family of g's relations (§4.1),
 // such as a column's index. A type without it has one family, 0.
 type Families interface {

@@ -146,14 +146,6 @@ func (e nodeChunkEnv[P]) Duty(g GroupID) Duty                  { return e.n.duty
 // ProbeAnswer is probe_answer: p's copy of chunk i of g, accepted or a duplicate (probeAnswer).
 func (e nodeChunkEnv[P]) ProbeAnswer(g GroupID, i uint32, p P) { e.n.probeAnswer(g, i, p) }
 
-// Project is c's type's project, or its own group and index for a type without one.
-func (e nodeChunkEnv[P]) Project(c Chunk) []Projection {
-	if pr, ok := e.n.projector(c); ok {
-		return pr.Project(c)
-	}
-	return []Projection{{c.Group, c.Index}}
-}
-
 // Received and Rebuilt: chunk i of g is stored, from the network or from the node's own decode.
 func (e nodeChunkEnv[P]) Received(g GroupID, i uint32) bool {
 	_, ok := e.n.chunk(g, i)
