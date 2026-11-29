@@ -225,9 +225,10 @@ func (d *Driver) arm() {
 	if wat, wok := d.w.Deadline(); wok && (!ok || wat.Before(at)) {
 		at, ok = wat, true
 	}
-	now := time.Now()
+	// A wait stays set until the link's next poll, so a wait that ended before this arm still fires
+	// (at once) and the link's queued batches don't strand.
 	for _, lk := range d.links {
-		if !lk.busy && lk.full.After(now) && (!ok || lk.full.Before(at)) {
+		if !lk.busy && !lk.full.IsZero() && (!ok || lk.full.Before(at)) {
 			at, ok = lk.full, true
 		}
 	}
@@ -254,6 +255,7 @@ func (d *Driver) tick() {
 // The loop's.
 func (d *Driver) write(lk *link) {
 	for !lk.busy && !time.Now().Before(lk.full) {
+		lk.full = time.Time{}
 		b, ok, err := d.w.Poll(lk.ref)
 		if err != nil || !ok {
 			return
