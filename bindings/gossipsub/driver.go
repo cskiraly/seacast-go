@@ -84,9 +84,11 @@ type Driver struct {
 	reports []report
 
 	// The loop's.
-	links map[peer.ID]*link
-	early map[peer.ID][]seacast.Frame // what a peer sent before its link came up
-	timer *time.Timer
+	links   map[peer.ID]*link
+	early   map[peer.ID][]seacast.Frame // what a peer sent before its link came up
+	timer   *time.Timer
+	rpc     seacast.Frame // what the RPC the router is handling brought so far, from rpcFrom
+	rpcFrom peer.ID
 }
 
 type report struct {
@@ -330,7 +332,7 @@ func (d *Driver) Message(from peer.ID, msg *pb.Message) {
 		return
 	}
 	c.Ref = msg
-	d.frame(from, seacast.Frame{c})
+	d.add(from, c)
 }
 
 // chunkKind is the encoding's kind for a chunk of type t.
@@ -360,7 +362,7 @@ func (d *Driver) Offers(from peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHa
 			f = append(f, wire.Have{Group: wire.NewGroupID(t, h.Key, 0), Bits: h.Bits, Offer: true})
 		}
 	}
-	d.frame(from, f)
+	d.add(from, f...)
 	return rest
 }
 
@@ -382,7 +384,7 @@ func (d *Driver) Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant
 		}
 		e.MessageIDs = ids
 	}
-	d.frame(from, f)
+	d.add(from, f...)
 	return iwant
 }
 
@@ -404,8 +406,30 @@ func (d *Driver) Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.
 		}
 		e.MessageIDs = ids
 	}
-	d.frame(from, f)
+	d.add(from, f...)
 	return idontwant
+}
+
+// add puts ms, read from from, into the frame of the RPC the router is handling, which EndRPC
+// hands the node whole.
+func (d *Driver) add(from peer.ID, ms ...wire.Message) {
+	if len(ms) == 0 {
+		return
+	}
+	if len(d.rpc) > 0 && d.rpcFrom != from {
+		d.EndRPC(d.rpcFrom) // not expected: the router ends each RPC before it reads the next
+	}
+	d.rpcFrom = from
+	d.rpc = append(d.rpc, ms...)
+}
+
+// EndRPC hands the node what one RPC brought as one frame: on gossipsub's wires a frame is
+// gossipsub's RPC (seacast-bindings.md §0), whose messages the node handles in seacast.md §4's
+// order, with one reply.
+func (d *Driver) EndRPC(peer.ID) {
+	f, from := d.rpc, d.rpcFrom
+	d.rpc = nil
+	d.frame(from, f)
 }
 
 // frame hands the node f, read from from, if it has anything. Before from's link is up, f is kept
