@@ -169,7 +169,8 @@ func (b *Binding) spawn(f func()) {
 // connect opens the outbound stream to p and brings p's link up, unless p is linked or a stream to
 // it is being opened. It never dials: a peer the host is no longer connected to gets no link. A
 // stream opened across one of p's link endings is dropped and opened again. An opening that
-// failed is tried again after RelinkDelay while p stays connected, unless p refused the protocol.
+// failed is tried again after RelinkDelay while p stays connected, unless p refused the protocol
+// and has opened no stream of it since.
 func (b *Binding) connect(p peer.ID) {
 	if p == b.h.ID() {
 		return
@@ -194,8 +195,9 @@ func (b *Binding) connect(p peer.ID) {
 	connected := b.h.Network().Connectedness(p) == network.Connected
 	switch {
 	case err != nil:
+		retry := connected && (b.ins[p] != nil || !errors.Is(err, msmux.ErrNotSupported[protocol.ID]{}))
 		b.mu.Unlock()
-		if connected && !errors.Is(err, msmux.ErrNotSupported[protocol.ID]{}) {
+		if retry {
 			b.relinkLater(p)
 		}
 		return
@@ -253,7 +255,8 @@ func (b *Binding) relinkLater(p peer.ID) {
 	})
 }
 
-// disconnect takes p's link down once the host has no connection to p left.
+// disconnect takes p's link down once the host has no connection to p left, and forgets p's
+// endings unless an opening to p is still to compare against them.
 func (b *Binding) disconnect(p peer.ID) {
 	b.lmu.Lock()
 	defer b.lmu.Unlock()
@@ -261,12 +264,18 @@ func (b *Binding) disconnect(p peer.ID) {
 		return
 	}
 	b.endLink(p)
+	b.mu.Lock()
+	if !b.busy[p] {
+		delete(b.ends, p)
+	}
+	b.mu.Unlock()
 }
 
 // inbound reads the frames a peer writes on a stream it opened and hands each message to the node
 // as a frame of its own (§2.2). A message of a kind this version doesn't define is skipped (§1.1).
-// The stream becomes the peer's current one: an older one ends, and its link with it. When the
-// current stream ends, or breaks a rule, its link ends too.
+// The stream becomes the peer's current one: an older one ends, and its link with it, which comes
+// back after RelinkDelay as after any other ending. When the current stream ends, or breaks a rule,
+// its link ends too.
 func (b *Binding) inbound(s network.Stream) {
 	p := s.Conn().RemotePeer()
 	b.lmu.Lock()
@@ -294,7 +303,11 @@ func (b *Binding) inbound(s network.Stream) {
 	b.ins[p] = s
 	b.mu.Unlock()
 	b.lmu.Unlock()
-	b.spawn(func() { b.connect(p) })
+	if reopened {
+		b.relinkLater(p)
+	} else {
+		b.spawn(func() { b.connect(p) })
+	}
 
 	r := bufio.NewReader(s)
 	for {

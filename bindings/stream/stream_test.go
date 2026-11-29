@@ -11,6 +11,8 @@ import (
 	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+	msmux "github.com/multiformats/go-multistream"
 
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/bindings/stream"
@@ -29,6 +31,12 @@ type net struct {
 }
 
 func newNet(t *testing.T, n int) *net {
+	return newNetWith(t, n, nil)
+}
+
+// newNetWith is newNet with set, if not nil, given each binding's host and configuration before
+// the binding is made; the binding runs on the host set returns.
+func newNetWith(t *testing.T, n int, set func(i int, h host.Host, c *stream.Config) host.Host) *net {
 	nt := &net{t: t, rec: &seacasttest.Record{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -45,9 +53,14 @@ func newNet(t *testing.T, n int) *net {
 			t.Fatal(err)
 		}
 		nt.hosts = append(nt.hosts, h)
-		b := stream.New(h, stream.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
+		cfg := stream.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
 			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
-			Events:   nt.rec.Events(i)}})
+			Events:   nt.rec.Events(i)}}
+		bh := host.Host(h)
+		if set != nil {
+			bh = set(i, h, &cfg)
+		}
+		b := stream.New(bh, cfg)
 		nt.bs = append(nt.bs, b)
 		wg.Go(func() { b.Run(ctx) })
 	}
@@ -267,6 +280,45 @@ func (nt *net) streams(a, b int, skip network.Stream) (out, in int) {
 	return out, in
 }
 
+// oneEachWay waits up to d until two nodes have one link and one stream of the binding each way,
+// skip apart, and fails the test if they don't.
+func (nt *net) oneEachWay(skip network.Stream, d time.Duration) {
+	nt.t.Helper()
+	one := func() bool {
+		for _, ab := range [][2]int{{0, 1}, {1, 0}} {
+			if out, in := nt.streams(ab[0], ab[1], skip); out != 1 || in != 1 {
+				return false
+			}
+		}
+		return nt.hasLinked([]int{1, 1})
+	}
+	for end := time.Now().Add(d); time.Now().Before(end) && !one(); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !one() {
+		o01, i01 := nt.streams(0, 1, skip)
+		o10, i10 := nt.streams(1, 0, skip)
+		nt.t.Fatalf("not one stream each way: node 0 has %d out, %d in; node 1 has %d out, %d in; peers %d, %d",
+			o01, i01, o10, i10, len(nt.bs[0].Peers()), len(nt.bs[1].Peers()))
+	}
+}
+
+// openExtra has host a open a stream of the protocol to host b by hand and write one frame of a
+// kind this version doesn't define, which the reader skips (§1.1): the host negotiates a stream
+// lazily, at its first write.
+func (nt *net) openExtra(a, b int) network.Stream {
+	nt.t.Helper()
+	s, err := nt.hosts[a].NewStream(nt.t.Context(), nt.hosts[b].ID(), stream.ProtocolID)
+	if err != nil {
+		nt.t.Fatal(err)
+	}
+	nt.t.Cleanup(func() { s.Reset() })
+	if _, err := s.Write([]byte{0x02, 0x09, 0x00}); err != nil {
+		nt.t.Fatal(err)
+	}
+	return s
+}
+
 // TestPeerReopens has node 1's host open a second stream of the protocol to node 0 by hand, beside
 // its binding's: node 0 takes it as node 1's current stream (§2.1), ends the link, and both
 // bindings settle at one link each way, with one stream of the binding each way on each host. The
@@ -278,34 +330,9 @@ func TestPeerReopens(t *testing.T) {
 	nt.await(nt.publish(0, 1), 10*time.Second)
 	conn := nt.hosts[0].Network().ConnsToPeer(nt.hosts[1].ID())
 
-	extra, err := nt.hosts[1].NewStream(t.Context(), nt.hosts[0].ID(), stream.ProtocolID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer extra.Reset()
-	// The host negotiates a stream lazily, at its first write: one frame of a kind this version
-	// doesn't define, which the reader skips (§1.1).
-	if _, err := extra.Write([]byte{0x02, 0x09, 0x00}); err != nil {
-		t.Fatal(err)
-	}
-	one := func() bool {
-		for _, ab := range [][2]int{{0, 1}, {1, 0}} {
-			if out, in := nt.streams(ab[0], ab[1], extra); out != 1 || in != 1 {
-				return false
-			}
-		}
-		return nt.hasLinked([]int{1, 1})
-	}
+	extra := nt.openExtra(1, 0)
 	time.Sleep(500 * time.Millisecond)
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !one(); {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !one() {
-		o01, i01 := nt.streams(0, 1, extra)
-		o10, i10 := nt.streams(1, 0, extra)
-		t.Fatalf("not one stream each way: node 0 has %d out, %d in; node 1 has %d out, %d in; peers %d, %d",
-			o01, i01, o10, i10, len(nt.bs[0].Peers()), len(nt.bs[1].Peers()))
-	}
+	nt.oneEachWay(extra, 2*stream.DefaultRelinkDelay+5*time.Second)
 	if c := nt.hosts[0].Network().ConnsToPeer(nt.hosts[1].ID()); len(c) != 1 || len(conn) != 1 || c[0] != conn[0] {
 		t.Errorf("the connection changed: %v, then %v", conn, c)
 	}
@@ -316,4 +343,104 @@ func TestPeerReopens(t *testing.T) {
 	time.Sleep(time.Second)
 	nt.await(nt.publish(0, 2), 10*time.Second)
 	nt.noFaults()
+}
+
+// TestReopenWaits has node 1's host open a second stream of the protocol by hand, as in
+// TestPeerReopens, with RelinkDelay 2 s at both nodes: node 0 ends the link and opens its new
+// outbound stream only after RelinkDelay, so a peer's reopens can't drive link endings faster
+// than that. The bindings then settle at one stream each way and deliver a group.
+func TestReopenWaits(t *testing.T) {
+	const delay = 2 * time.Second
+	nt := newNetWith(t, 2, func(_ int, h host.Host, c *stream.Config) host.Host {
+		c.RelinkDelay = delay
+		return h
+	})
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	extra := nt.openExtra(1, 0)
+	time.Sleep(800 * time.Millisecond)
+	if out, _ := nt.streams(0, 1, extra); out != 0 {
+		t.Fatalf("node 0 has %d outbound streams to node 1 800 ms after the reopen, want none before RelinkDelay", out)
+	}
+	nt.oneEachWay(extra, 2*delay+5*time.Second)
+	time.Sleep(time.Second)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.noFaults()
+}
+
+// refusing is a host whose first NewStream waits until release is closed and then fails as a
+// refusal of the protocol; it opens every later stream as its host does.
+type refusing struct {
+	host.Host
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h *refusing) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
+	first := false
+	h.once.Do(func() { first = true })
+	if !first {
+		return h.Host.NewStream(ctx, p, pids...)
+	}
+	close(h.entered)
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+	}
+	return nil, msmux.ErrNotSupported[protocol.ID]{Protos: pids}
+}
+
+// TestRefusedOpenRetried holds node 0's first open to node 1 while node 1's link comes up and its
+// stream reaches node 0, then has the open fail as a refusal of the protocol. Node 1 has shown it
+// speaks the protocol, so node 0 opens again after RelinkDelay and both links come up.
+func TestRefusedOpenRetried(t *testing.T) {
+	r := &refusing{entered: make(chan struct{}), release: make(chan struct{})}
+	nt := newNetWith(t, 2, func(i int, h host.Host, c *stream.Config) host.Host {
+		c.RelinkDelay = 500 * time.Millisecond
+		if i == 0 {
+			r.Host = h
+			return r
+		}
+		return h
+	})
+	nt.connect(0, 1)
+	select {
+	case <-r.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("node 0 opened no stream")
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if _, in := nt.streams(0, 1, nil); in == 1 && len(nt.bs[1].Peers()) == 1 {
+			break
+		}
+	}
+	if _, in := nt.streams(0, 1, nil); in != 1 || len(nt.bs[1].Peers()) != 1 {
+		t.Fatalf("node 1's stream did not reach node 0: %d inbound, node 1 lists %d", in, len(nt.bs[1].Peers()))
+	}
+	time.Sleep(200 * time.Millisecond) // node 0's handler takes the stream
+	close(r.release)
+	nt.settle(1, 1)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.noFaults()
+}
+
+// TestEndsForgotten closes node 0's connection to node 1 once their link is up: node 0's binding
+// keeps no count of node 1's link endings after the link went down.
+func TestEndsForgotten(t *testing.T) {
+	nt := newNet(t, 2)
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	if err := nt.hosts[0].Network().ClosePeer(nt.hosts[1].ID()); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && len(nt.bs[0].Peers()) > 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end) && nt.bs[0].Ends() > 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if k := nt.bs[0].Ends(); k != 0 || len(nt.bs[0].Peers()) != 0 {
+		t.Errorf("node 0 counts endings of %d peers and lists %d, want none", k, len(nt.bs[0].Peers()))
+	}
 }
