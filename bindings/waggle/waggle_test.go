@@ -1,0 +1,256 @@
+package waggle_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+	wlibp2p "github.com/sukunrt/go-waggle/libp2p"
+	"github.com/sukunrt/go-waggle/pb"
+	gw "github.com/sukunrt/go-waggle/waggle"
+
+	seacast "github.com/cskiraly/seacast-go"
+	"github.com/cskiraly/seacast-go/bindings/waggle"
+	"github.com/cskiraly/seacast-go/driver"
+	"github.com/cskiraly/seacast-go/internal/seacasttest"
+	"github.com/cskiraly/seacast-go/wire"
+)
+
+// TestEncodeDecode takes each message the node sends through one ObjectPieces and back, and checks
+// the fields seacast-bindings.md §3 fixes.
+func TestEncodeDecode(t *testing.T) {
+	g := seacasttest.Payload(0, 1)[0].Group
+	var bits wire.Bits
+	bits.Set(0)
+	bits.Set(5)
+	chunk := seacasttest.Payload(0, 1)[0]
+	for _, c := range []struct {
+		name  string
+		m     wire.Message
+		group bool
+	}{
+		{"join", wire.Join{ObjectType: seacast.TypePayload, ForkDigest: [4]byte{1, 2, 3, 4}, Duty: seacast.DutyForward, Colours: 1}, false},
+		{"graft", wire.Graft{ObjectType: seacast.TypePayload, Direction: seacast.DirectionBoth, Answer: true}, false},
+		{"prune", wire.Prune{ObjectType: seacast.TypePayload, Direction: seacast.DirectionOut}, false},
+		{"have", wire.Have{Group: g, Bits: bits, Offer: true}, true},
+		{"want", wire.Want{Group: g, Bits: bits, Probe: true}, true},
+		{"chunk", chunk, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			enc, err := wire.Encode(c.m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			op, typ, err := waggle.Encode(c.m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if typ != seacast.TypePayload {
+				t.Errorf("type %d, want the payload's", typ)
+			}
+			wantID := []byte{0x00}
+			if c.group {
+				wantID = []byte(g)
+			}
+			if !bytes.Equal(op.GetObjectID(), wantID) || (c.group && len(op.GetObjectID()) != wire.GroupIDLen) {
+				t.Errorf("objectID %x, want %x", op.GetObjectID(), wantID)
+			}
+			if _, isChunk := c.m.(wire.Chunk); isChunk {
+				if !bytes.Equal(op.GetPiecesMetadata(), []byte{0x06}) || !bytes.Equal(op.GetPieces(), enc[1:]) {
+					t.Errorf("chunk: metadata %x, pieces %d bytes; want 06 and the %d bytes after the kind",
+						op.GetPiecesMetadata(), len(op.GetPieces()), len(enc)-1)
+				}
+			} else if !bytes.Equal(op.GetPiecesMetadata(), enc) || len(op.GetPieces()) != 0 {
+				t.Errorf("metadata %x, pieces %x; want the encoded message %x and none", op.GetPiecesMetadata(),
+					op.GetPieces(), enc)
+			}
+
+			m, err := waggle.Decode(seacast.TypePayload, op)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ch, isChunk := c.m.(wire.Chunk); isChunk {
+				got := m.(wire.Chunk)
+				if got.Group != ch.Group || got.Index != ch.Index || !bytes.Equal(got.Data, ch.Data) ||
+					!bytes.Equal(got.Proof, ch.Proof) || !bytes.Equal(got.Header, ch.Header) ||
+					!bytes.Equal(got.Context, ch.Context) {
+					t.Errorf("decoded %+v, want %+v", got, ch)
+				}
+			} else if !reflect.DeepEqual(m, c.m) {
+				t.Errorf("decoded %+v, want %+v", m, c.m)
+			}
+
+			if _, err := waggle.Decode(seacast.TypePayload+1, op); !errors.Is(err, waggle.ErrMismatch) {
+				t.Errorf("on another type's topic: %v, want ErrMismatch", err)
+			}
+			other := &pb.ObjectPieces{ObjectID: []byte{0x01}, PiecesMetadata: op.PiecesMetadata, Pieces: op.Pieces}
+			if c.group {
+				other.ObjectID = []byte(seacasttest.Payload(1, 1)[0].Group)
+			}
+			if _, err := waggle.Decode(seacast.TypePayload, other); !errors.Is(err, waggle.ErrMismatch) {
+				t.Errorf("another objectID: %v, want ErrMismatch", err)
+			}
+		})
+	}
+	op, _, err := waggle.Encode(chunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.PiecesMetadata = append(op.PiecesMetadata, 0)
+	if _, err := waggle.Decode(seacast.TypePayload, op); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("a chunk's metadata past the kind: %v, want ErrViolation", err)
+	}
+}
+
+const chunks = 8
+
+// net is n libp2p hosts on loopback TCP, each with a Waggle and a binding on it, and what their
+// nodes report.
+type net struct {
+	t     *testing.T
+	hosts []host.Host
+	bs    []*waggle.Binding
+	rec   *seacasttest.Record
+}
+
+func newNet(t *testing.T, n int) *net {
+	nt := &net{t: t, rec: &seacasttest.Record{}}
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	var stops []func()
+	var ws []*gw.Waggle
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+		for _, stop := range stops {
+			stop()
+		}
+		for _, w := range ws {
+			w.Close()
+		}
+		for _, h := range nt.hosts {
+			h.Close()
+		}
+	})
+	for i := range n {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nt.hosts = append(nt.hosts, h)
+		w := gw.NewWaggle()
+		w.Start()
+		ws = append(ws, w)
+		stop, err := wlibp2p.ConfigureHost(w, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stops = append(stops, stop)
+		b := waggle.New(h, w, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
+			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
+			Events:   nt.rec.Events(i)}})
+		nt.bs = append(nt.bs, b)
+		wg.Go(func() { b.Run(ctx) })
+	}
+	return nt
+}
+
+func (nt *net) connect(a, b int) {
+	nt.t.Helper()
+	hb := nt.hosts[b]
+	if err := nt.hosts[a].Connect(nt.t.Context(), peer.AddrInfo{ID: hb.ID(), Addrs: hb.Addrs()}); err != nil {
+		nt.t.Fatal(err)
+	}
+}
+
+func (nt *net) publish(src int, k byte) seacast.GroupID {
+	nt.t.Helper()
+	shards := seacasttest.Payload(k, chunks)
+	res, err := nt.bs[src].Driver().Publish(seacast.PublishInput{Shards: shards})
+	if err != nil || res.Refused {
+		nt.t.Fatalf("publish: %+v, %v", res, err)
+	}
+	return shards[0].Group
+}
+
+func (nt *net) await(g seacast.GroupID, d time.Duration) {
+	nt.t.Helper()
+	n := len(nt.hosts)
+	for end := time.Now().Add(d); time.Now().Before(end) && !nt.rec.AllCompleted(n, g); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i := range n {
+		if k := nt.rec.Completed(i, g); k != 1 {
+			nt.t.Errorf("node %d completed group %x… %d times, want 1", i, g[:4], k)
+		}
+	}
+}
+
+func (nt *net) noFaults() {
+	nt.t.Helper()
+	if f := nt.rec.Faults(); len(f) > 0 {
+		nt.t.Errorf("faults: %v", f)
+	}
+}
+
+// TestBindingDelivers publishes one group on a line and on a star of libp2p hosts over Waggle, and
+// every node completes it once, with no fault.
+func TestBindingDelivers(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		n, src int
+		links  [][2]int
+	}{
+		{"line", 4, 0, [][2]int{{0, 1}, {1, 2}, {2, 3}}},
+		{"star from a leaf", 5, 3, [][2]int{{0, 1}, {0, 2}, {0, 3}, {0, 4}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			nt := newNet(t, c.n)
+			for _, l := range c.links {
+				nt.connect(l[0], l[1])
+			}
+			time.Sleep(2 * time.Second)
+			nt.await(nt.publish(c.src, 1), 10*time.Second)
+			nt.noFaults()
+		})
+	}
+}
+
+// TestBindingRelinks closes and redials one connection of a line, and a group published after it
+// still reaches the far end over the new link.
+func TestBindingRelinks(t *testing.T) {
+	nt := newNet(t, 3)
+	nt.connect(0, 1)
+	nt.connect(1, 2)
+	time.Sleep(2 * time.Second)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.linked("before the close", 1, 2, 1)
+
+	if err := nt.hosts[2].Network().ClosePeer(nt.hosts[1].ID()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	nt.linked("after the close", 1, 1, 0)
+	nt.connect(2, 1)
+	time.Sleep(2 * time.Second)
+	nt.linked("after the redial", 1, 2, 1)
+	nt.await(nt.publish(0, 2), 10*time.Second)
+	nt.noFaults()
+}
+
+// linked checks each node's count of linked peers.
+func (nt *net) linked(when string, want ...int) {
+	nt.t.Helper()
+	for i, w := range want {
+		if n := len(nt.bs[i].Peers()); n != w {
+			nt.t.Errorf("%s: node %d has %d linked peers, want %d", when, i, n, w)
+		}
+	}
+}
