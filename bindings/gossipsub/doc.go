@@ -3,7 +3,11 @@
 // message-id strings inside gossipsub's existing control fields. Nothing in it adds a protobuf field
 // or a gossipsub message type.
 //
-// So far the package has the strings' codec:
+// A [Driver] runs a node on gossipsub's router, as the router's hooks (go-libp2p-pubsub's
+// RouterHooks): the node's topics' messages and control entries are the node's, the relations are
+// the topics' meshes, and the node and its writers run on the router's event loop.
+//
+// The strings' codec:
 //   - a [HaveBitmap] in an IDONTWANT is a holding, at version 1 or 4; in an IHAVE it is an offer, at
 //     version 1;
 //   - a [WantIndex] in an IWANT is an ask by index, at version 4;
