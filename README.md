@@ -11,7 +11,8 @@ peers for the chunks it misses. The same protocol serves broadcast, where every 
 sampled diffusion, where a node needs only its columns, rows or cells.
 
 The protocol is specified in [seacast-spec](https://github.com/cskiraly/seacast-spec), and this code follows its
-`seacast.md` at v0.12.0. The package `seacast` holds the protocol's messages, its object types' parameters and the
+`seacast.md` at v0.12.0. It also follows one rule added after that release, in commit `764031b`: a connection's
+close counts as the window's timeout of each copy still in flight on it (§4.7). The package `seacast` holds the protocol's messages, its object types' parameters and the
 node that runs its rules. It names no transport. A binding carries the messages on a wire and calls the core. The
 gossipsub binding lives in a fork of go-libp2p-pubsub that imports this package.
 
@@ -39,8 +40,8 @@ also import `github.com/multiformats/go-varint`.
 
 ## The node
 
-v0.1.0 released the protocol's rules as functions that a binding calls with its own state. Since then the package
-has grown a node that runs those rules itself. It is not released yet; v0.2.0 is to be the first release with it.
+v0.1.0 released the protocol's rules as functions that a binding calls with its own state. v0.2.0 adds a node that
+runs those rules itself.
 
 - **`Node`** (`NewNode`) holds the protocol's state for one node and applies its rules. It does no I/O: the
   binding calls it, from one goroutine, with what happened and when. Links come and go (`LinkUp`,
@@ -57,8 +58,10 @@ has grown a node that runs those rules itself. It is not released yet; v0.2.0 is
   `DecodeWorker` it runs the decode there (the results come back through `Decoded`). The host's methods answer
   at once and never call back into the node.
 
-Every name v0.1.0 exports is still there with the same signature, and its interfaces have the same methods. What
-the node needed came as new names and new struct fields.
+v0.2.0 makes 28 of v0.1.0's rule functions internal, since the node now runs them. Eighteen names that SEACAST's own
+bindings still use stay exported, marked experimental in the package doc. Every other name v0.1.0 exports is still
+there with the same signature, and its interfaces have the same methods. What the node needed came as new names and
+new struct fields.
 
 ## Status
 
@@ -89,13 +92,13 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.1.0, 2026-11-27. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.2.0, 2026-11-29. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,
   author  = {Csaba Kiraly},
   title   = {seacast-go: the core of {SEACAST} in Go},
-  version = {0.1.0},
+  version = {0.2.0},
   year    = {2026},
   month   = nov,
   url     = {https://github.com/cskiraly/seacast-go}

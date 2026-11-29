@@ -2,15 +2,16 @@ cff-version: 1.2.0
 message: "If you use or refer to seacast-go, please cite it as below."
 type: software
 title: "seacast-go: the core of SEACAST in Go"
-version: 0.1.0
-date-released: 2026-11-27
+version: 0.2.0
+date-released: 2026-11-29
 abstract: >-
   SEACAST (Segmented, Encoded, Availability-sampled broadCAST) is a protocol for
   getting Ethereum's objects to many nodes fast, from an execution payload to a
   single vote. seacast-go is its core in Go: the protocol's messages, its object
   types' parameters and the node that runs its rules, following the
-  specification's seacast.md at v0.12.0. It names no transport; a binding
-  carries the messages on a wire and calls the core.
+  specification's seacast.md at v0.12.0 and one rule added after it (commit
+  764031b). It names no transport; a binding carries the messages on a wire and
+  calls the core.
 authors:
   - family-names: Kiraly
     given-names: Csaba
