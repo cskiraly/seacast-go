@@ -109,7 +109,7 @@ type Node[P cmp.Ordered] struct {
 	heldDues      map[chunkKey][]heldDue[P]
 	subs          map[P]map[Topic]Join
 	// probes is each group's deferral on a claim (nodeprobe.go), and askedOf the node's own asks of each
-	// peer by group, kept while ServeLimit is set: a claimant's allowance.
+	// peer by group, kept while ServeLimit or KeepAsked is set: a claimant's allowance, and Asked.
 	probes  map[GroupID]*nodeProbe[P]
 	askedOf map[GroupID]map[P]*Bits
 	// probeServed is, as the claimant, each group's peers whose probe of it we answered (the cap), and
@@ -362,6 +362,14 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 func (n *Node[P]) Peer(end End) (P, bool) {
 	p, ok := n.endPeer[end]
 	return p, ok
+}
+
+// Asked reports whether the node queued an ask of index i of g to p, on any link to p, whatever its
+// write's fate. It is false once g has expired, and always false without Config.KeepAsked or
+// Config.ServeLimit, which keep the record.
+func (n *Node[P]) Asked(p P, g GroupID, i uint32) bool {
+	b := n.askedOf[g][p]
+	return b != nil && b.Has(i)
 }
 
 // Known makes g known: its group is open from now on (in T_of), so its first chunk opens nothing.

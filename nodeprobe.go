@@ -295,10 +295,10 @@ func (n *Node[P]) answerKept(c Chunk, mid string) {
 	}
 }
 
-// noteAsked records an ask of index i of g queued to p, while ServeLimit is set: a claimant's
-// allowance counts the distinct indices asked of it.
+// noteAsked records an ask of index i of g queued to p, while ServeLimit or KeepAsked is set: a
+// claimant's allowance counts the distinct indices asked of it, and Asked reads them.
 func (n *Node[P]) noteAsked(p P, g GroupID, i uint32) {
-	if n.cfg.ServeLimit <= 0 {
+	if n.cfg.ServeLimit <= 0 && !n.cfg.KeepAsked {
 		return
 	}
 	if n.askedOf == nil {
