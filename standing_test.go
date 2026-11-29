@@ -277,3 +277,133 @@ func TestStandingBeyond(t *testing.T) {
 		t.Errorf("G2 opened at count 8: kept 5 %v, 10 %v; want 5 only", pr.stands("c", g2, 5), pr.stands("c", g2, 10))
 	}
 }
+
+// TestStandingByID: on a host mesh whose links join by link, B, with no subscription, asks by id
+// for g's 1, which neither the node's message cache nor its store holds: the request stands, and
+// 1's arrival answers it.
+func TestStandingByID(t *testing.T) {
+	g := rigGroup(1)
+	var h *meshHost
+	r := newNodeRigWith(t, Config{Duty: DutyForward, JoinedByLink: true},
+		func(nr *nodeRig) Host { h = newMeshHost(nr); return linkJoinsHost{h, true} },
+		func() Queue { return NewQueue(64, nil) }, "B", "C")
+	h.subscribe("C", true)
+	r.n.cache = cacheFunc(func(End, string) (Chunk, int, bool) { return Chunk{}, 0, false })
+	r.frame("C", rigChunk(g, 0))
+	r.drain("B", nil)
+	fr := r.n.Begin(r.now, r.n.ends["B"])
+	fr.Asks([]WireAsk{{WireID: "an id", Cell: Projection{Group: g, Index: 1}}})
+	fr.End(HostParts{})
+	r.written()
+	if !slices.Contains(r.n.standing[g][1], "B") {
+		t.Fatalf("B's ask by id of 1: standing %v, want B's kept", r.n.standing[g])
+	}
+	r.frame("C", rigChunk(g, 1))
+	if got := chunksTo(r, "B", g); !slices.Equal(got, []string{"g/1:answer"}) {
+		t.Errorf("1 filled: B got %q, want [g/1:answer]", got)
+	}
+}
+
+// TestStandingDetachedProbe: c's standing request of 5 waits while c's queue is detached and 5
+// arrives. c's probe of 5 then, its queue still detached, is kept in the request's place. A queue
+// attached, c gets 5 once, as the probe's answer.
+func TestStandingDetachedProbe(t *testing.T) {
+	pr := decoding(t, Config{})
+	end := pr.n.ends["c"]
+	pr.frame("c", standingWant(pr.g, 5))
+	pr.writes("c")
+	pr.n.DetachQueue(pr.now, pr.refs["c"])
+	pr.frame("a", rigChunk(pr.g, 5))
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	if pr.n.keptProbes[pr.g]["c"] != 5 || pr.stands("c", pr.g, 5) {
+		t.Fatalf("c's probe of 5, its queue detached: probe kept %v, standing kept %v; want c's 5, no",
+			pr.n.keptProbes, pr.stands("c", pr.g, 5))
+	}
+	pr.refs["c"] = pr.n.AttachQueue(pr.now, end, NewQueue(64, nil))
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 || pr.rules[nrStandingServed] != 0 || pr.rules[nrProbeServed] != 1 {
+		t.Errorf("c's queue attached: 5 written %d, standing served %d, probe served %d; want 1, 0, 1", got,
+			pr.rules[nrStandingServed], pr.rules[nrProbeServed])
+	}
+}
+
+// TestStandingDropped: c's standing request of 5 waits while c's queue is detached and 5 arrives;
+// the decode then fails, and the group is dropped. A queue attached, c gets no chunk 5, and the
+// request goes.
+func TestStandingDropped(t *testing.T) {
+	pr := decoding(t, Config{})
+	end := pr.n.ends["c"]
+	pr.frame("c", standingWant(pr.g, 5))
+	pr.writes("c")
+	pr.n.DetachQueue(pr.now, pr.refs["c"])
+	pr.frame("a", rigChunk(pr.g, 5))
+	pr.failDecode = true
+	pr.finish(0, nil)
+	if !pr.n.invalid(pr.g) || pr.n.isExpired(pr.g) {
+		t.Fatalf("after the failed decode: invalid %v, expired %v; want invalid, not expired", pr.n.invalid(pr.g),
+			pr.n.isExpired(pr.g))
+	}
+	pr.refs["c"] = pr.n.AttachQueue(pr.now, end, NewQueue(64, nil))
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 0 || pr.stands("c", pr.g, 5) {
+		t.Errorf("c's queue attached: 5 written %d, still kept %v; want 0, no", got, pr.stands("c", pr.g, 5))
+	}
+}
+
+// TestStandingNotedUnderEveryGroup: on a row of cells, c's standing request of row 0's 7 is
+// answered with column 7's cell 0, which fills it, and the node records the push to c under both
+// groups.
+func TestStandingNotedUnderEveryGroup(t *testing.T) {
+	pr := newCellProbeRig(t)
+	col7 := NewGroupID(TypeColumn, [32]byte{3}, 7)
+	pr.frame("c", standingWant(pr.g, 7))
+	pr.writes("c")
+	pr.frame("a", rigCell(col7, 0))
+	items := pr.writes("c")
+	if got := answersOf(items, col7, 0) + answersOf(items, pr.g, 7); got != 1 {
+		t.Fatalf("column 7's cell 0 filled: written to c as answers %d, want 1", got)
+	}
+	row, col := pr.n.pushed.Of("c", pr.g), pr.n.pushed.Of("c", col7)
+	if row == nil || !row.Bits.Has(7) || col == nil || !col.Bits.Has(0) {
+		t.Errorf("pushed to c: row 0 %v, column 7 %v; want 7 and 0", row, col)
+	}
+}
+
+// standingBeyond is the probe rig with c's standing requests of G2's 5 and 10 kept at a count of 16,
+// and the count then 8.
+func standingBeyond(t *testing.T) (*probeRig, GroupID) {
+	t.Helper()
+	pr := newProbeRig(t, Config{}, 2*time.Second)
+	g2 := rigGroup(2)
+	pr.count = 16
+	pr.frame("c", standingWant(g2, 5))
+	pr.frame("c", standingWant(g2, 10))
+	pr.writes("c")
+	if !pr.stands("c", g2, 5) || !pr.stands("c", g2, 10) {
+		t.Fatalf("count 16: kept 5 %v, 10 %v; want both", pr.stands("c", g2, 5), pr.stands("c", g2, 10))
+	}
+	pr.count = 8
+	return pr, g2
+}
+
+// TestStandingBeyondPublished: the node publishes G2's 8 chunks: c's request of 5 is answered, and
+// the one of 10 goes.
+func TestStandingBeyondPublished(t *testing.T) {
+	pr, g2 := standingBeyond(t)
+	var shards []Chunk
+	for i := range uint32(8) {
+		shards = append(shards, rigChunk(g2, i))
+	}
+	pr.n.Publish(pr.now, PublishInput{Shards: shards})
+	pr.written()
+	if got := answersOf(pr.writes("c"), g2, 5); got != 1 || pr.stands("c", g2, 10) {
+		t.Errorf("G2 published: 5 written as answers %d, 10 still kept %v; want 1, no", got, pr.stands("c", g2, 10))
+	}
+}
+
+// TestStandingBeyondKnown: G2 made known: c's request of 10 goes, and the one of 5 stays.
+func TestStandingBeyondKnown(t *testing.T) {
+	pr, g2 := standingBeyond(t)
+	pr.n.Known(pr.now, g2)
+	if !pr.stands("c", g2, 5) || pr.stands("c", g2, 10) {
+		t.Errorf("G2 known: kept 5 %v, 10 %v; want 5 only", pr.stands("c", g2, 5), pr.stands("c", g2, 10))
+	}
+}

@@ -384,3 +384,27 @@ func TestNodeClaimantTwinAsks(t *testing.T) {
 			"want 1, 0, 1, none", row, col, pr.rules[nrProbeServed], we.exempt.has(col1, 0))
 	}
 }
+
+// TestNodeClaimantKeptDropped: c's probe of 5 is kept while the node decodes and c's queue is
+// detached; 5 arrives, and the decode then fails: the group is dropped. A queue attached, c gets no
+// chunk 5, and the probe goes.
+func TestNodeClaimantKeptDropped(t *testing.T) {
+	pr := decoding(t, Config{})
+	end := pr.n.ends["c"]
+	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
+	pr.writes("c")
+	pr.n.DetachQueue(pr.now, pr.refs["c"])
+	pr.frame("a", rigChunk(pr.g, 5))
+	pr.failDecode = true
+	pr.finish(0, nil)
+	if !pr.n.invalid(pr.g) {
+		t.Fatal("the group not dropped after the failed decode")
+	}
+	pr.refs["c"] = pr.n.AttachQueue(pr.now, end, NewQueue(64, nil))
+	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 0 || pr.rules[nrProbeServed] != 0 {
+		t.Errorf("c's queue attached: 5 written %d, served %d; want 0, 0", got, pr.rules[nrProbeServed])
+	}
+	if _, kept := pr.n.keptProbes[pr.g]["c"]; kept {
+		t.Errorf("c's probe still kept after the attach")
+	}
+}

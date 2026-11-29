@@ -390,6 +390,7 @@ func (n *Node[P]) Known(now time.Time, g GroupID) {
 	n.now = now
 	n.open[g] = true
 	n.releaseWantGroup(g)
+	n.dropWantsBeyond(g)
 }
 
 // Frame is one frame from the peer at end (§4's on_frame), through the frame's stages (Begin): its
@@ -511,8 +512,7 @@ func (n *Node[P]) respond(p P, asks []AskItem, answers []Chunk) {
 		n.noteQueued(p, ctl[1:], rec)
 	}
 	for k, c := range answers {
-		e := n.pushRecord(p, c.Group)
-		e.Bits.Set(c.Index)
+		n.notePush(p, c)
 		it := EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited}
 		if k == 0 && len(held) > 0 {
 			ctl[0] = it
@@ -539,8 +539,7 @@ func (n *Node[P]) respondWhole(p P, end End, asks []AskItem, answers []Chunk, ex
 		items = append(items, EntryItem{ID: n.item(), Wire: w, Marks: MarkData})
 	}
 	for _, c := range answers {
-		e := n.pushRecord(p, c.Group)
-		e.Bits.Set(c.Index)
+		n.notePush(p, c)
 		items = append(items, EntryItem{ID: n.item(), Msg: c, Marks: MarkSolicited})
 	}
 	for k := range held {
@@ -714,6 +713,7 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		n.remember(c)
 	}
 	n.releaseWantGroup(chunks[0].Group)
+	n.dropWantsBeyond(chunks[0].Group)
 	for _, c := range chunks {
 		n.serveStanding(c.Group, c.Index)   // §4.10: the WANTs that came before the chunks
 		n.serveKeptProbes(c.Group, c.Index) // (R5) a probe kept while we decoded: its cell is stored (§4.6)

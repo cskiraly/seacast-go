@@ -15,18 +15,26 @@ import (
 // index. Otherwise the ask is kept as a standing request when it is marked standing or p is
 // DECLARED for g's type, unless p's kept probe of g is of that index.
 func (n *Node[P]) missing(p P, g GroupID, i uint32, flagged, standing bool) {
-	j, kept := n.keptProbes[g][p]
-	if flagged && !kept {
-		n.keepProbe(p, g, i)
-		n.unstand(p, g, i)
+	if flagged && n.keepProbeInPlace(p, g, i) {
 		return
 	}
-	if kept && j == i {
+	if j, kept := n.keptProbes[g][p]; kept && j == i {
 		return
 	}
 	if standing || n.declared(p, g) {
 		n.stand(p, g, i)
 	}
+}
+
+// keepProbeInPlace keeps p's probe of index i of g if it is p's first for g (probe_waiting), in
+// place of p's standing request of the index, and says whether it kept it.
+func (n *Node[P]) keepProbeInPlace(p P, g GroupID, i uint32) bool {
+	if _, kept := n.keptProbes[g][p]; kept {
+		return false
+	}
+	n.keepProbe(p, g, i)
+	n.unstand(p, g, i)
+	return true
 }
 
 // declared says whether p's interest in g is DECLARED (interest): on a host mesh, p has no JOIN of
@@ -91,8 +99,8 @@ func (n *Node[P]) serveStandingOf(p P) {
 }
 
 // serveStandingTo answers q's standing request of index i of g, if the node holds the chunk, once:
-// not if q's holding names the index, q is at SERVE_LIMIT in g, its link is down, or the host's
-// ServePolicy refuses the answer. While q's link is up and its end has no queue, the request stays:
+// not if q's holding names the index, q is at SERVE_LIMIT in g, its link is down, g was dropped, or
+// the host's ServePolicy refuses the answer. While q's link is up and its end has no queue, the request stays:
 // its answer would be dropped, not owed. The answer goes through respond: recorded as pushed, so
 // that no offer follows it, and owed by the writer if q's queue refuses it.
 func (n *Node[P]) serveStandingTo(q P, g GroupID, i uint32) {
@@ -106,7 +114,8 @@ func (n *Node[P]) serveStandingTo(q P, g GroupID, i uint32) {
 	}
 	n.unstand(q, g, i)
 	h := n.peers.Of(q, g)
-	if !up || h != nil && h.Bits.Has(i) || n.served.Limited(g, q, n.cfg.ServeLimit) || !n.allowServe(end, c) {
+	if !up || n.invalid(g) || h != nil && h.Bits.Has(i) || n.served.Limited(g, q, n.cfg.ServeLimit) ||
+		!n.allowServe(end, c) {
 		return
 	}
 	n.served.Note(g, q)
@@ -132,8 +141,15 @@ func (n *Node[P]) standingClose(p P) {
 	delete(n.wantGroups, p)
 }
 
-// standBeyond drops g's standing requests of an index at or past k, g's count now known
-// (drop_wants_beyond).
+// dropWantsBeyond is drop_wants_beyond(g), g's count known: as it opens at its first chunk
+// (dropBeyond), at its publication, and when it is made known.
+func (n *Node[P]) dropWantsBeyond(g GroupID) {
+	if c := n.indexCount(g); c > 0 {
+		n.standBeyond(g, uint32(c)) // lint:ignore uintcast -- a group's index count.
+	}
+}
+
+// standBeyond drops g's standing requests of an index at or past k.
 func (n *Node[P]) standBeyond(g GroupID, k uint32) {
 	byIndex := n.standing[g]
 	maps.DeleteFunc(byIndex, func(i uint32, _ []P) bool { return i >= k })

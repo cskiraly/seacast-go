@@ -130,7 +130,7 @@ func (n *Node[P]) serveKept(q P, g GroupID, i uint32) {
 	if len(kept) == 0 {
 		delete(n.keptProbes, g)
 	}
-	if !up || n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) {
+	if !up || n.invalid(g) || n.probeServed[g][q] || n.served.Limited(g, q, n.cfg.ServeLimit) {
 		return
 	}
 	n.served.Note(g, q)

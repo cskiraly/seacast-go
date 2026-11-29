@@ -425,13 +425,16 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, standin
 		n.missing(p, g, i, v == wantProbeMissing, standing) // answered when stored
 		return Chunk{}, "", false, false
 	case v == wantProbeAnswer && !n.w.attached(fr.end):
-		n.keepProbe(p, g, i) // (R5) no queue: answered at the attach
+		n.keepProbeInPlace(p, g, i) // (R5) no queue: answered at the attach
 		return Chunk{}, "", false, false
 	case v != wantAnswer && v != wantProbeAnswer:
 		return Chunk{}, "", false, false
 	}
 	c, cid, count, fromStore, ok := n.fetch(fr.end, g, i, id)
 	if !ok {
+		if id != "" && !n.invalid(g) {
+			n.missing(p, g, i, v == wantProbeAnswer, standing) // by id, in neither the cache nor the store
+		}
 		return Chunk{}, "", false, false
 	}
 	if once {
