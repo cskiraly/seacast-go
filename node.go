@@ -95,9 +95,11 @@ type Node[P cmp.Ordered] struct {
 	pullPolicy  RequestPolicy
 	// mesh is the host's mesh, nil where the node keeps the relations or none (mesh.go); subs is
 	// each peer's subscriptions the host committed, with their JOINs. gossipTo is the host's
-	// targets of the heartbeat's gossip, nil where every group goes to each peer drawn.
-	mesh     Mesh[P]
-	gossipTo GossipTargets[P]
+	// targets of the heartbeat's gossip, nil where every group goes to each peer drawn; linkJoins
+	// its answer to JoinedByLink per type, nil where every link counts as joined.
+	mesh      Mesh[P]
+	gossipTo  GossipTargets[P]
+	linkJoins LinkJoins
 	// worker runs the decodes, nil where the host runs none.
 	worker DecodeWorker
 	// validator runs level 1, nil where the node runs it at once (validate.go); validating is the
@@ -270,6 +272,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
 	n.gossipTo, _ = host.(GossipTargets[P])
+	n.linkJoins, _ = host.(LinkJoins)
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)
 	if reg != nil {
@@ -1141,14 +1144,14 @@ func (n *Node[P]) joined(p P, t TypeID) bool {
 		return n.rel.Joined(p, t) && n.w.Joined(n.ends[p], t)
 	}
 	if n.mesh != nil {
-		if n.cfg.JoinedByLink {
-			_, linked := n.ends[p]
-			return linked
-		}
 		for _, j := range n.subs[p] {
 			if j.ObjectType == t {
 				return true
 			}
+		}
+		if n.cfg.JoinedByLink {
+			_, linked := n.ends[p]
+			return linked && (n.linkJoins == nil || n.linkJoins.JoinedByLink(t))
 		}
 		return false
 	}

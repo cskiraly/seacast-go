@@ -35,6 +35,14 @@ type GossipTargets[P cmp.Ordered] interface {
 	GossipTo(p P, g GroupID) bool
 }
 
+// LinkJoins is an optional authority, read under Config.JoinedByLink: whether a linked peer that sent
+// no JOIN for type t counts as joined. On gossipsub's wires such a peer is one that subscribed to none
+// of t's topics, read as (DECLARED, NONE) where the node serves t, and not a link of a node that only
+// samples t (seacast-bindings.md §6). Without it, every link counts as joined under JoinedByLink.
+type LinkJoins interface {
+	JoinedByLink(t TypeID) bool
+}
+
 // PushQuery names a push the node chooses peers for: chunk Index of Group, the node's own (Source)
 // or one it relays.
 type PushQuery struct {

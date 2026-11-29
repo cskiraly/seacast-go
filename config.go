@@ -74,7 +74,8 @@ type Config struct {
 	// accepted once its index was held). OutstandingBeforeParked: an offered index with an ask of it
 	// open to the peer is passed over before the peer's park is read, so that it arms no last resort.
 	// JoinedByLink: on a host mesh every link counts as joined, its asks served and its offers and
-	// claims taken, as gossipsub takes them from any peer. PaceSkipHeld: a paced job whose every chunk
+	// claims taken, as gossipsub takes them from any peer; a host with LinkJoins says for which
+	// types a link with no JOIN counts. PaceSkipHeld: a paced job whose every chunk
 	// the peer holds by its tick is passed over within the tick, and the next job goes.
 	// DiscardHoldings: when a group expires or its decode fails, its holdings still queued leave every
 	// queue with its chunks, offers and asks, so that no peer is told of a holding the node no longer
