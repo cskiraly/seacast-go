@@ -285,6 +285,12 @@ func (b *Binding) inbound(s network.Stream) {
 		b.endLink(p) // the peer started its side afresh
 	}
 	b.mu.Lock()
+	if b.ctx.Err() != nil { // Run's end may have reset the streams since the check above
+		b.mu.Unlock()
+		b.lmu.Unlock()
+		s.Reset()
+		return
+	}
 	b.ins[p] = s
 	b.mu.Unlock()
 	b.lmu.Unlock()
