@@ -4,6 +4,12 @@
 // gossipsub binding lives in the package that imports this one (go-libp2p-pubsub's
 // seacast_*.go), so this package imports nothing of it.
 //
+// The messages and their encoding are package wire's, which this package names through aliases. Package
+// driver runs a node for the bindings that carry the encoding, and the libp2p stream binding and the
+// Waggle binding are modules of their own (bindings/stream, bindings/waggle). In this package,
+// sampling.go holds what only sampling needs, and payload.go what the node runs for the payload
+// alone; the rest serves both.
+//
 // # Rule functions (experimental)
 //
 // A binding drives the protocol through [Node] and [Writer]. A few of the node's rules are also

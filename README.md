@@ -38,6 +38,30 @@ import "github.com/cskiraly/seacast-go"
 The package needs Go 1.26. Outside the standard library it imports only `github.com/golang/snappy`, and its tests
 also import `github.com/multiformats/go-varint`.
 
+The two bindings over libp2p are modules of their own:
+
+```
+go get github.com/cskiraly/seacast-go/bindings/stream
+go get github.com/cskiraly/seacast-go/bindings/waggle
+```
+
+## Packages
+
+| Package | What it holds |
+|---|---|
+| `seacast` | The node (`Node`), its writer (`Writer`), and the object types' parameters. It names no transport. Its `sampling.go` holds what only sampling needs in this version, and its `payload.go` what the node runs for the payload alone. |
+| `wire` | The messages, their ids and their byte encoding (`seacast-bindings.md` §1), with the libp2p stream binding's frame (§2.2). `seacast` names the messages through aliases: a `seacast.Chunk` is a `wire.Chunk`. The payload's chunk and a cell's each have a file of their own. |
+| `driver` | Runs a node and its writer on goroutines, for a binding whose frames carry SEACAST's messages: the node's goroutine and timers, and a writer goroutine per link. A binding gives it links and the messages it reads. |
+| `bindings/stream` | The libp2p stream binding (§2): the protocol on a stream of its own, `/seacast/2.0.0`, on a libp2p host. A module of its own. |
+| `bindings/waggle` | The Waggle binding (§3): SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). A module of its own. |
+
+The bindings are modules of their own so that go-libp2p's requirements enter the builds of only the importers that use
+one. The gossipsub binding (§4) lives in a fork of go-libp2p-pubsub, since it needs the router's own state.
+
+The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
+needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
+specified and not yet implemented. Its policy is meant for a package of its own when it lands.
+
 ## The node
 
 v0.1.0 released the protocol's rules as functions that a binding calls with its own state. v0.2.0 adds a node that
