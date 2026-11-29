@@ -47,10 +47,10 @@ func sendsString(sends []SourceSend[string]) string {
 // TestCopyOrder: the first copy of every chunk in index order, then each later copy of the chunks
 // that have one; a chunk with no target has no send.
 func TestCopyOrder(t *testing.T) {
-	if got := CopyOrder[string](nil); got != nil {
+	if got := copyOrder[string](nil); got != nil {
 		t.Fatalf("no chunks: %v, want none", got)
 	}
-	got := sendsString(CopyOrder([][]string{{"a", "b"}, nil, {"c"}, {"b", "a", "c"}}))
+	got := sendsString(copyOrder([][]string{{"a", "b"}, nil, {"c"}, {"b", "a", "c"}}))
 	if want := "[a0 c2 b3 b0 a3 c3]"; got != want {
 		t.Fatalf("sends %s, want %s", got, want)
 	}
@@ -90,7 +90,7 @@ func (e *fakeSourceEnv) NotePush(p string, i uint32) {
 
 // TestSourcePlan: each chunk, in index order, goes to the 2 that ChoosePush ranks first at the
 // source among the peers that want it, each choice counting the pushes noted before it; the sends
-// go in CopyOrder. Peer d claimed the group complete, c holds chunk 1, and a's interest lacks 3:
+// go in copyOrder. Peer d claimed the group complete, c holds chunk 1, and a's interest lacks 3:
 //   - chunk 0: a, b and c want it, knowing 0, 0 and 1: b and a;
 //   - chunk 1: a and b, within the budget, as the pool lists them;
 //   - chunk 2: a, b and c, knowing 2, 2 and 1: c and b;
@@ -103,7 +103,7 @@ func TestSourcePlan(t *testing.T) {
 	peers.Absorb("c", g, one, false, false, 1)
 	peers.Absorb("d", g, nil, false, true, 1)
 	env := &fakeSourceEnv{g: g, pushed: Pushes[string]{}}
-	targets, sends := SourcePlan(env, peers, env.pushed, g, 4, 2)
+	targets, sends := sourcePlan(env, peers, env.pushed, g, 4, 2)
 	if got, want := fmt.Sprint(targets), "[[b a] [a b] [c b] [b c]]"; got != want {
 		t.Fatalf("targets %s, want %s", got, want)
 	}

@@ -46,12 +46,12 @@ func TestOutstandingBeforeParked(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{5}, 0)
 	m := Have{Group: g, Bits: bitsOf(1, 2), Offer: true}
 	e := &offerEnv{parked: true, open: []uint32{2}}
-	OfferCandidates[string](e, "a", m)
+	offerCandidates[string](e, "a", m)
 	if !slices.Equal(e.lastResort, []uint32{1, 2}) {
 		t.Errorf("last resorts %v, want [1 2]", e.lastResort)
 	}
 	e = &offerEnv{parked: true, open: []uint32{2}}
-	OfferCandidates[string](firstOfferEnv{e}, "a", m)
+	offerCandidates[string](firstOfferEnv{e}, "a", m)
 	if !slices.Equal(e.lastResort, []uint32{1}) {
 		t.Errorf("last resorts with OutstandingBeforeParked %v, want [1]", e.lastResort)
 	}
@@ -191,7 +191,7 @@ func TestOnPaceTickSkipHeld(t *testing.T) {
 	var got []string
 	for range 3 {
 		env.offers = nil
-		ok := OnPaceTickSkipHeld(env, &pq, peers, pushed, t0.Add(50*time.Millisecond), hb)
+		ok := onPaceTickSkipHeld(env, &pq, peers, pushed, t0.Add(50*time.Millisecond), hb)
 		got = append(got, fmt.Sprintf("%v %q", ok, env.offers))
 	}
 	if want := []string{`true ["q [1]"]`, `true ["r [0]"]`, `false []`}; !slices.Equal(got, want) {

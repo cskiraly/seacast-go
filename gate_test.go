@@ -40,7 +40,7 @@ func TestOpenGate(t *testing.T) {
 	base.log = nil
 	env := &fakeGateEnv{fakeTieEnv: base, ledger: map[GroupID][]uint32{tieA: {3}, tieB: {2, 5}}}
 	cells := func(g GroupID) bool { return g == tieA || g == tieB }
-	OpenGate(env, &s, &ties, tieR1, cells, []GroupID{tieA, tieB})
+	openGate(env, &s, &ties, tieR1, cells, []GroupID{tieA, tieB})
 	want := []string{"resume p A1", "resume q B2", "resume p A0",
 		"lift p A", "clear p A0", "offer p A0", "clear p A1",
 		"lift q A", "clear q A3", "offer q A3", "lift q B", "clear q B2", "offer q B2",
@@ -53,7 +53,7 @@ func TestOpenGate(t *testing.T) {
 			s.Len(), s.Has("m2"), ties.Tied("q", tieC, 0), ties.Tied("p", tieD, 1), ties.Tied("q", tieA, 3))
 	}
 	base.log = nil
-	OpenGate(env, &s, &ties, tieR1, func(GroupID) bool { return true }, []GroupID{tieC})
+	openGate(env, &s, &ties, tieR1, func(GroupID) bool { return true }, []GroupID{tieC})
 	want = []string{"resume q C0", "drop p D1", "retry D1", "lift q C", "clear q C0", "offer q C0", "outside C",
 		"ledger C"}
 	if !slices.Equal(base.log, want) {
@@ -75,7 +75,7 @@ func TestDropStaleWaits(t *testing.T) {
 	deferAll(t, &s, &ties, &fakeDeferEnv{fakeTieEnv: base, verdict: VerdictDefer}, Limits{PendingPerPeer: 8},
 		"p A 0 m1", "q B 0 m2")
 	base.log, base.liveFrom = nil, 4
-	DropStaleWaits(base, &s, &ties)
+	dropStaleWaits(base, &s, &ties)
 	if want := []string{"drop q B0", "retry B0"}; !slices.Equal(base.log, want) {
 		t.Fatalf("log %q, want %q", base.log, want)
 	}

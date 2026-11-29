@@ -37,7 +37,7 @@ func TestValidHave(t *testing.T) {
 		{"trailing zero bytes past the count", Have{Group: g, Bits: Bits{0x81, 0, 0}}, 8, true},
 		{"a short group id", Have{Group: g[:GroupIDLen-1], Bits: set(1)}, 8, false},
 	} {
-		if got := ValidHave(c.h, c.n); got != c.want {
+		if got := validHave(c.h, c.n); got != c.want {
 			t.Errorf("%s: ValidHave %v, want %v", c.name, got, c.want)
 		}
 	}

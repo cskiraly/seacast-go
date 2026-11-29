@@ -13,6 +13,11 @@ import (
 // a tick do with it. The ticker, and when it starts and stops, stay the binding's.
 
 // PaceStale says whether a job queued at at is stale at now: queued a heartbeat or more before.
+//
+// # Experimental
+//
+// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 func PaceStale(at, now time.Time, heartbeat time.Duration) bool {
 	return now.Sub(at) >= heartbeat
 }
@@ -69,21 +74,21 @@ type PaceEnv[P comparable] interface {
 	Connected(p P) bool
 }
 
-// OnPaceTick is on_pace_tick: the first job still fresh and to a peer still connected goes out
-// through SendGossip, which leaves out what the peer holds or was pushed by now, and the tick ends,
+// onPaceTick is on_pace_tick: the first job still fresh and to a peer still connected goes out
+// through sendGossip, which leaves out what the peer holds or was pushed by now, and the tick ends,
 // even when the offer was empty. It says whether a job went.
-func OnPaceTick[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers PeerHoldings[P], pushed Pushes[P],
+func onPaceTick[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers PeerHoldings[P], pushed Pushes[P],
 	now time.Time, heartbeat time.Duration) bool {
 	j, ok := pq.Next(now, heartbeat, env.Connected)
 	if ok {
-		SendGossip(env, peers, pushed, j.Peer, j.IDs)
+		sendGossip(env, peers, pushed, j.Peer, j.IDs)
 	}
 	return ok
 }
 
-// OnPaceTickSkipHeld is OnPaceTick where a job whose every chunk the peer holds by the tick is passed
+// onPaceTickSkipHeld is onPaceTick where a job whose every chunk the peer holds by the tick is passed
 // over within the tick, and the next job goes instead. It says whether a job went.
-func OnPaceTickSkipHeld[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers PeerHoldings[P], pushed Pushes[P],
+func onPaceTickSkipHeld[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers PeerHoldings[P], pushed Pushes[P],
 	now time.Time, heartbeat time.Duration) bool {
 	for {
 		j, ok := pq.Next(now, heartbeat, env.Connected)
@@ -93,7 +98,7 @@ func OnPaceTickSkipHeld[P comparable](env PaceEnv[P], pq *PaceQueue[P], peers Pe
 		if holdsAll(peers, j.Peer, j.IDs) {
 			continue
 		}
-		SendGossip(env, peers, pushed, j.Peer, j.IDs)
+		sendGossip(env, peers, pushed, j.Peer, j.IDs)
 		return true
 	}
 }
@@ -117,14 +122,14 @@ func holdsAll[P comparable](peers PeerHoldings[P], p P, ids []GroupBits) bool {
 	return true
 }
 
-// PaceHeartbeat is on_heartbeat's gossip, paced: as HeartbeatGossip, but each peer drawn gets a job
+// paceHeartbeat is on_heartbeat's gossip, paced: as heartbeatGossip, but each peer drawn gets a job
 // queued at now with the history's chunks (its own, for a targeted env), for the ticks to offer, and
 // the heartbeat itself offers nothing.
-func PaceHeartbeat[P comparable](env GossipEnv[P], h *GossipHistory, pq *PaceQueue[P], now time.Time,
+func paceHeartbeat[P comparable](env GossipEnv[P], h *GossipHistory, pq *PaceQueue[P], now time.Time,
 	dLazy int, factor float64, windows int) {
 	ids := h.Gossip()
 	eligible, of := gossipPeers(env, ids)
-	for _, q := range env.Sample(eligible, GossipCount(len(eligible), dLazy, factor)) {
+	for _, q := range env.Sample(eligible, gossipCount(len(eligible), dLazy, factor)) {
 		qi := ids
 		if of != nil {
 			qi = of[q]

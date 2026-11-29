@@ -22,25 +22,25 @@ type GateEnv[P cmp.Ordered] interface {
 	Ledger(g GroupID) []uint32
 }
 
-// OpenGate is the gate's opening for root: on_block_installed for the payload, whose groups are the
+// openGate is the gate's opening for root: on_block_installed for the payload, whose groups are the
 // one its bid commits and whose gate is every group under root (another is a forgery's), and
 // on_header_validated for cells, whose groups and gate are the root's cell groups. The copies the
 // store kept for the groups gate selects resume level 1, in the order they came; the ties to those
 // groups release (Ties.Release); then, for each of groups in turn, the asks that came before the
 // gate are tested, and each index of its ledger is retried (retry_offer).
-func OpenGate[P cmp.Ordered](env GateEnv[P], pending *Pending[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool,
+func openGate[P cmp.Ordered](env GateEnv[P], pending *Pending[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool,
 	groups []GroupID) {
 	for _, w := range pending.Resume(root, gate) {
 		env.Resume(w)
 	}
-	ReleaseGate(env, ties, root, gate, groups)
+	releaseGate(env, ties, root, gate, groups)
 }
 
-// ReleaseGate is the gate's opening once its kept copies resumed (OpenGate's second half, which a
+// releaseGate is the gate's opening once its kept copies resumed (openGate's second half, which a
 // host that resumes them through its own pipeline runs after them): the ties to the groups gate
 // selects release, and then, for each of groups in turn, the asks that came before the gate are
 // tested and each index of its ledger is retried.
-func ReleaseGate[P cmp.Ordered](env GateEnv[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool, groups []GroupID) {
+func releaseGate[P cmp.Ordered](env GateEnv[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool, groups []GroupID) {
 	ties.Release(env, root, gate)
 	for _, g := range groups {
 		env.DropOutside(g)
@@ -50,10 +50,10 @@ func ReleaseGate[P cmp.Ordered](env GateEnv[P], ties *Ties[P], root [32]byte, ga
 	}
 }
 
-// DropStaleWaits is drop_stale_waits, at each heartbeat: the copies kept, then the ties, whose group
+// dropStaleWaits is drop_stale_waits, at each heartbeat: the copies kept, then the ties, whose group
 // expired or whose slot left the live window (Pending.DropStale, then Ties.DropStale). It returns the
 // copies dropped.
-func DropStaleWaits[P cmp.Ordered](env StaleEnv[P], pending *Pending[P], ties *Ties[P]) []Waiting[P] {
+func dropStaleWaits[P cmp.Ordered](env StaleEnv[P], pending *Pending[P], ties *Ties[P]) []Waiting[P] {
 	gone := pending.DropStale(env)
 	ties.DropStale(env)
 	return gone

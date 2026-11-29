@@ -29,7 +29,7 @@ func TestPeerGone(t *testing.T) {
 	s.Promises.Open(tieB, 0, "p", at)
 	s.Promises.Due(tieB, 0, "p", at, at.Add(time.Second), 10*time.Second)
 	tieAll(t, s.Ties, newFakeTieEnv(), "p A 1", "q A 2")
-	PeerGone(s, "p")
+	peerGone(s, "p")
 	now := at.Add(500 * time.Millisecond)
 	if s.Holdings.Of("p", tieA) != nil || s.Pushes.Of("p", tieA) != nil || s.Holdings.Of("q", tieA) == nil ||
 		s.Pushes.Of("q", tieA) == nil {

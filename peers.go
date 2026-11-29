@@ -12,6 +12,11 @@ type PeerHolding struct {
 }
 
 // PeerHoldings is the peers' holdings, by the binding's peer id and the group.
+//
+// # Experimental
+//
+// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 type PeerHoldings[P comparable] map[P]map[GroupID]*PeerHolding
 
 // Of is p's holding of g; nil when p has said nothing of g.
@@ -59,6 +64,11 @@ type Push struct {
 }
 
 // Pushes is what the node pushed, by the binding's peer id and the group.
+//
+// # Experimental
+//
+// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 type Pushes[P comparable] map[P]map[GroupID]*Push
 
 // Of is what the node pushed p of g; nil when it pushed nothing.

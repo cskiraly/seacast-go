@@ -30,7 +30,7 @@ func TestServed(t *testing.T) {
 	}
 }
 
-// wantEnv is a node for OnWant: a group of 8 indices that holds chunks 0, 1, 2, 3, 5 and 6, where
+// wantEnv is a node for onWant: a group of 8 indices that holds chunks 0, 1, 2, 3, 5 and 6, where
 // 6 and 7 are outside what it serves the asker.
 type wantEnv struct {
 	notJoined, expired, refused, probe bool
@@ -106,7 +106,7 @@ func TestOnWant(t *testing.T) {
 		if k.group != "" {
 			w.Group = k.group
 		}
-		answer, missing := OnWant(&env, peers, served, "a", w)
+		answer, missing := onWant(&env, peers, served, "a", w)
 		var faults []Fault
 		for range k.faults {
 			faults = append(faults, FaultAskedClaimed)

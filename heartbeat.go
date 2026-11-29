@@ -8,9 +8,9 @@ package seacast
 // retries it. The core keeps the counts and the chunks held back. The heartbeat's timer, the retry
 // itself, and the limits' values stay the binding's.
 
-// OverIHaveLimits is over_ihave_limits: more than maxMessages IHAVE-bearing frames from the peer
+// overIHaveLimits is over_ihave_limits: more than maxMessages IHAVE-bearing frames from the peer
 // this heartbeat, or maxLength ids asked of it in reply to its IHAVEs.
-func OverIHaveLimits(frames, asked, maxMessages, maxLength int) bool {
+func overIHaveLimits(frames, asked, maxMessages, maxLength int) bool {
 	return frames > maxMessages || asked >= maxLength
 }
 
@@ -38,7 +38,7 @@ func (l *IHaveLimits[P]) Ask(p P) {
 
 // Over is over_ihave_limits(p) at the limits given (OfferEnv.OverLimits).
 func (l *IHaveLimits[P]) Over(p P, maxMessages, maxLength int) bool {
-	return OverIHaveLimits(l.frames[p], l.asked[p], maxMessages, maxLength)
+	return overIHaveLimits(l.frames[p], l.asked[p], maxMessages, maxLength)
 }
 
 // Counts reads p's counts: its IHAVE-bearing frames and the asks in reply to them, this heartbeat.
@@ -98,10 +98,10 @@ func (h *HeldBack) ForgetGroup(g GroupID) {
 	h.order = kept
 }
 
-// HeartbeatLimits is on_heartbeat's first lines: the limits start again, the retry (retry_offer)
+// heartbeatLimits is on_heartbeat's first lines: the limits start again, the retry (retry_offer)
 // runs for each chunk held back, in the order held, and the chunks held back clear. The retry's
 // asks are not asks in reply to IHAVEs: the limits don't count them.
-func HeartbeatLimits[P comparable](l *IHaveLimits[P], h *HeldBack, retry func(g GroupID, i uint32)) {
+func heartbeatLimits[P comparable](l *IHaveLimits[P], h *HeldBack, retry func(g GroupID, i uint32)) {
 	l.frames, l.asked = nil, nil
 	for _, k := range h.order {
 		retry(k.g, k.i)

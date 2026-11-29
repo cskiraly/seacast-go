@@ -72,7 +72,7 @@ func (e nodeEnv[P]) DropGroup(g GroupID) {
 	for _, gs := range e.n.pushed {
 		delete(gs, g) // and its pushes queued
 	}
-	DropGroup(nodeDropEnv{w: e.n.w, holdings: e.n.cfg.DiscardHoldings}, &e.n.history, &e.n.pace, g)
+	dropGroup(nodeDropEnv{w: e.n.w, holdings: e.n.cfg.DiscardHoldings}, &e.n.history, &e.n.pace, g)
 }
 func (e nodeEnv[P]) StartDecode(g GroupID, op uint64) (int, bool) { return e.n.startDecode(g, op) }
 func (e nodeEnv[P]) JudgeProbe(g GroupID)                         { e.n.judgeProbe(g) }
@@ -199,9 +199,9 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 	e.n.sendHolding(g, to)
 }
 
-// Forward pushes c to the peers Forward chooses, among every link, the node's out-pushees with its
+// Forward pushes c to the peers forward chooses, among every link, the node's out-pushees with its
 // relations, or the host's pool on a host mesh, within each peer's interest, and to the host's peers
-// beyond the budget (MeshBeyond), and offers it to the rest, less what OfferBits drops; never to the
+// beyond the budget (MeshBeyond), and offers it to the rest, less what offerBits drops; never to the
 // sender, which with SenderInForward may still take a place of the budget. c joins the gossip's
 // history.
 func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
@@ -232,7 +232,7 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 		var none P
 		sender = none // a candidate, skipped below
 	}
-	push, offer := Forward(n.peers, n.pushed, g, i, sender, pushers, n.rNode(g.Type()),
+	push, offer := forward(n.peers, n.pushed, g, i, sender, pushers, n.rNode(g.Type()),
 		func(p P) bool { return n.wantsPush(p, g, i) }, n.draws.PushChoice(g, i))
 	for _, p := range push {
 		if p == from {
@@ -254,7 +254,7 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 		if p == from {
 			continue
 		}
-		if b := OfferBits(n.peers, n.pushed, p, g, one, nil); len(b) > 0 {
+		if b := offerBits(n.peers, n.pushed, p, g, one, nil); len(b) > 0 {
 			n.count(nrOffer)
 			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 		}
@@ -291,7 +291,7 @@ func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
 	mid := e.n.host.ChunkID(c)
 	lim := Limits{PendingPerPeer: e.n.cfg.PendingPerPeer}
 	if v, again := e.n.pending.Defer(nodeDeferEnv[P]{nodeTieEnv[P](e)}, &e.n.ties, p, c, mid, lim); again {
-		OnValidated(e, &e.n.asks, p, c, mid, v)
+		onValidated(e, &e.n.asks, p, c, mid, v)
 	}
 }
 
@@ -303,14 +303,14 @@ func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) {
 }
 
 // dropBeyond is drop_beyond(g) once g's count is known: what named an index of g the count has not
-// goes (DropBeyond), and the source's acknowledgements of such an index too (Origin.DropBeyond).
+// goes (dropBeyond), and the source's acknowledgements of such an index too (Origin.DropBeyond).
 func (n *Node[P]) dropBeyond(g GroupID) {
 	c := n.indexCount(g)
 	if c <= 0 {
 		return
 	}
 	k := uint32(c) // lint:ignore uintcast -- a group's index count.
-	DropBeyond(nodeBeyondEnv[P]{n}, &n.offers, &n.asks, &n.ties, g, k)
+	dropBeyond(nodeBeyondEnv[P]{n}, &n.offers, &n.asks, &n.ties, g, k)
 	if o := n.origin[g]; o != nil {
 		o.DropBeyond(k)
 	}
@@ -398,7 +398,7 @@ type nodeGateEnv[P cmp.Ordered] struct{ nodeReleaseEnv[P] }
 func (e nodeGateEnv[P]) Resume(w Waiting[P]) {
 	e.n.count(nrResume)
 	c := nodeChunkEnv[P]{e.n}
-	OnValidated(c, &e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
+	onValidated(c, &e.n.asks, w.Peer, w.Chunk, w.ID, c.Verify(w.Chunk))
 }
 func (e nodeGateEnv[P]) DropOutside(GroupID) {}
 func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
@@ -435,7 +435,7 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	var one Bits
 	one.Set(i)
 	for _, p := range offer { // announce: less what p holds, was pushed or doesn't want
-		if b := OfferBits(n.peers, n.pushed, p, g, one, n.interest(p, g)); len(b) > 0 {
+		if b := offerBits(n.peers, n.pushed, p, g, one, n.interest(p, g)); len(b) > 0 {
 			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 		}
 	}
@@ -688,7 +688,7 @@ func (e nodeRelEnv[P]) Announce(p P, t TypeID, fam FamilyID, _ Colour) {
 	}
 	slices.Sort(gs)
 	for _, g := range gs {
-		if b := OfferBits(n.peers, n.pushed, p, g, n.mine[g].Bits, n.interest(p, g)); len(b) > 0 {
+		if b := offerBits(n.peers, n.pushed, p, g, n.mine[g].Bits, n.interest(p, g)); len(b) > 0 {
 			n.count(nrJoinPush)
 			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 		}

@@ -152,7 +152,7 @@ func (n *Node[P]) admit(a Attempt[P], c Chunk, validated bool) Admission {
 // of the live window, go. The host hears of each copy of its pipeline that goes (EventKeptDropped).
 func (n *Node[P]) dropStaleWaits() {
 	never := func(GroupID) bool { return false }
-	for _, w := range DropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, &n.pending, &n.ties) {
+	for _, w := range dropStaleWaits[P](nodeGateEnv[P]{nodeReleaseEnv[P]{n, never}}, &n.pending, &n.ties) {
 		if _, ok := n.kept[w.ID]; !ok {
 			continue
 		}
@@ -203,7 +203,7 @@ type gateOpening struct {
 // commits: the copies kept for them leave the store in the order they came. Those Frame kept resume
 // level 1: at once, or on the host's Validator, whose verdicts the rest of the opening waits for.
 // Those of the host's pipeline go back to the host, and the rest of the opening waits for
-// FinishGate too. With nothing to wait for it runs now (ReleaseGate). block says the opening is an
+// FinishGate too. With nothing to wait for it runs now (releaseGate). block says the opening is an
 // installation's, which leaves a header's opening in progress its groups (headerOpening).
 func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, groups []GroupID, block bool) GateWork[P] {
 	env := nodeGateEnv[P]{nodeReleaseEnv[P]{n, commits}}
@@ -244,7 +244,7 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 		work.Token = GateToken{id}
 	}
 	if id == 0 {
-		ReleaseGate(env, &n.ties, root, gate, groups)
+		releaseGate(env, &n.ties, root, gate, groups)
 	}
 	return work
 }
@@ -306,7 +306,7 @@ func (n *Node[P]) meetGate(g GroupID) {
 }
 
 // FinishGate ends the opening tok names, once the host resumed its kept copies: the ties release,
-// and the asks that came before the gate and the ledger of each group follow (ReleaseGate). A token
+// and the asks that came before the gate and the ledger of each group follow (releaseGate). A token
 // finished already, or the zero token, does nothing.
 func (n *Node[P]) FinishGate(now time.Time, tok GateToken) {
 	n.now = now
@@ -402,7 +402,7 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 		return
 	}
 	n.count(nrDelivered)
-	OnValidated(nodeChunkEnv[P]{n}, &n.asks, a.Peer, c, a.ID, VerdictAccept)
+	onValidated(nodeChunkEnv[P]{n}, &n.asks, a.Peer, c, a.ID, VerdictAccept)
 	n.answerKept(c, a.ID)
 }
 
@@ -429,7 +429,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	for _, gs := range n.pushed {
 		delete(gs, g) // its pushes queued go unwritten
 	}
-	DropGroup(nodeDropEnv{w: n.w, expiry: true, holdings: n.cfg.DiscardHoldings}, &n.history, &n.pace, g)
+	dropGroup(nodeDropEnv{w: n.w, expiry: true, holdings: n.cfg.DiscardHoldings}, &n.history, &n.pace, g)
 	n.offers.ForgetGroup(g)
 	for p, byGroup := range n.lastOffer {
 		delete(byGroup, g)

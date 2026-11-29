@@ -146,7 +146,7 @@ func TestForward(t *testing.T) {
 		{2, nil, []string{"x", "y"}},           // none: all offered, in rank order
 		{5, []string{"x", "y"}, []string(nil)}, // enough for both: as given
 	} {
-		push, offer := Forward(peers, pushed, pGroup, 4, "q", pushers, tc.rNode, wants, c)
+		push, offer := forward(peers, pushed, pGroup, 4, "q", pushers, tc.rNode, wants, c)
 		if !slices.Equal(push, tc.push) || !slices.Equal(offer, tc.offer) {
 			t.Fatalf("R_NODE %d: push %v, offer %v; want %v, %v (not q, the sender; not n, no interest; not c, complete)",
 				tc.rNode, push, offer, tc.push, tc.offer)
@@ -165,10 +165,10 @@ func TestOfferBits(t *testing.T) {
 	for _, i := range []uint32{0, 1, 2} {
 		interest.Set(i)
 	}
-	if got := OfferBits(peers, pushed, "p", pGroup, bits, &interest).Indices(); !slices.Equal(got, []uint32{0}) {
+	if got := offerBits(peers, pushed, "p", pGroup, bits, &interest).Indices(); !slices.Equal(got, []uint32{0}) {
 		t.Fatalf("offered %v, want 0: not pushed, not held, within interest", got)
 	}
-	if got := OfferBits(peers, pushed, "p", pGroup, bits, nil).Indices(); !slices.Equal(got, []uint32{0, 3}) {
+	if got := offerBits(peers, pushed, "p", pGroup, bits, nil).Indices(); !slices.Equal(got, []uint32{0, 3}) {
 		t.Fatalf("offered %v with interest ALL, want 0 and 3", got)
 	}
 }

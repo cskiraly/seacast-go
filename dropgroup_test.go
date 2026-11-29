@@ -25,7 +25,7 @@ func TestDropGroup(t *testing.T) {
 	pq.Push("p", []GroupBits{{Group: tieA, Bits: a}, {Group: tieB, Bits: b}}, at)
 	pq.Push("q", []GroupBits{{Group: tieA, Bits: a}}, at)
 	env := &fakeDropGroupEnv{}
-	DropGroup(env, &h, &pq, tieA)
+	dropGroup(env, &h, &pq, tieA)
 	if len(env.log) != 1 || env.log[0] != "discard A" {
 		t.Fatalf("log %q, want [discard A]", env.log)
 	}

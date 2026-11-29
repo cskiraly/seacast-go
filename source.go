@@ -30,20 +30,25 @@ type SourceEnv[P cmp.Ordered] interface {
 
 // WantsFromMe says whether p wants chunk i of g from the node (wants_from_me): it hasn't claimed
 // the group complete, and i is not held by it, not pushed to it, and within its interest.
+//
+// # Experimental
+//
+// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 func WantsFromMe[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID, i uint32, interest *Bits) bool {
 	if h := peers.Of(p, g); h != nil && h.Complete {
 		return false
 	}
 	var b Bits
 	b.Set(i)
-	return OfferBits(peers, pushed, p, g, b, interest).Has(i)
+	return offerBits(peers, pushed, p, g, b, interest).Has(i)
 }
 
-// SourcePlan is publish's plan for the n chunks of g: chunk i goes to the first r peers that
+// sourcePlan is publish's plan for the n chunks of g: chunk i goes to the first r peers that
 // ChoosePush, at the source, ranks among the pool's peers that want it (candidates_for_source),
 // and each push is noted before the next chunk is chosen. It returns each chunk's targets and the
-// sends in CopyOrder.
-func SourcePlan[P cmp.Ordered](env SourceEnv[P], peers PeerHoldings[P], pushed Pushes[P], g GroupID, n uint32,
+// sends in copyOrder.
+func sourcePlan[P cmp.Ordered](env SourceEnv[P], peers PeerHoldings[P], pushed Pushes[P], g GroupID, n uint32,
 	r int) (targets [][]P, sends []SourceSend[P]) {
 	targets = make([][]P, n)
 	for i := range n {
@@ -59,13 +64,13 @@ func SourcePlan[P cmp.Ordered](env SourceEnv[P], peers PeerHoldings[P], pushed P
 			env.NotePush(p, i)
 		}
 	}
-	return targets, CopyOrder(targets)
+	return targets, copyOrder(targets)
 }
 
-// CopyOrder is the order of the source's sends ([c2]): the first copy of every chunk, in index
+// copyOrder is the order of the source's sends ([c2]): the first copy of every chunk, in index
 // order, then the second copy of every chunk that has one, and so on. targets is each chunk's
 // peers, by index, in the order chosen.
-func CopyOrder[P comparable](targets [][]P) []SourceSend[P] {
+func copyOrder[P comparable](targets [][]P) []SourceSend[P] {
 	var sends []SourceSend[P]
 	for c := 0; ; c++ {
 		more := false

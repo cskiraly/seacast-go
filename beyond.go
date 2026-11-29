@@ -18,10 +18,10 @@ type BeyondEnv interface {
 	ClosePromises(g GroupID, i uint32)
 }
 
-// DropBeyond is drop_beyond(g), g's count n now known: each index of g at or past n that a peer
+// dropBeyond is drop_beyond(g), g's count n now known: each index of g at or past n that a peer
 // offered or the node asked for, in index order, leaves the queue, its tries go and its promises
 // close; then every tie to an index of g at or past n goes.
-func DropBeyond[P cmp.Ordered](env BeyondEnv, offers *Offers[P], asks *Asks[P], ties *Ties[P], g GroupID, n uint32) {
+func dropBeyond[P cmp.Ordered](env BeyondEnv, offers *Offers[P], asks *Asks[P], ties *Ties[P], g GroupID, n uint32) {
 	var idx Bits
 	for _, i := range offers.Beyond(g, n) {
 		idx.Set(i)

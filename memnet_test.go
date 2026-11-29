@@ -291,9 +291,9 @@ type memNet struct {
 	rNode   int // R_NODE, the forward's push budget
 	limit   int // SERVE_LIMIT; 0 bounds nothing
 	// sourceR: the source pushes each chunk to sourceR links (R) through the core's Publish and its
-	// SourcePlan; 0 keeps the binding's stripe.
+	// sourcePlan; 0 keeps the binding's stripe.
 	sourceR int
-	// askOnOffer: an offer is asked for at once, through the core's OnOffer, instead of being
+	// askOnOffer: an offer is asked for at once, through the core's onOffer, instead of being
 	// ignored.
 	askOnOffer bool
 	valid      map[uint32][]byte
@@ -316,12 +316,12 @@ type memNet struct {
 	limits                           bool
 	maxIHaveMessages, maxIHaveLength int
 	// gossip: the heartbeat's gossip (seacast-lite.md §6.4), unpaced, to dLazy links or gossipFactor
-	// of the eligible (D_LAZY, GOSSIP_FACTOR), through the core's HeartbeatGossip.
+	// of the eligible (D_LAZY, GOSSIP_FACTOR), through the core's heartbeatGossip.
 	gossip       bool
 	dLazy        int
 	gossipFactor float64
 	// pacedGossip: with gossip, the heartbeat queues its offers, and a tick every memPaceTick offers
-	// one ([c15]), through the core's PaceHeartbeat and OnPaceTick.
+	// one ([c15]), through the core's paceHeartbeat and onPaceTick.
 	pacedGossip bool
 	// pendingPerPeer: with the net's gate, the copies the core's deferred store keeps per peer
 	// (Limits.PendingPerPeer); 0 keeps none.
@@ -1226,14 +1226,14 @@ func TestMemNetOffer(t *testing.T) {
 	net.logRules()
 }
 
-// TestMemNetSeen runs the seen cache that the core's OnChunk reads (§4.2). Two nodes, neither
+// TestMemNetSeen runs the seen cache that the core's onChunk reads (§4.2). Two nodes, neither
 // forwarding, share one link. The group has 8 indices and nobody publishes it. Node 0 writes node 1
 // chunk 3 with forged data, then chunk 2, and then both again, by hand. The forged copy fails
 // level 1, a fault, and its id is seen. Its second copy is under that id, seen with nothing stored
 // under it, so it goes no further, with no second fault. Chunk 2 is stored and claimed, and node
 // 1's holding goes to node 0; its second copy is under an id stored, so it is acknowledged to node
 // 0. Node 1 holds 2 alone and has one fault against node 0, and node 0 none. The frames: CHUNK 4,
-// HAVE 2. The rules used: 4 chunks through OnChunk, 1 holding on a claim, 1 acknowledgement, 2
+// HAVE 2. The rules used: 4 chunks through onChunk, 1 holding on a claim, 1 acknowledgement, 2
 // holdings taken and 1 fault.
 func TestMemNetSeen(t *testing.T) {
 	net := newMemNet(t, 2, []bool{false, false}, [][2]int{{0, 1}})
@@ -1619,7 +1619,7 @@ func TestMemNetHeldBack(t *testing.T) {
 }
 
 // TestMemNetGossip runs the heartbeat's gossip (seacast-lite.md §6.4's on_heartbeat and
-// send_gossip) through the core's HeartbeatGossip, with the net's asks on an offer and its gossip at
+// send_gossip) through the core's heartbeatGossip, with the net's asks on an offer and its gossip at
 // D_LAZY 2 and GOSSIP_FACTOR 0.25. Node 0 is linked to nodes 1, 2 and 3; nobody forwards, so node
 // 0's links are all outside its relations. Node 0 holds both chunks of the group, with nothing
 // pushed and no holding sent, and its history has them, as a source's does. Its heartbeat is armed
@@ -1695,7 +1695,7 @@ func TestMemNetGossip(t *testing.T) {
 }
 
 // TestMemNetPacedGossip runs the heartbeat's gossip paced ([c15], seacast-lite.md §6.4's pace_queue
-// and on_pace_tick) through the core's PaceHeartbeat and OnPaceTick: TestMemNetGossip's net and
+// and on_pace_tick) through the core's paceHeartbeat and onPaceTick: TestMemNetGossip's net and
 // holdings, with the net's paced gossip. Each heartbeat draws 2 of node 0's 3 links in turn, as
 // there, and queues a job for each. A tick every HEARTBEAT / 16 = 43.75 ms, armed from the first job
 // queued while any waits, offers the first job's chunks, less what the link holds or was pushed by
@@ -1769,7 +1769,7 @@ func TestMemNetPacedGossip(t *testing.T) {
 	net.logRules()
 }
 
-// TestMemNetSourcePlan runs the source's pushes through the core's SourcePlan (seacast.md §4.7's
+// TestMemNetSourcePlan runs the source's pushes through the core's sourcePlan (seacast.md §4.7's
 // publish, over seacast-lite.md §5.3), with the net's sourceR at R = 2. Node 0 publishes 4 chunks
 // and is linked to nodes 1, 2 and 3; nobody forwards. Node 0 sends its whole holding to each link,
 // and plans the chunks in index order, fewest known first, ties to the larger index, each choice
@@ -1839,7 +1839,7 @@ func TestMemNetSourcePlan(t *testing.T) {
 //   - WANT 4;
 //   - HAVE 5: node 0's holding, and node 1's after each chunk it accepts.
 //
-// The rules used: 4 pushes by the stripe, 8 chunks through OnChunk, 4 deferred, 1 gate opened,
+// The rules used: 4 pushes by the stripe, 8 chunks through onChunk, 4 deferred, 1 gate opened,
 // 4 holdings sent with a claim and none as an acknowledgement, 5 holdings taken, 4 chunks served
 // and no ask on the quiet network.
 func TestMemNetTies(t *testing.T) {
@@ -1892,7 +1892,7 @@ func TestMemNetTies(t *testing.T) {
 //   - WANT 1;
 //   - HAVE 5: node 0's holding, and node 1's after each chunk it accepts.
 //
-// The rules used: 4 pushes by the stripe, 7 chunks through OnChunk, 5 deferred, 1 tie by a copy of
+// The rules used: 4 pushes by the stripe, 7 chunks through onChunk, 5 deferred, 1 tie by a copy of
 // one that waits, 3 copies resumed, 1 gate opened, 4 holdings sent with a claim and none as an
 // acknowledgement, 5 holdings taken, 1 chunk served and no ask on the quiet network.
 func TestMemNetDeferred(t *testing.T) {
@@ -1956,7 +1956,7 @@ func TestMemNetDeferred(t *testing.T) {
 	net.logRules()
 }
 
-// TestMemNetClose runs a connection's close (seacast-lite.md §8.1) through the core's PeerGone,
+// TestMemNetClose runs a connection's close (seacast-lite.md §8.1) through the core's peerGone,
 // with the net's retry and its asks on an offer. The net and the offers are TestMemNetRetry's:
 // node 0 asks node 1, and node 2's offer finds the ask in flight. Node 1 answers nothing. Node 0's
 // link to node 1 then closes, and node 1's offer, its place in the chunk's ordered list, its try,

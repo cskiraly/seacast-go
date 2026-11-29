@@ -49,10 +49,10 @@ func TestLastResortDue(t *testing.T) {
 		{"every one parked and asked", []string{"a", "b"}, set("a", "b"), set("a", "b"), false, nil},
 		{"the unparked, asked or not", []string{"a", "b", "c"}, set("b"), set("a"), false, []string{"a", "c"}},
 	} {
-		if got := LastResortDue(c.untied, c.parked, c.asked); got != c.due {
+		if got := lastResortDue(c.untied, c.parked, c.asked); got != c.due {
 			t.Errorf("%s: due %v, want %v", c.name, got, c.due)
 		}
-		if got := ParkedCandidates(c.untied, c.parked, c.asked); !slices.Equal(got, c.cands) {
+		if got := parkedCandidates(c.untied, c.parked, c.asked); !slices.Equal(got, c.cands) {
 			t.Errorf("%s: candidates %v, want %v", c.name, got, c.cands)
 		}
 	}

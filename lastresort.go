@@ -43,9 +43,9 @@ type LastResorts[P comparable] struct {
 	arms  uint64 // the last token given
 }
 
-// LastResortDue is last_resort's test: every untied announcer is parked, and one of them has not
+// lastResortDue is last_resort's test: every untied announcer is parked, and one of them has not
 // been asked this way yet.
-func LastResortDue[P comparable](untied []P, parked, asked func(P) bool) bool {
+func lastResortDue[P comparable](untied []P, parked, asked func(P) bool) bool {
 	for _, q := range untied {
 		if !parked(q) {
 			return false
@@ -59,9 +59,9 @@ func LastResortDue[P comparable](untied []P, parked, asked func(P) bool) bool {
 	return false
 }
 
-// ParkedCandidates is ask_parked's candidates: the untied announcers unparked meanwhile, or else
+// parkedCandidates is ask_parked's candidates: the untied announcers unparked meanwhile, or else
 // the parked ones not asked this way yet.
-func ParkedCandidates[P comparable](untied []P, parked, asked func(P) bool) []P {
+func parkedCandidates[P comparable](untied []P, parked, asked func(P) bool) []P {
 	var cands []P
 	for _, q := range untied {
 		if !parked(q) {
@@ -78,7 +78,7 @@ func ParkedCandidates[P comparable](untied []P, parked, asked func(P) bool) []P 
 	return cands
 }
 
-// Arm is last_resort(a) for chunk i of g: unless its timer is armed already, or LastResortDue
+// Arm is last_resort(a) for chunk i of g: unless its timer is armed already, or lastResortDue
 // says no, it arms ask_parked PROMISE × 2ⁿ from now (promise is PROMISE, n the count of parked
 // announcers asked this way for the chunk), and says whether it did.
 func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise time.Duration) bool {
@@ -87,7 +87,7 @@ func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise 
 		return false
 	}
 	done := l.asked[k]
-	if !LastResortDue(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { _, in := done[q]; return in }) {
+	if !lastResortDue(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { _, in := done[q]; return in }) {
 		return false
 	}
 	l.arm(k)
@@ -97,7 +97,7 @@ func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise 
 
 // AskParked is ask_parked(a) for chunk i of g, its timer having fired. It does nothing for a chunk
 // held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less than
-// window (IWANT_WINDOW) ago. Otherwise it takes ParkedCandidates, passes over those with an ask
+// window (IWANT_WINDOW) ago. Otherwise it takes parkedCandidates, passes over those with an ask
 // outstanding (waiting again, window + slack, when none is left, its timer armed meanwhile), asks
 // the one Pick names if MayAsk allows, and counts it if it is parked and the queue took the ask.
 // It returns the announcer it asked, whether the queue took the ask or not.
@@ -111,7 +111,7 @@ func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupI
 	if at, in := asks.at[k]; in && now.Sub(at) < window {
 		return none, false
 	}
-	cands := ParkedCandidates(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { _, in := l.asked[k][q]; return in })
+	cands := parkedCandidates(untied(env, g, i), func(q P) bool { return env.Parked(q, g) }, func(q P) bool { _, in := l.asked[k][q]; return in })
 	if len(cands) == 0 {
 		return none, false
 	}

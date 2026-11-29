@@ -41,18 +41,18 @@ func (h PeerHoldings[P]) Absorb(p P, g GroupID, bits Bits, claimAll, complete bo
 }
 
 // OnHolding is on_holding: m, a holding from p (not an offer). A holding for an expired group is
-// ignored; one that fails ValidHave is ignored and is a fault; one for a group beyond p's unknown
+// ignored; one that fails validHave is ignored and is a fault; one for a group beyond p's unknown
 // groups is ignored. Otherwise it is absorbed, a claim of the whole group on a joined link is
 // noted, each index p newly holds frees the room of a copy to it and acknowledges the chunk at its
 // source, and each index it held already frees the room of a copy written to it since. It returns
 // the indices p newly holds, in order. The spec's holders, each index's distinct live holders, are
-// the peers' holdings themselves here: Forward counts them from h.
+// the peers' holdings themselves here: forward counts them from h.
 func (h PeerHoldings[P]) OnHolding(env HoldingEnv[P], p P, m Have) []uint32 {
 	g := m.Group
 	if env.Expired(g) {
 		return nil
 	}
-	if !ValidHave(m, env.IndexCount(g)) {
+	if !validHave(m, env.IndexCount(g)) {
 		env.Fault(p, FaultInvalidHolding)
 		return nil
 	}
@@ -80,11 +80,11 @@ func (h PeerHoldings[P]) OnHolding(env HoldingEnv[P], p P, m Have) []uint32 {
 	return newly
 }
 
-// HaveTargets is whom fill sends the node's holding to (§4.2): on a claim of a chunk new to it,
+// haveTargets is whom fill sends the node's holding to (§4.2): on a claim of a chunk new to it,
 // scope (suppression_scope: the links that may push the group's family to it) and the sender;
 // otherwise the sender alone, the acknowledgement of its copy. hasFrom is false for a chunk of the
 // node's own decode, which has no sender.
-func HaveTargets[P comparable](scope []P, from P, hasFrom, claim bool) []P {
+func haveTargets[P comparable](scope []P, from P, hasFrom, claim bool) []P {
 	var out []P
 	if claim {
 		out = slices.Clone(scope)

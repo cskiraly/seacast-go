@@ -7,9 +7,9 @@ package seacast
 // The core keeps the history, the sample's size and the offers. The heartbeat's timer, which peers
 // are eligible, the draw, the send and the pacing ([c15]) stay the binding's.
 
-// GossipCount is the sample's size: min(eligible, max(dLazy, floor(factor·eligible))) (D_LAZY,
+// gossipCount is the sample's size: min(eligible, max(dLazy, floor(factor·eligible))) (D_LAZY,
 // GOSSIP_FACTOR).
-func GossipCount(eligible, dLazy int, factor float64) int {
+func gossipCount(eligible, dLazy int, factor float64) int {
 	return min(eligible, max(dLazy, int(factor*float64(eligible))))
 }
 
@@ -113,10 +113,10 @@ type gossipBatch[P comparable] interface {
 	AnnounceAll(p P, offers []Have)
 }
 
-// SendGossip is send_gossip(q, ids): each group of ids the heartbeat offers goes to q as an offer,
-// less what q holds or was pushed and outside its interest (OfferBits). An empty offer is not sent.
+// sendGossip is send_gossip(q, ids): each group of ids the heartbeat offers goes to q as an offer,
+// less what q holds or was pushed and outside its interest (offerBits). An empty offer is not sent.
 // A batched env takes two or more offers together.
-func SendGossip[P comparable](env GossipEnv[P], peers PeerHoldings[P], pushed Pushes[P], q P, ids []GroupBits) {
+func sendGossip[P comparable](env GossipEnv[P], peers PeerHoldings[P], pushed Pushes[P], q P, ids []GroupBits) {
 	var batch []Have
 	be, ok := env.(gossipBatch[P])
 	batched := ok && be.batched()
@@ -124,7 +124,7 @@ func SendGossip[P comparable](env GossipEnv[P], peers PeerHoldings[P], pushed Pu
 		if !env.Gossiped(gb.Group) {
 			continue
 		}
-		if b := OfferBits(peers, pushed, q, gb.Group, gb.Bits, env.Interest(q, gb.Group)); b.Count() > 0 {
+		if b := offerBits(peers, pushed, q, gb.Group, gb.Bits, env.Interest(q, gb.Group)); b.Count() > 0 {
 			if batched {
 				batch = append(batch, Have{Group: gb.Group, Bits: b, Offer: true})
 				continue
@@ -167,18 +167,18 @@ func gossipPeers[P comparable](env GossipEnv[P], ids []GroupBits) (eligible []P,
 	return kept, of
 }
 
-// HeartbeatGossip is on_heartbeat's gossip, unpaced: the history's chunks go to GossipCount of the
+// heartbeatGossip is on_heartbeat's gossip, unpaced: the history's chunks go to gossipCount of the
 // eligible peers, drawn, and the history moves on to the next heartbeat, keeping windows of them.
-func HeartbeatGossip[P comparable](env GossipEnv[P], h *GossipHistory, peers PeerHoldings[P], pushed Pushes[P],
+func heartbeatGossip[P comparable](env GossipEnv[P], h *GossipHistory, peers PeerHoldings[P], pushed Pushes[P],
 	dLazy int, factor float64, windows int) {
 	ids := h.Gossip()
 	eligible, of := gossipPeers(env, ids)
-	for _, q := range env.Sample(eligible, GossipCount(len(eligible), dLazy, factor)) {
+	for _, q := range env.Sample(eligible, gossipCount(len(eligible), dLazy, factor)) {
 		qi := ids
 		if of != nil {
 			qi = of[q]
 		}
-		SendGossip(env, peers, pushed, q, qi)
+		sendGossip(env, peers, pushed, q, qi)
 	}
 	h.Shift(windows)
 }

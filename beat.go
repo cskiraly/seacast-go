@@ -11,8 +11,8 @@ type HeartbeatPhase uint8
 
 const (
 	// BeatLimits: the limits start again and the chunks they held back are retried
-	// (HeartbeatLimits), and the copies kept and the ties past their group's lifetime go
-	// (DropStaleWaits).
+	// (heartbeatLimits), and the copies kept and the ties past their group's lifetime go
+	// (dropStaleWaits).
 	BeatLimits HeartbeatPhase = iota + 1
 	// BeatAge: the node's holdings, the peers' holdings and the push records lose a heartbeat each.
 	// The node's holding of a group at zero expires the group (Expire); a peer's holding at zero
@@ -32,7 +32,7 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	switch phase {
 	case BeatLimits:
 		n.count(nrHeartbeat)
-		HeartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
+		heartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
 		n.dropStaleWaits()
 	case BeatAge:
 		n.age()
@@ -46,12 +46,12 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	}
 }
 
-// paceOne is one pace tick: OnPaceTick, or with PaceSkipHeld OnPaceTickSkipHeld.
+// paceOne is one pace tick: onPaceTick, or with PaceSkipHeld onPaceTickSkipHeld.
 func (n *Node[P]) paceOne() bool {
 	if n.cfg.PaceSkipHeld {
-		return OnPaceTickSkipHeld(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
+		return onPaceTickSkipHeld(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
 	}
-	return OnPaceTick(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
+	return onPaceTick(nodeGossipEnv[P]{n}, &n.pace, n.peers, n.pushed, n.now, n.cfg.Heartbeat)
 }
 
 // sweep is BeatSweep, with OfferTTL: each peer's offers of a group past OfferTTL since its last offer
@@ -158,18 +158,18 @@ func (n *Node[P]) offerLapsed(p P, g GroupID) bool {
 	return ok && n.now.Sub(at) >= n.cfg.OfferTTL
 }
 
-// gossip is the heartbeat's gossip, with Gossip: HeartbeatGossip, or with PacedGossip
-// PaceHeartbeat, whose jobs the pace ticks offer.
+// gossip is the heartbeat's gossip, with Gossip: heartbeatGossip, or with PacedGossip
+// paceHeartbeat, whose jobs the pace ticks offer.
 func (n *Node[P]) gossip() {
 	if !n.cfg.Gossip {
 		return
 	}
 	if n.cfg.PacedGossip {
-		PaceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,
+		paceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,
 			n.cfg.GossipWindows)
 		return
 	}
-	HeartbeatGossip(nodeGossipEnv[P]{n}, &n.history, n.peers, n.pushed, n.cfg.DLazy, n.cfg.GossipFactor,
+	heartbeatGossip(nodeGossipEnv[P]{n}, &n.history, n.peers, n.pushed, n.cfg.DLazy, n.cfg.GossipFactor,
 		n.cfg.GossipWindows)
 }
 

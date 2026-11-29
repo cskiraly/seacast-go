@@ -168,7 +168,7 @@ func (fr *IncomingFrame[P]) chunk(c Chunk) {
 	if !n.isExpired(c.Group) {
 		n.refreshHolding(c.Group) // a copy of g seen (HoldTTL)
 	}
-	OnChunk(nodeChunkEnv[P]{n}, &n.asks, fr.p, c, n.host.ChunkID(c))
+	onChunk(nodeChunkEnv[P]{n}, &n.asks, fr.p, c, n.host.ChunkID(c))
 }
 
 // Relations is the frame's GRAFTs and PRUNEs (§4's on_frame): every GRAFT, then every PRUNE, in the
@@ -251,11 +251,11 @@ func (fr *IncomingFrame[P]) OfferLimits(countFrame bool) OfferBudget {
 		return OfferBudget{Remaining: math.MaxInt}
 	}
 	frames, asked := n.ihave.Counts(fr.p)
-	return OfferBudget{Over: OverIHaveLimits(frames, asked, n.cfg.MaxIHaveMessages, n.cfg.MaxIHaveLength),
+	return OfferBudget{Over: overIHaveLimits(frames, asked, n.cfg.MaxIHaveMessages, n.cfg.MaxIHaveLength),
 		Remaining: max(0, n.cfg.MaxIHaveLength-asked)}
 }
 
-// RecordOffer records o, a protocol offer of the frame (on_offer up to its draw: OfferCandidates)
+// RecordOffer records o, a protocol offer of the frame (on_offer up to its draw: offerCandidates)
 // and returns its candidates in index order. A stock offer has none. The binding draws their order
 // and hands them to SelectOffers.
 func (fr *IncomingFrame[P]) RecordOffer(o Offer) []OfferCandidate {
@@ -276,13 +276,13 @@ func (fr *IncomingFrame[P]) RecordOffer(o Offer) []OfferCandidate {
 }
 
 // recordOffer is RecordOffer for h: counted as offered; without AskOnOffer only checked
-// (ValidHave), and on a type the link hasn't joined ignored.
+// (validHave), and on a type the link hasn't joined ignored.
 func (fr *IncomingFrame[P]) recordOffer(h Have) []uint32 {
 	n := fr.n
 	n.count(nrOffered)
 	n.register(h.Group)
 	if !n.cfg.AskOnOffer {
-		if !ValidHave(h, n.indexCount(h.Group)) {
+		if !validHave(h, n.indexCount(h.Group)) {
 			n.fault(fr.p, FaultInvalidOffer)
 		}
 		return nil
@@ -290,7 +290,7 @@ func (fr *IncomingFrame[P]) recordOffer(h Have) []uint32 {
 	if !n.joined(fr.p, h.Group.Type()) {
 		return nil
 	}
-	return OfferCandidates(nodeOfferEnv[P]{n}, fr.p, h)
+	return offerCandidates(nodeOfferEnv[P]{n}, fr.p, h)
 }
 
 // SelectOffers makes the frame's asks of its candidates: the stock messages the host chose to ask,

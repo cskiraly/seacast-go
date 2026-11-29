@@ -11,6 +11,11 @@ import "time"
 // binding's.
 
 // RetryEnv is what retry_offer reads of the node and asks of it.
+//
+// # Experimental
+//
+// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 type RetryEnv[P comparable] interface {
 	// Held says whether the node holds chunk i of g.
 	Held(g GroupID, i uint32) bool
@@ -19,7 +24,7 @@ type RetryEnv[P comparable] interface {
 	// Expired says whether g is past its active lifetime.
 	Expired(g GroupID) bool
 	// Announcers is announcers(a): the chunk's ordered list, in announcement order, then every
-	// other connected peer on the topic that offered it, in the node's own order (OwnOrder).
+	// other connected peer on the topic that offered it, in the node's own order (ownOrder).
 	Announcers(g GroupID, i uint32) []P
 	// Parked says whether p is parked for g.
 	Parked(p P, g GroupID) bool
@@ -42,6 +47,11 @@ type RetryEnv[P comparable] interface {
 // than window (IWANT_WINDOW) ago. Otherwise it passes over the announcers parked or tied (the
 // last resort when none is left) and those with an ask outstanding (a look again later when none
 // is left), asks the one Pick names if MayAsk allows, and returns it.
+//
+// # Experimental
+//
+// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window time.Duration) (pick P, ok bool) {
 	var none P
 	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
@@ -81,6 +91,11 @@ func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint3
 // Pick is untried, else least_recently_tried: the first of cands that tried says was not asked
 // yet, else the one asked longest ago, the first of those asked at the same instant. ok is false
 // for no cands.
+//
+// # Experimental
+//
+// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 func Pick[P comparable](cands []P, tried func(P) (time.Time, bool)) (pick P, ok bool) {
 	var oldest time.Time
 	for _, q := range cands {

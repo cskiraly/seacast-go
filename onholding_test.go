@@ -35,7 +35,7 @@ func holdBits(is ...uint32) Bits {
 }
 
 // TestOnHoldingIgnored: on_holding's three early returns, in the spec's order. An expired group is
-// ignored before its holding is checked, a holding that fails ValidHave is a fault before p's
+// ignored before its holding is checked, a holding that fails validHave is a fault before p's
 // unknown groups are counted, and a group beyond them is ignored. None leaves an entry or calls
 // the node otherwise.
 func TestOnHoldingIgnored(t *testing.T) {
@@ -132,16 +132,16 @@ func TestHaveTargets(t *testing.T) {
 		{"c", true, false, []string{"c"}},
 		{"", false, false, nil},
 	} {
-		if got := HaveTargets(scope, c.from, c.hasFrom, c.claim); !slices.Equal(got, c.want) {
+		if got := haveTargets(scope, c.from, c.hasFrom, c.claim); !slices.Equal(got, c.want) {
 			t.Errorf("from %q (%v), claim %v: %v, want %v", c.from, c.hasFrom, c.claim, got, c.want)
 		}
 	}
-	if got := HaveTargets(nil, "a", true, true); !slices.Equal(got, []string{"a"}) {
+	if got := haveTargets(nil, "a", true, true); !slices.Equal(got, []string{"a"}) {
 		t.Errorf("an empty scope, claim: %v, want the sender", got)
 	}
 	roomy := make([]string, 2, 3)
 	copy(roomy, scope)
-	HaveTargets(roomy, "c", true, true)
+	haveTargets(roomy, "c", true, true)
 	if roomy[:3][2] != "" {
 		t.Errorf("the scope's array written to: %v", roomy[:3])
 	}

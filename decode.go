@@ -135,7 +135,7 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 		ce.ServeWaitingProbe(g, x.Index)
 		for _, y := range ce.Project(x.Chunk) {
 			if y.Group != g {
-				Fill(ce, &n.asks, y.Group, y.Index, x.Chunk, none, false)
+				fill(ce, &n.asks, y.Group, y.Index, x.Chunk, none, false)
 			}
 		}
 	}

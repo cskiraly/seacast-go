@@ -14,7 +14,7 @@ type Config struct {
 	Duty   Duty
 	Duties map[TypeID]Duty
 	// RNode is R_NODE, a forwarding node's push budget per chunk. SourceR is the source's (R),
-	// through SourcePlan. ServeLimit is SERVE_LIMIT; 0 bounds nothing.
+	// through sourcePlan. ServeLimit is SERVE_LIMIT; 0 bounds nothing.
 	RNode, SourceR, ServeLimit int
 	// RNodes is a type's R_NODE where it differs from RNode: zero for a type that is not EAGER, whose
 	// chunks a forwarding node only offers (seacast.md §4.4: rows, offers only).
@@ -33,7 +33,7 @@ type Config struct {
 	// chunk and its acknowledgements after, in place of its whole holding before any chunk.
 	Paced bool
 	// AskOnOffer: an offer goes through on_offer and its asks are sent. Without it, an offer is only
-	// checked (ValidHave).
+	// checked (validHave).
 	AskOnOffer bool
 	// Retry: an ask on an offer arms retry_offer, and a written ask opens a promise
 	// (seacast-lite.md §6.1).

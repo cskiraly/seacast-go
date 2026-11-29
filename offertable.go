@@ -66,7 +66,7 @@ func (o *Offers[P]) Offered(p P, g GroupID, i uint32) bool {
 func (o *Offers[P]) List(g GroupID, i uint32) []P { return o.lists[chunkKey{g, i}] }
 
 // Announcers is announcers(a): chunk i of g's ordered list, then every other peer of peers (the
-// connected topic peers) that offered it, in the node's own order (OwnOrder by rank).
+// connected topic peers) that offered it, in the node's own order (ownOrder by rank).
 func (o *Offers[P]) Announcers(g GroupID, i uint32, peers []P, rank func(P) uint64) []P {
 	l := o.lists[chunkKey{g, i}]
 	var rest []P
@@ -75,7 +75,7 @@ func (o *Offers[P]) Announcers(g GroupID, i uint32, peers []P, rank func(P) uint
 			rest = append(rest, q)
 		}
 	}
-	return append(slices.Clone(l), OwnOrder(rest, rank)...)
+	return append(slices.Clone(l), ownOrder(rest, rank)...)
 }
 
 // Ledger is ledger(g)'s indices: those of g a peer of peers offered, and the node does not hold,

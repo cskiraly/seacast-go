@@ -48,7 +48,7 @@ func TestDropBeyond(t *testing.T) {
 	var ties Ties[string]
 	tieAll(t, &ties, newFakeTieEnv(), "p A 6", "q A 2", "q A 7")
 	env := &fakeBeyondEnv{offers: &offers}
-	DropBeyond(env, &offers, &asks, &ties, tieA, 6)
+	dropBeyond(env, &offers, &asks, &ties, tieA, 6)
 	want := []string{"unqueue A6", "close A6", "unqueue A8", "close A8", "unqueue A9", "close A9"}
 	if !slices.Equal(env.log, want) {
 		t.Fatalf("A: log %q, want %q", env.log, want)
@@ -67,7 +67,7 @@ func TestDropBeyond(t *testing.T) {
 		t.Fatalf("A: ties %v; want q's A2 alone", ties.tied)
 	}
 	env.log = nil
-	DropBeyond(env, &offers, &asks, &ties, tieB, 6)
+	dropBeyond(env, &offers, &asks, &ties, tieB, 6)
 	want = []string{"unqueue B6", "close B6", "unqueue B7", "close B7", "unqueue B10", "close B10"}
 	if !slices.Equal(env.log, want) {
 		t.Fatalf("B: log %q, want %q", env.log, want)

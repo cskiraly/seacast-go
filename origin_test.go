@@ -68,7 +68,7 @@ func TestOrigin(t *testing.T) {
 		for _, i := range c.bits {
 			bits.Set(i)
 		}
-		if all, done := OriginClaims(bits, c.n); all != c.want || done != c.want {
+		if all, done := originClaims(bits, c.n); all != c.want || done != c.want {
 			t.Fatalf("claims of %v over %d: %v %v, want both %v", c.bits, c.n, all, done, c.want)
 		}
 	}
@@ -96,7 +96,7 @@ func TestOriginClaims(t *testing.T) {
 		{nil, 4, false},
 		{of(0, 1, 2, 3), 0, false},
 	} {
-		if all, complete := OriginClaims(c.bits, c.n); all != c.want || complete != c.want {
+		if all, complete := originClaims(c.bits, c.n); all != c.want || complete != c.want {
 			t.Errorf("OriginClaims(%v, %d) = %v, %v; want %v, %v", c.bits.Indices(), c.n, all, complete, c.want, c.want)
 		}
 	}

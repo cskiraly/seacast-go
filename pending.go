@@ -4,7 +4,7 @@ import "cmp"
 
 // The deferred store (seacast.md §4.2's defer, over seacast-lite.md §4.2, §8.1 and §8.2). A copy
 // whose gate is closed waits under the root it names, in a store bounded by per-peer reservations,
-// and its id is pending (pending_ids): another copy of it goes no further than a tie (OnChunk).
+// and its id is pending (pending_ids): another copy of it goes no further than a tie (onChunk).
 // Kept or refused, the copy ties its sender (Ties.Tie). The gate's opening resumes the copies that
 // waited, before the ties release; a copy whose group expires or whose slot leaves the live window
 // goes at the heartbeat (drop_stale_waits), its reservation back. The core keeps the store and

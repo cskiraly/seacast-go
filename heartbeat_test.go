@@ -12,7 +12,7 @@ func TestOverIHaveLimits(t *testing.T) {
 		frames, asked int
 		over          bool
 	}{{0, 0, false}, {3, 6, false}, {4, 6, true}, {3, 7, true}, {4, 7, true}} {
-		if got := OverIHaveLimits(c.frames, c.asked, 3, 7); got != c.over {
+		if got := overIHaveLimits(c.frames, c.asked, 3, 7); got != c.over {
 			t.Errorf("frames %d, asked %d: over %v, want %v", c.frames, c.asked, got, c.over)
 		}
 	}
@@ -64,7 +64,7 @@ func TestHeldBack(t *testing.T) {
 	l.Ask("b")
 	l.Ask("b")
 	var log []string
-	HeartbeatLimits(&l, &h, func(x GroupID, i uint32) {
+	heartbeatLimits(&l, &h, func(x GroupID, i uint32) {
 		log = append(log, fmt.Sprintf("%v %d", x == g, i))
 		if l.Over("a", 1, 2) || l.Over("b", 1, 2) {
 			t.Fatalf("the limits not started again before the retry")
@@ -77,7 +77,7 @@ func TestHeldBack(t *testing.T) {
 		t.Fatalf("still held back after the heartbeat")
 	}
 	log = nil
-	HeartbeatLimits(&l, &h, func(x GroupID, i uint32) { log = append(log, fmt.Sprintf("%v %d", x == g, i)) })
+	heartbeatLimits(&l, &h, func(x GroupID, i uint32) { log = append(log, fmt.Sprintf("%v %d", x == g, i)) })
 	if log != nil {
 		t.Fatalf("retried %q at the next heartbeat, want nothing", log)
 	}
@@ -105,7 +105,7 @@ func TestHeldBackForgetGroup(t *testing.T) {
 		t.Fatalf("g still held back: %v", h.Indices(g))
 	}
 	var log []string
-	HeartbeatLimits(&IHaveLimits[string]{}, &h, func(x GroupID, i uint32) { log = append(log, fmt.Sprintf("%v %d", x == h2, i)) })
+	heartbeatLimits(&IHaveLimits[string]{}, &h, func(x GroupID, i uint32) { log = append(log, fmt.Sprintf("%v %d", x == h2, i)) })
 	if want := []string{"true 5", "true 3"}; !slices.Equal(log, want) {
 		t.Fatalf("retried %q, want %q", log, want)
 	}

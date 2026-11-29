@@ -16,7 +16,7 @@ func TestGossipCount(t *testing.T) {
 		{0, 6, 0.25, 0}, {3, 6, 0.25, 3}, {6, 6, 0.25, 6}, {10, 6, 0.25, 6}, {28, 6, 0.25, 7}, {40, 6, 0.25, 10},
 		{3, 2, 0.25, 2}, {5, 0, 0.5, 2}, {4, 1, 1, 4},
 	} {
-		if got := GossipCount(c.eligible, c.dLazy, c.factor); got != c.want {
+		if got := gossipCount(c.eligible, c.dLazy, c.factor); got != c.want {
 			t.Errorf("GossipCount(%d, %d, %v) = %d, want %d", c.eligible, c.dLazy, c.factor, got, c.want)
 		}
 	}
@@ -129,18 +129,18 @@ func TestSendGossip(t *testing.T) {
 	}
 	all.Set(4)
 	env := &fakeGossipEnv{skip: x, q: "q", interest: &interest}
-	SendGossip(env, peers, pushed, "q", []GroupBits{{g, all}, {h, held}, {x, all}})
+	sendGossip(env, peers, pushed, "q", []GroupBits{{g, all}, {h, held}, {x, all}})
 	if want := []string{"q [2 3]"}; !slices.Equal(env.offers, want) {
 		t.Fatalf("offered %q, want %q", env.offers, want)
 	}
 	env.offers = nil
-	SendGossip(env, peers, pushed, "r", []GroupBits{{g, held}, {x, all}})
+	sendGossip(env, peers, pushed, "r", []GroupBits{{g, held}, {x, all}})
 	if want := []string{"r [0]"}; !slices.Equal(env.offers, want) {
 		t.Fatalf("offered %q to r, want %q", env.offers, want)
 	}
 }
 
-// TestHeartbeatGossip: the history's chunks go to GossipCount of the eligible, as drawn, and the
+// TestHeartbeatGossip: the history's chunks go to gossipCount of the eligible, as drawn, and the
 // history moves on: kept for two windows here, a chunk is offered at two heartbeats, then not.
 func TestHeartbeatGossip(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
@@ -149,7 +149,7 @@ func TestHeartbeatGossip(t *testing.T) {
 	x.Put(g, 0)
 	for beat, want := range [][]string{{"d [0]", "e [0]"}, {"d [0]", "e [0]"}, nil} {
 		env.offers = nil
-		HeartbeatGossip(env, &x, PeerHoldings[string]{}, Pushes[string]{}, 1, 0.5, 2)
+		heartbeatGossip(env, &x, PeerHoldings[string]{}, Pushes[string]{}, 1, 0.5, 2)
 		if !slices.Equal(env.offers, want) {
 			t.Fatalf("heartbeat %d: offered %q, want %q", beat+1, env.offers, want)
 		}

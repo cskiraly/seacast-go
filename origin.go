@@ -78,10 +78,10 @@ func (o *Origin[P]) DropBeyond(n uint32) {
 // Acked is the holding's bitmap, a copy: the chunks acknowledged so far.
 func (o *Origin[P]) Acked() Bits { return slices.Clone(o.acked) }
 
-// OriginClaims is holding_of's two claims (§1.5) for a holding bits of a group of n indices the
+// originClaims is holding_of's two claims (§1.5) for a holding bits of a group of n indices the
 // node publishes: both once it names every chunk, neither before, nor while n is unknown (0). It
 // tests each index below n, so a bit at or beyond n counts for nothing.
-func OriginClaims(bits Bits, n int) (claimAll, complete bool) {
+func originClaims(bits Bits, n int) (claimAll, complete bool) {
 	if n <= 0 {
 		return false, false
 	}

@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// chunkEnv is a node for OnChunk over two groups, col and row: a chunk of col fills index 3 of
+// chunkEnv is a node for onChunk over two groups, col and row: a chunk of col fills index 3 of
 // col and, when cell is set, index 5 of row too. Its effects are logged in order.
 type chunkEnv struct {
 	seen, pending, accepted, notLive, cell      bool
@@ -160,7 +160,7 @@ func TestOnChunk(t *testing.T) {
 			}
 		}
 		var asks Asks[string]
-		OnChunk(&env, &asks, "a", Chunk{Group: ccol, Index: 3}, "m")
+		onChunk(&env, &asks, "a", Chunk{Group: ccol, Index: 3}, "m")
 		if !slices.Equal(env.log, k.log) {
 			t.Errorf("%s:\n got %q\nwant %q", k.name, env.log, k.log)
 		}
@@ -182,7 +182,7 @@ func TestOnValidated(t *testing.T) {
 	} {
 		env := k.env
 		var asks Asks[string]
-		OnValidated(&env, &asks, "a", Chunk{Group: ccol, Index: 3}, "m", k.v)
+		onValidated(&env, &asks, "a", Chunk{Group: ccol, Index: 3}, "m", k.v)
 		if !slices.Equal(env.log, k.log) {
 			t.Errorf("%s:\n got %q\nwant %q", k.name, env.log, k.log)
 		}
@@ -205,7 +205,7 @@ func TestFillOwn(t *testing.T) {
 	} {
 		env := k.env
 		var asks Asks[string]
-		Fill(&env, &asks, ccol, 3, Chunk{Group: ccol, Index: 3}, "", false)
+		fill(&env, &asks, ccol, 3, Chunk{Group: ccol, Index: 3}, "", false)
 		if !slices.Equal(env.log, k.log) {
 			t.Errorf("%s:\n got %q\nwant %q", k.name, env.log, k.log)
 		}
@@ -220,7 +220,7 @@ func TestFillForgetsAsks(t *testing.T) {
 	asks.MayAsk(ccol, 4, "b", now, w)
 	env := chunkEnv{expired: map[GroupID]bool{}, closed: map[GroupID]bool{}, invalid: map[GroupID]bool{},
 		received: map[GroupID]bool{}, rebuilt: map[GroupID]bool{}, claimed: map[GroupID]bool{}, forwards: map[GroupID]bool{}}
-	Fill(&env, &asks, ccol, 3, Chunk{Group: ccol, Index: 3}, "a", true)
+	fill(&env, &asks, ccol, 3, Chunk{Group: ccol, Index: 3}, "a", true)
 	if _, ok := asks.Tried(ccol, 3, "b"); ok {
 		t.Fatalf("chunk 3's tries kept")
 	}

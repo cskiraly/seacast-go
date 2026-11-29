@@ -86,13 +86,13 @@ func TestAsksForgetGroupAndSweep(t *testing.T) {
 // TestOwnOrder: by rank, larger first, then the larger peer.
 func TestOwnOrder(t *testing.T) {
 	rank := map[string]uint64{"a": 1, "b": 3, "c": 3, "d": 0, "e": 1}
-	got := OwnOrder([]string{"a", "b", "c", "d", "e"}, func(p string) uint64 { return rank[p] })
+	got := ownOrder([]string{"a", "b", "c", "d", "e"}, func(p string) uint64 { return rank[p] })
 	if want := []string{"c", "b", "e", "a", "d"}; !slices.Equal(got, want) {
 		t.Fatalf("%v, want %v", got, want)
 	}
 }
 
-// offerEnv is a node for OnOffer, over a group of 8 indices. draws are Intn's answers in turn;
+// offerEnv is a node for onOffer, over a group of 8 indices. draws are Intn's answers in turn;
 // without them Intn keeps the order. limit is the asks after which the offerer is over an IHAVE
 // limit; 0 is none.
 type offerEnv struct {
@@ -185,7 +185,7 @@ func TestOnOffer(t *testing.T) {
 			asks.MayAsk(g, i, "b", now.Add(-k.beforeAt), w)
 		}
 		env := k.env
-		got := OnOffer(&env, &asks, "a", Have{Group: g, Bits: holdBits(k.offer...), Offer: true}, now, w)
+		got := onOffer(&env, &asks, "a", Have{Group: g, Bits: holdBits(k.offer...), Offer: true}, now, w)
 		var faults []Fault
 		for range k.faults {
 			faults = append(faults, FaultInvalidOffer)

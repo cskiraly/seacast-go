@@ -322,7 +322,7 @@ func (n *Node[P]) DetachQueue(now time.Time, q QueueRef) {
 	n.w.detach(q)
 }
 
-// LinkDown is l's link closing (seacast-lite.md §8.1): the peer's state goes through PeerGone, its
+// LinkDown is l's link closing (seacast-lite.md §8.1): the peer's state goes through peerGone, its
 // relations through Relations.Close, and its end and what the writer keeps for it go.
 func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	n.now = now
@@ -330,7 +330,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	if !ok {
 		return
 	}
-	closed := PeerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
+	closed := peerGone(PeerState[P]{Holdings: n.peers, Pushes: n.pushed, Offers: &n.offers, Asks: &n.asks,
 		LastResorts: &n.lastResorts, Promises: &n.promises, IHave: &n.ihave, Ties: &n.ties}, p)
 	for range closed {
 		n.count(nrPromiseClosedWithConn)
@@ -368,7 +368,7 @@ func (n *Node[P]) Known(now time.Time, g GroupID) {
 // its GRAFTs and PRUNEs, then its holdings, and one response (End). The frame counts once against
 // the offer-bearing frames if an offer's type is one the link has joined; each offer's candidates
 // are drawn and selected in turn, so the next sees the limits the last left. Without AskOnOffer an
-// offer is only checked (ValidHave). An index is answered once a frame, and counted once, however
+// offer is only checked (validHave). An index is answered once a frame, and counted once, however
 // many of its WANTs name it (§4.5). The node keeps none of f.
 func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 	fr := n.Begin(now, end)
@@ -574,7 +574,7 @@ type PublishInput struct {
 }
 
 // BatchScheduler orders a publication's pushes, as a binding's scheduler of its RPCs does. Add takes
-// each push SourcePlan chooses, in its order: an entry of one chunk for end, with the chunk's
+// each push sourcePlan chooses, in its order: an entry of one chunk for end, with the chunk's
 // id. All yields the entries to send, in the order to send them. It may merge a peer's entries into
 // one, and leave out what the peer no longer wants.
 type BatchScheduler interface {
@@ -591,7 +591,7 @@ type PublishResult struct {
 }
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
-// SourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
+// sourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
 // every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
 // its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
 // first entry the scheduler yields for it. An input that is not one group's chunks, chunk i at place
@@ -614,7 +614,7 @@ func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	}
 	admitted := n.publish(in.Shards, func(g GroupID) ([][]P, []SourceSend[P]) {
 		count := uint32(len(in.Shards)) // lint:ignore uintcast -- a group's chunk count.
-		targets, sends := SourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
+		targets, sends := sourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
 		return n.withBeyond(g, targets, sends)
 	}, nrSourcePlan, in.Scheduler)
 	return PublishResult{PeersAdmitted: admitted}
@@ -633,7 +633,7 @@ func byIndex(chunks []Chunk) bool {
 }
 
 // withBeyond adds to the source's plan for g the host's peers beyond the push budget (MeshBeyond),
-// after each chunk's targets chosen, and orders the sends again (CopyOrder).
+// after each chunk's targets chosen, and orders the sends again (copyOrder).
 func (n *Node[P]) withBeyond(g GroupID, targets [][]P, sends []SourceSend[P]) ([][]P, []SourceSend[P]) {
 	if _, ok := n.mesh.(MeshBeyond[P]); !ok {
 		return targets, sends
@@ -652,7 +652,7 @@ func (n *Node[P]) withBeyond(g GroupID, targets [][]P, sends []SourceSend[P]) ([
 	if !added {
 		return targets, sends
 	}
-	return targets, CopyOrder(targets)
+	return targets, copyOrder(targets)
 }
 
 // sourceMarks is the marks of the source's push of each send of g: a push, own with OwnFirst, and
@@ -722,7 +722,7 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 		if o != nil {
 			if b, ok := o.Lead(s.Peer, s.Index); ok {
 				n.count(nrSourceLead)
-				all, done := OriginClaims(b, n.indexCount(g))
+				all, done := originClaims(b, n.indexCount(g))
 				n.send(s.Peer, Have{Group: g, Bits: b, ClaimAll: all, Complete: done}, 0)
 			}
 		}
@@ -754,7 +754,7 @@ func (n *Node[P]) drain(g GroupID, o *Origin[P], sched BatchScheduler) int {
 			c, _ := e.Items[first].chunk()
 			if b, ok := o.Lead(p, c.Index); ok {
 				n.count(nrSourceLead)
-				all, done := OriginClaims(b, n.indexCount(g))
+				all, done := originClaims(b, n.indexCount(g))
 				lead := EntryItem{ID: n.item(), Msg: Have{Group: g, Bits: b, ClaimAll: all, Complete: done}}
 				e.Items = append([]EntryItem{lead}, e.Items...)
 			}
@@ -1014,11 +1014,11 @@ func (n *Node[P]) send(p P, m Message, marks ChunkMarks) ItemReceipt {
 // complete once its pull stopped. Its bitmap names what the node holds, where seacast.md sets every
 // bit at the decode claim: a peer takes claim_all for the whole group either way. For a group the
 // node publishes with Paced, it names what is acknowledged, and claims both once that is every
-// chunk (OriginClaims).
+// chunk (originClaims).
 func (n *Node[P]) holding(g GroupID) Have {
 	if o := n.origin[g]; o != nil {
 		b := o.Acked()
-		all, done := OriginClaims(b, n.indexCount(g))
+		all, done := originClaims(b, n.indexCount(g))
 		return Have{Group: g, Bits: b, ClaimAll: all, Complete: done}
 	}
 	h := Have{Group: g}
@@ -1447,20 +1447,20 @@ func (n *Node[P]) armBeat() {
 	}
 }
 
-// heartbeat is the node's heartbeat: HeartbeatLimits, whose retry is the node's, and, with Gossip,
-// HeartbeatGossip, or with PacedGossip PaceHeartbeat; the next heartbeat armed while the history
+// heartbeat is the node's heartbeat: heartbeatLimits, whose retry is the node's, and, with Gossip,
+// heartbeatGossip, or with PacedGossip paceHeartbeat; the next heartbeat armed while the history
 // holds a chunk.
 func (n *Node[P]) heartbeat() {
 	n.count(nrHeartbeat)
 	n.beat = false
-	HeartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
+	heartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
 	if n.cfg.Gossip {
 		if n.cfg.PacedGossip {
-			PaceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,
+			paceHeartbeat(nodeGossipEnv[P]{n}, &n.history, &n.pace, n.now, n.cfg.DLazy, n.cfg.GossipFactor,
 				n.cfg.GossipWindows)
 			n.armPace()
 		} else {
-			HeartbeatGossip(nodeGossipEnv[P]{n}, &n.history, n.peers, n.pushed, n.cfg.DLazy, n.cfg.GossipFactor,
+			heartbeatGossip(nodeGossipEnv[P]{n}, &n.history, n.peers, n.pushed, n.cfg.DLazy, n.cfg.GossipFactor,
 				n.cfg.GossipWindows)
 		}
 		if !n.history.Empty() {
@@ -1477,7 +1477,7 @@ func (n *Node[P]) armPace() {
 	}
 }
 
-// paceTick is the paced gossip's tick: OnPaceTick, the next tick armed while a job waits.
+// paceTick is the paced gossip's tick: onPaceTick, the next tick armed while a job waits.
 func (n *Node[P]) paceTick() {
 	n.count(nrPace)
 	n.ticking = false

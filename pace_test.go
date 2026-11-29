@@ -90,7 +90,7 @@ func TestOnPaceTick(t *testing.T) {
 	var got []string
 	for range 4 {
 		env.offers = nil
-		ok := OnPaceTick(env, &pq, peers, pushed, t0.Add(50*time.Millisecond), hb)
+		ok := onPaceTick(env, &pq, peers, pushed, t0.Add(50*time.Millisecond), hb)
 		got = append(got, fmt.Sprintf("%v %q", ok, env.offers))
 	}
 	if want := []string{`true ["q [1]"]`, `true []`, `true ["r [0]"]`, `false []`}; !slices.Equal(got, want) {
@@ -138,7 +138,7 @@ func TestGossipTargets(t *testing.T) {
 	}
 	for _, batch := range []bool{false, true} {
 		env, x := newEnv(batch)
-		HeartbeatGossip(env, x, PeerHoldings[string]{}, Pushes[string]{}, 1, 1, 2)
+		heartbeatGossip(env, x, PeerHoldings[string]{}, Pushes[string]{}, 1, 1, 2)
 		want := []string{"a g[0]", "b g[0]", "b h[1]", "d h[1]"}
 		if batch {
 			want = []string{"a g[0]", "b g[0] h[1] (together)", "d h[1]"}
@@ -150,7 +150,7 @@ func TestGossipTargets(t *testing.T) {
 	env, x := newEnv(false)
 	var pq PaceQueue[string]
 	t0, hb := time.Unix(10, 0), 700*time.Millisecond
-	PaceHeartbeat(env, x, &pq, t0, 1, 1, 2)
+	paceHeartbeat(env, x, &pq, t0, 1, 1, 2)
 	var got []string
 	all := func(string) bool { return true }
 	for j, ok := pq.Next(t0, hb, all); ok; j, ok = pq.Next(t0, hb, all) {
@@ -189,8 +189,8 @@ func TestNodeGossipOneEntry(t *testing.T) {
 	}
 }
 
-// TestPaceHeartbeat: the heartbeat queues the history's chunks for GossipCount of the eligible, as
-// drawn, at its time, offers nothing itself, and moves the history on as HeartbeatGossip does.
+// TestPaceHeartbeat: the heartbeat queues the history's chunks for gossipCount of the eligible, as
+// drawn, at its time, offers nothing itself, and moves the history on as heartbeatGossip does.
 func TestPaceHeartbeat(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	t0, hb := time.Unix(10, 0), 700*time.Millisecond
@@ -203,7 +203,7 @@ func TestPaceHeartbeat(t *testing.T) {
 		{"d [g:[0]] 0s", "e [g:[0]] 0s"}, {"d [g:[0]] 700ms", "e [g:[0]] 700ms"}, {"d [] 1.4s", "e [] 1.4s"},
 	} {
 		now := t0.Add(time.Duration(beat) * hb)
-		PaceHeartbeat(env, &x, &pq, now, 1, 0.5, 2)
+		paceHeartbeat(env, &x, &pq, now, 1, 0.5, 2)
 		var got []string
 		for j, ok := pq.Next(now, hb, all); ok; j, ok = pq.Next(now, hb, all) {
 			got = append(got, paceString(j, g, g, t0))

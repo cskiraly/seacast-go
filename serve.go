@@ -56,14 +56,14 @@ type WantEnv[P comparable] interface {
 	ServeProbe(p P, g GroupID, i uint32)
 }
 
-// OnWant is on_want for w, a WANT from p, in the spec's order. An ask for a type the link hasn't
+// onWant is on_want for w, a WANT from p, in the spec's order. An ask for a type the link hasn't
 // joined, for an expired group, or for an index the group cannot have is ignored. So is one outside
 // what the node serves p, unless p's own holding names it, and one for a group beyond p's unknown
 // groups. An ask for an index p's holding names is a fault and is not answered, unless it is p's
 // probe of our claim. An ask past SERVE_LIMIT is refused without penalty. Of the rest, those the
 // node holds are answered and counted in served, and those it lacks are returned as missing, for
 // the binding's standing asks. Both lists are in index order.
-func OnWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, w Want) (answer, missing []uint32) {
+func onWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, w Want) (answer, missing []uint32) {
 	g := w.Group
 	if !wantGroup(env, p, g) {
 		return nil, nil

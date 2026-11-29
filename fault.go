@@ -16,9 +16,9 @@ type Fault uint8
 const (
 	// FaultChunkRejected is §4.2's on_validated: a chunk that fails level 1.
 	FaultChunkRejected Fault = iota + 1
-	// FaultInvalidHolding is §4.3's on_holding: a holding that fails ValidHave.
+	// FaultInvalidHolding is §4.3's on_holding: a holding that fails validHave.
 	FaultInvalidHolding
-	// FaultInvalidOffer is §4.3's on_offer: an offer whose bitmap fails ValidHave.
+	// FaultInvalidOffer is §4.3's on_offer: an offer whose bitmap fails validHave.
 	FaultInvalidOffer
 	// FaultAskedClaimed is §4.5's on_want: an ask, not a probe, for a chunk the asker's own
 	// holding has.
@@ -27,20 +27,20 @@ const (
 	FaultProbeFailed
 )
 
-// ValidHave is valid_have (seacast.md §4.3, seacast-lite.md §8.2): a group id of its length, a
+// validHave is valid_have (seacast.md §4.3, seacast-lite.md §8.2): a group id of its length, a
 // bitmap of at most MaxHaveBytes once trimmed, and no index at or beyond n, the group's index
 // count, once it is known. n is 0 while it isn't.
-func ValidHave(h Have, n int) bool {
+func validHave(h Have, n int) bool {
 	b := h.Bits.Trim()
 	if !h.Group.Valid() || len(b) > MaxHaveBytes {
 		return false
 	}
-	return BitsWithin(b, n)
+	return bitsWithin(b, n)
 }
 
-// BitsWithin says whether b names no index at or beyond n. An n of 0 or less, a count not known
+// bitsWithin says whether b names no index at or beyond n. An n of 0 or less, a count not known
 // yet, bounds nothing.
-func BitsWithin(b Bits, n int) bool {
+func bitsWithin(b Bits, n int) bool {
 	b = b.Trim()
 	if n <= 0 || len(b) <= n/8 {
 		return true // every index set is below n's byte

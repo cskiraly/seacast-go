@@ -21,6 +21,11 @@ type chunkKey struct {
 
 // Asks is seacast-lite.md §6.1's asked_at and tried: when each chunk was last asked, and when each
 // peer was asked for it. The zero value is ready to use.
+//
+// # Experimental
+//
+// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
+// may change or be removed in any release.
 type Asks[P comparable] struct {
 	at    map[chunkKey]time.Time
 	tried map[chunkKey]map[P]time.Time
@@ -120,10 +125,10 @@ func (a *Asks[P]) Sweep(now time.Time, window, ttl time.Duration) {
 	}
 }
 
-// OwnOrder is seacast-lite.md §6.1's own_order, the order of a chunk's announcers beyond its
+// ownOrder is seacast-lite.md §6.1's own_order, the order of a chunk's announcers beyond its
 // ordered list: by rank, larger first, then the larger peer. rank is the node's own, keyed by a
 // secret it never sends. It sorts ps in place and returns it.
-func OwnOrder[P cmp.Ordered](ps []P, rank func(P) uint64) []P {
+func ownOrder[P cmp.Ordered](ps []P, rank func(P) uint64) []P {
 	slices.SortFunc(ps, func(a, b P) int {
 		if c := cmp.Compare(rank(b), rank(a)); c != 0 {
 			return c
@@ -174,11 +179,11 @@ type OfferEnv[P comparable] interface {
 	Fault(p P, f Fault)
 }
 
-// OnOffer is on_offer: m, an offer from p. It returns the indices to ask of p now, in the order
-// drawn. The candidates are OfferCandidates', taken in a random order (drawOrder): over an IHAVE
+// onOffer is on_offer: m, an offer from p. It returns the indices to ask of p now, in the order
+// drawn. The candidates are offerCandidates', taken in a random order (drawOrder): over an IHAVE
 // limit each is held back, and otherwise it is asked if MayAsk allows.
-func OnOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time.Time, window time.Duration) []uint32 {
-	cands := OfferCandidates(env, p, m)
+func onOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time.Time, window time.Duration) []uint32 {
+	cands := offerCandidates(env, p, m)
 	drawOrder(cands, env)
 	g := m.Group
 	var out []uint32
@@ -195,18 +200,18 @@ func OnOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time
 	return out
 }
 
-// OfferCandidates is on_offer up to its draw: m, an offer from p, checked and recorded. It returns
-// the candidates in index order. An offer of an expired group is ignored; one that fails ValidHave
+// offerCandidates is on_offer up to its draw: m, an offer from p, checked and recorded. It returns
+// the candidates in index order. An offer of an expired group is ignored; one that fails validHave
 // is ignored and is a fault; one beyond p's unknown groups is ignored; one within the type's start
 // delay is deferred. Otherwise each index offered that the node wants and doesn't hold goes into
 // the offer table and is a candidate, unless it may not be pulled, p's copy waits for its gate, p
 // is parked for the group (then the last resort), or an ask of it to p is open.
-func OfferCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
+func offerCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 	g := m.Group
 	if env.Expired(g) {
 		return nil
 	}
-	if !ValidHave(m, env.IndexCount(g)) {
+	if !validHave(m, env.IndexCount(g)) {
 		env.Fault(p, FaultInvalidOffer)
 		return nil
 	}
