@@ -77,6 +77,14 @@ type RequestPolicy interface {
 	AllowPull(end End, c OfferCandidate) bool
 }
 
+// UnwantedIDs is the host's record of the ids end's peer said it doesn't want: on gossipsub's
+// wires, the IDONTWANT entries that are not holdings (seacast-bindings.md §4), kept with the
+// host's own admission and lifetime. An ask of a chunk whose id is one goes unanswered, unless the
+// answer is a probe's (seacast.md §4.5's unwanted[p]).
+type UnwantedIDs interface {
+	Unwanted(end End, id string) bool
+}
+
 // IncomingFrame is one frame from a peer, in its stages: Join, Chunks, OfferLimits, then RecordOffer
 // and SelectOffers for its offers, then Asks, then Relations and Holdings, then End. The stages run on the node's goroutine, and
 // End closes the frame: the node keeps one frame and opens it again at the next Begin. A frame
@@ -391,9 +399,9 @@ func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 }
 
 // serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
-// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), counted against
-// the retransmission limit whether the cache or the store has it, the host's serve policy on its
-// wire topic and that limit. It says whether the chunk is answered, and then counts it served; the
+// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), the host's
+// unwanted ids (but for a probe's answer), the count against the retransmission limit whether the
+// cache or the store has it, the host's serve policy on its wire topic and that limit. It says whether the chunk is answered, and then counts it served; the
 // id is the one the cache found the copy under, empty for a copy from the store. With once (the
 // spec profile), a copy the frame answered already is not answered again and not counted
 // (seacast.md §4.5: an id once a frame). The copy's id cell stands for its id: the store holds one
@@ -428,6 +436,15 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 				n.serveProbe(p, g, a) // (R5) the probe's exemption, on the answer already chosen
 			}
 			return Chunk{}, "", false, false
+		}
+	}
+	if n.unwanted != nil && v != wantProbeAnswer {
+		mid := cid
+		if mid == "" {
+			mid = n.host.ChunkID(c)
+		}
+		if n.unwanted.Unwanted(fr.end, mid) {
+			return Chunk{}, "", false, false // p said it doesn't want the id (§4.5), not counted
 		}
 	}
 	if n.cfg.Retransmissions > 0 {

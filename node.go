@@ -86,11 +86,12 @@ type Node[P cmp.Ordered] struct {
 	draws   Draws[P]
 	// timers is the node's own timers, due from Deadline and run by Tick.
 	timers timerHeap
-	// cache, wireTopics, servePolicy and pullPolicy are the host's authorities on answers and asks,
-	// nil where it has none (frame.go).
+	// cache, wireTopics, servePolicy, unwanted and pullPolicy are the host's authorities on answers
+	// and asks, nil where it has none (frame.go).
 	cache       MessageCache
 	wireTopics  WireTopics
 	servePolicy ServePolicy
+	unwanted    UnwantedIDs
 	pullPolicy  RequestPolicy
 	// mesh is the host's mesh, nil where the node keeps the relations or none (mesh.go); subs is
 	// each peer's subscriptions the host committed, with their JOINs. gossipTo is the host's
@@ -265,6 +266,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.cache, _ = host.(MessageCache)
 	n.wireTopics, _ = host.(WireTopics)
 	n.servePolicy, _ = host.(ServePolicy)
+	n.unwanted, _ = host.(UnwantedIDs)
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
 	n.gossipTo, _ = host.(GossipTargets[P])
