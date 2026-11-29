@@ -217,7 +217,7 @@ func TestRelationsOwedOrder(t *testing.T) {
 	for _, s := range got {
 		kinds = append(kinds, fmt.Sprintf("%T/%v", s.m, s.urgent))
 	}
-	if want := []string{"seacast.Graft/false", "seacast.Join/true", "seacast.Prune/false"}; !slices.Equal(kinds, want) {
+	if want := []string{"wire.Graft/false", "wire.Join/true", "wire.Prune/false"}; !slices.Equal(kinds, want) {
 		t.Fatalf("owed, in order: %v, want %v", kinds, want)
 	}
 }

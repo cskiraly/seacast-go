@@ -1,4 +1,4 @@
-package seacast
+package wire
 
 import "encoding/binary"
 

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cskiraly/seacast-go/wire"
 )
 
 // An in-memory binding, for tests: nodes in one process, each link two in-memory streams that
@@ -297,7 +299,7 @@ type memNet struct {
 	// ignored.
 	askOnOffer bool
 	valid      map[uint32][]byte
-	frames     map[Kind]int
+	frames     map[wire.Kind]int
 	used       map[memRule]int
 	// relations: the links are joined and grafted through the core's relations, and a forwarding
 	// node pushes to its out-pushees instead of to every link.
@@ -358,7 +360,7 @@ func newMemNet(t testing.TB, n int, forward []bool, links [][2]int) *memNet {
 // newMemNetSized is newMemNet with each link's queue pricing its entries by wireSize for the byte
 // room (nil: every entry at zero, so no copy is ever in flight and no writer has a deadline).
 func newMemNetSized(t testing.TB, n int, forward []bool, links [][2]int, wireSize func(End, Entry) int) *memNet {
-	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[Kind]int{}, used: map[memRule]int{}, rNode: 2,
+	net := &memNet{t: t, streams: map[[2]int]*bytes.Buffer{}, frames: map[wire.Kind]int{}, used: map[memRule]int{}, rNode: 2,
 		now: memNow}
 	for i := range n {
 		nd := &memNode{id: i, forward: forward[i], asked: map[GroupID]*Bits{}, net: net, refs: map[int]QueueRef{},
@@ -396,7 +398,7 @@ func (net *memNet) rule(r memRule) { net.used[r]++ }
 // send writes m's frame on the stream from a to b. There is none from a node to itself or between
 // two nodes not linked: sending on one fails the test.
 func (net *memNet) send(a, b int, m Message) {
-	f, err := AppendFrame(nil, m)
+	f, err := wire.AppendFrame(nil, m)
 	if err != nil {
 		net.t.Fatalf("node %d to %d: %v", a, b, err)
 	}
@@ -420,14 +422,14 @@ func (net *memNet) deliver() bool {
 			}
 			br := bytes.NewReader(s.Bytes())
 			r := bufio.NewReader(br)
-			k, body, err := ReadFrame(r)
+			k, body, err := wire.ReadFrame(r)
 			if err != nil {
 				net.t.Fatalf("stream %d to %d: %v", d[0], d[1], err)
 			}
 			s.Next(s.Len() - br.Len() - r.Buffered()) // the one frame read
 			net.frames[k]++
 			net.delivered++
-			m, err := DecodeBody(k, body)
+			m, err := wire.DecodeBody(k, body)
 			if err != nil {
 				net.t.Fatalf("stream %d to %d, kind %#x: %v", d[0], d[1], k, err)
 			}
@@ -440,11 +442,11 @@ func (net *memNet) deliver() bool {
 
 // peek is the first frame waiting on the stream from a to b, decoded, left in place.
 func (net *memNet) peek(a, b int) Message {
-	k, body, err := ReadFrame(bufio.NewReader(bytes.NewReader(net.streams[[2]int{a, b}].Bytes())))
+	k, body, err := wire.ReadFrame(bufio.NewReader(bytes.NewReader(net.streams[[2]int{a, b}].Bytes())))
 	if err != nil {
 		net.t.Fatalf("stream %d to %d: %v", a, b, err)
 	}
-	m, err := DecodeBody(k, body)
+	m, err := wire.DecodeBody(k, body)
 	if err != nil {
 		net.t.Fatalf("stream %d to %d, kind %#x: %v", a, b, k, err)
 	}
@@ -477,7 +479,7 @@ var memPushChoice = PushChoice[int]{
 
 // chunkID is c's id (ChunkID); every chunk a test here sends has one.
 func (net *memNet) chunkID(c Chunk) string {
-	id, err := ChunkID(c)
+	id, err := wire.ChunkID(c)
 	if err != nil {
 		net.t.Fatalf("a chunk without an id: %v", err)
 	}
@@ -842,8 +844,8 @@ func (net *memNet) payload(n int) []Chunk {
 	net.valid = map[uint32][]byte{}
 	var chunks []Chunk
 	for i := range uint32(n) {
-		c := Chunk{Group: net.group, Index: i, Context: make([]byte, PayloadContextLen),
-			Header: make([]byte, DescriptorLen), Data: []byte(fmt.Sprintf("chunk %d", i))}
+		c := Chunk{Group: net.group, Index: i, Context: make([]byte, wire.PayloadContextLen),
+			Header: make([]byte, wire.DescriptorLen), Data: []byte(fmt.Sprintf("chunk %d", i))}
 		net.valid[i] = c.Data
 		chunks = append(chunks, c)
 	}
@@ -941,7 +943,7 @@ func TestMemNet(t *testing.T) {
 			t.Fatalf("rule not exercised: %s", r)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 24, KindWant: 2, KindHave: 50}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 24, wire.KindWant: 2, wire.KindHave: 50}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	net.logRules()
@@ -977,12 +979,12 @@ func TestMemNetRelations(t *testing.T) {
 			}
 		}
 	}
-	if want := map[Kind]int{KindJoin: 8, KindGraft: 8}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindJoin: 8, wire.KindGraft: 8}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind before the publish: %v, want %v", net.frames, want)
 	}
 	net.run(chunks)
 	net.complete()
-	if want := map[Kind]int{KindJoin: 8, KindGraft: 8, KindPayloadChunk: 24, KindHave: 50}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindJoin: 8, wire.KindGraft: 8, wire.KindPayloadChunk: 24, wire.KindHave: 50}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleForwardRel] != 16 || net.used[ruleForward] != 0 || net.used[ruleAsk] != 0 {
@@ -1043,7 +1045,7 @@ func TestMemNetFaults(t *testing.T) {
 			t.Fatalf("node %d joined something: payload links %v", nd.id, l)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 2, KindHave: 4, KindWant: 1, KindJoin: 1, KindGraft: 1}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 2, wire.KindHave: 4, wire.KindWant: 1, wire.KindJoin: 1, wire.KindGraft: 1}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleFault] != 3 || net.used[ruleServe] != 1 {
@@ -1087,7 +1089,7 @@ func TestMemNetBudget(t *testing.T) {
 			t.Fatalf("node 1 pushed node %d %v unasked, want %v", p, got, want)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 16, KindHave: 37, KindWant: 3}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 16, wire.KindHave: 37, wire.KindWant: 3}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleForward] != 4 || net.used[ruleOffer] != 8 || net.used[ruleOffered] != 8 || net.used[ruleAsk] != 3 || net.used[ruleServe] != 8 {
@@ -1121,7 +1123,7 @@ func TestMemNetAck(t *testing.T) {
 			t.Fatalf("node %d's record of node 1: %+v, want 1", p, h)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 2, KindHave: 3}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 2, wire.KindHave: 3}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleHolding] != 1 || net.used[ruleAck] != 1 || net.used[rulePeerHas] != 3 {
@@ -1166,7 +1168,7 @@ func TestMemNetServeLimit(t *testing.T) {
 	if got := n0.Served().Of(g, 1); got != 2 {
 		t.Fatalf("node 0 served node 1 %d, want 2", got)
 	}
-	if want := map[Kind]int{KindWant: 2, KindPayloadChunk: 2, KindHave: 2}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindWant: 2, wire.KindPayloadChunk: 2, wire.KindHave: 2}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleServe] != 2 {
@@ -1216,7 +1218,7 @@ func TestMemNetOffer(t *testing.T) {
 	if got := heldBy(n1.Mine(), g); !slices.Equal(got, []uint32{0, 1}) {
 		t.Fatalf("node 1 holds %v, want 0 and 1", got)
 	}
-	if want := map[Kind]int{KindHave: 4, KindWant: 1, KindPayloadChunk: 1}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindHave: 4, wire.KindWant: 1, wire.KindPayloadChunk: 1}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleOffered] != 2 || net.used[ruleServe] != 1 || net.used[ruleAsk] != 0 {
@@ -1257,7 +1259,7 @@ func TestMemNetSeen(t *testing.T) {
 	if got := heldBy(n1.Mine(), g); !slices.Equal(got, []uint32{2}) {
 		t.Fatalf("node 1 holds %v, want 2 only", got)
 	}
-	if want := map[Kind]int{KindPayloadChunk: 4, KindHave: 2}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 4, wire.KindHave: 2}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	if net.used[ruleAccept] != 4 || net.used[ruleHolding] != 1 || net.used[ruleAck] != 1 || net.used[rulePeerHas] != 2 ||
@@ -1298,7 +1300,7 @@ func TestMemNetSource(t *testing.T) {
 	}
 	net.settle()
 	net.complete()
-	if want := map[Kind]int{KindPayloadChunk: 8, KindWant: 2, KindHave: 22}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 8, wire.KindWant: 2, wire.KindHave: 22}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1361,7 +1363,7 @@ func TestMemNetRetry(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 2, KindWant: 3, KindHave: 5}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 2, wire.KindWant: 3, wire.KindHave: 5}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1436,7 +1438,7 @@ func TestMemNetPark(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 2, KindWant: 3, KindHave: 5}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 2, wire.KindWant: 3, wire.KindHave: 5}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1516,7 +1518,7 @@ func TestMemNetLastResort(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 3, KindWant: 4, KindHave: 7}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 3, wire.KindWant: 4, wire.KindHave: 7}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1605,7 +1607,7 @@ func TestMemNetHeldBack(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 5, KindWant: 3, KindHave: 6}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 5, wire.KindWant: 3, wire.KindHave: 6}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1681,7 +1683,7 @@ func TestMemNetGossip(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 6, KindWant: 3, KindHave: 9}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 6, wire.KindWant: 3, wire.KindHave: 9}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1756,7 +1758,7 @@ func TestMemNetPacedGossip(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 6, KindWant: 3, KindHave: 9}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 6, wire.KindWant: 3, wire.KindHave: 9}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1814,7 +1816,7 @@ func TestMemNetSourcePlan(t *testing.T) {
 			t.Fatalf("node 0 served node %d %d chunks, want %d", p, got, want)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 12, KindWant: 3, KindHave: 15}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 12, wire.KindWant: 3, wire.KindHave: 15}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1854,8 +1856,8 @@ func TestMemNetTies(t *testing.T) {
 			t.Fatalf("after the first delivery: node 1 not tied to node 0 for chunk %d", i)
 		}
 	}
-	if got := heldBy(n1.Mine(), g); len(got) != 0 || net.frames[KindWant] != 0 {
-		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[KindWant])
+	if got := heldBy(n1.Mine(), g); len(got) != 0 || net.frames[wire.KindWant] != 0 {
+		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[wire.KindWant])
 	}
 	net.settle()
 	net.complete()
@@ -1866,7 +1868,7 @@ func TestMemNetTies(t *testing.T) {
 	if got := net.nodes[0].Served().Of(g, 1); got != 4 {
 		t.Fatalf("node 0 served node 1 %d chunks, want 4", got)
 	}
-	if want := map[Kind]int{KindPayloadChunk: 8, KindWant: 4, KindHave: 5}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 8, wire.KindWant: 4, wire.KindHave: 5}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -1920,8 +1922,8 @@ func TestMemNetDeferred(t *testing.T) {
 			t.Fatalf("after the first delivery: node 1 not tied to node 0 for chunk %d", i)
 		}
 	}
-	if got := heldBy(n1.Mine(), g); len(got) != 0 || net.frames[KindWant] != 0 {
-		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[KindWant])
+	if got := heldBy(n1.Mine(), g); len(got) != 0 || net.frames[wire.KindWant] != 0 {
+		t.Fatalf("after the first delivery: node 1 holds %v and %d WANTs went, want nothing", got, net.frames[wire.KindWant])
 	}
 	net.send(0, 1, chunks[0])
 	net.send(0, 1, chunks[3])
@@ -1941,7 +1943,7 @@ func TestMemNetDeferred(t *testing.T) {
 	if got := net.nodes[0].Served().Of(g, 1); got != 1 {
 		t.Fatalf("node 0 served node 1 %d chunks, want 1", got)
 	}
-	if want := map[Kind]int{KindPayloadChunk: 7, KindWant: 1, KindHave: 5}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 7, wire.KindWant: 1, wire.KindHave: 5}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -2035,7 +2037,7 @@ func TestMemNetClose(t *testing.T) {
 			t.Fatalf("node %d: faults %v, want none", nd.id, nd.faults)
 		}
 	}
-	if want := map[Kind]int{KindPayloadChunk: 1, KindWant: 2, KindHave: 3}; !maps.Equal(net.frames, want) {
+	if want := map[wire.Kind]int{wire.KindPayloadChunk: 1, wire.KindWant: 2, wire.KindHave: 3}; !maps.Equal(net.frames, want) {
 		t.Fatalf("frames by kind: %v, want %v", net.frames, want)
 	}
 	u := net.used
@@ -2054,14 +2056,14 @@ func streamChunks(net *memNet, a, b int) []uint32 {
 	r := bufio.NewReader(bytes.NewReader(net.streams[[2]int{a, b}].Bytes()))
 	var out []uint32
 	for {
-		k, body, err := ReadFrame(r)
+		k, body, err := wire.ReadFrame(r)
 		if errors.Is(err, io.EOF) {
 			return out
 		}
 		if err != nil {
 			net.t.Fatalf("stream %d to %d: %v", a, b, err)
 		}
-		m, err := DecodeBody(k, body)
+		m, err := wire.DecodeBody(k, body)
 		if err != nil {
 			net.t.Fatalf("stream %d to %d, kind %#x: %v", a, b, k, err)
 		}

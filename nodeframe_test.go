@@ -3,6 +3,8 @@ package seacast
 import (
 	"strings"
 	"testing"
+
+	"github.com/cskiraly/seacast-go/wire"
 )
 
 // The node's frame against seacast.md §4's on_frame: the relations' handlers in its order and behind
@@ -172,7 +174,7 @@ func TestNodeFrameAnswersTwinsOnce(t *testing.T) {
 }
 
 func r0ID(t *testing.T, c Chunk) string {
-	id, err := ChunkID(c)
+	id, err := wire.ChunkID(c)
 	if err != nil {
 		t.Fatal(err)
 	}

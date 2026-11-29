@@ -1,4 +1,4 @@
-package seacast
+package wire
 
 import (
 	"bufio"
@@ -484,7 +484,7 @@ func ChunkID(c Chunk) (string, error) {
 		h = sha256.Sum256(ssz)
 	} else {
 		var ok bool
-		if g, row, ok = idCell(g, row); !ok {
+		if g, row, ok = IDCell(g, row); !ok {
 			return "", errors.New("seacast: a cell's column past a GroupId's index")
 		}
 		h = sha256.Sum256(append(clone(c.Data), c.Proof...))
@@ -493,11 +493,11 @@ func ChunkID(c Chunk) (string, error) {
 	return string(append(id, h[:20]...)), nil
 }
 
-// idCell is the cell that names index i of g in its chunk's id (ChunkID): its own, but a row's cell
+// IDCell is the cell that names index i of g in its chunk's id (ChunkID): its own, but a row's cell
 // is named in its column, whose GroupId is the cell's index in the row and whose index is the row's.
 // A row's copy of a cell and its column's twin so share one id cell. ok is false for a row's index
 // past a GroupId's.
-func idCell(g GroupID, i uint32) (GroupID, uint32, bool) {
+func IDCell(g GroupID, i uint32) (GroupID, uint32, bool) {
 	if g.Type() != TypeRow {
 		return g, i, true
 	}

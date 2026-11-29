@@ -155,7 +155,7 @@ func (m groupSet) clear(g GroupID, i uint32) {
 // or folds enc into g's bitmap and returns the indices newly set, appended to dst.
 func (m groupSet) or(g GroupID, enc []byte, dst []uint32) []uint32 {
 	b := m[g]
-	dst = b.orInto(enc, dst)
+	dst = b.OrInto(enc, dst)
 	m[g] = b
 	return dst
 }
@@ -346,7 +346,7 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 		return
 	}
 	m.union(g, bits.Bytes())
-	idx := bits.appendIndices(w.newly[:0])
+	idx := bits.AppendIndices(w.newly[:0])
 	w.newly = idx[:0]
 	we := w.ends[end]
 	w.mu.Unlock()

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cskiraly/seacast-go/wire"
 )
 
 // The node's tests through its events, for the cases the in-memory network can't run: a frame of
@@ -81,7 +83,7 @@ func newNodeRigRoom(t *testing.T, cfg Config, host func(r *nodeRig) Host, room R
 
 func (r *nodeRig) Event(e NodeEvent) { r.events = append(r.events, e) }
 func (r *nodeRig) ChunkID(c Chunk) string {
-	id, err := ChunkID(c)
+	id, err := wire.ChunkID(c)
 	if err != nil {
 		r.t.Fatal(err)
 	}
@@ -210,7 +212,7 @@ func (t rigType) Authenticable(GroupID) bool { return !t.r.gateShut }
 func rigGroup(k byte) GroupID { return NewGroupID(TypePayload, [32]byte{k}, 0) }
 
 func rigChunk(g GroupID, i uint32) Chunk {
-	return Chunk{Group: g, Index: i, Context: make([]byte, PayloadContextLen), Header: make([]byte, DescriptorLen),
+	return Chunk{Group: g, Index: i, Context: make([]byte, wire.PayloadContextLen), Header: make([]byte, wire.DescriptorLen),
 		Data: []byte(fmt.Sprintf("chunk %d", i))}
 }
 

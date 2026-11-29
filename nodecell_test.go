@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/cskiraly/seacast-go/wire"
 )
 
 // A chunk of a cell type fills each group it projects into (R4): its column and its row.
@@ -54,10 +56,10 @@ func TestNodeCellFillsColumnAndRow(t *testing.T) {
 
 // rigCell is the cell at index i of g, column or row, with the sizes of a cell and its proof.
 func rigCell(g GroupID, i uint32) Chunk {
-	col, row, _ := idCell(g, i)
-	data := make([]byte, BytesPerCell)
+	col, row, _ := wire.IDCell(g, i)
+	data := make([]byte, wire.BytesPerCell)
 	data[0], data[1] = byte(col.Index()), byte(row)
-	return Chunk{Group: g, Index: i, Data: data, Proof: make([]byte, KZGProofLen)}
+	return Chunk{Group: g, Index: i, Data: data, Proof: make([]byte, wire.KZGProofLen)}
 }
 
 // sameSet says whether a and b hold the same strings, in any order.

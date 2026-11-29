@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"time"
+
+	"github.com/cskiraly/seacast-go/wire"
 )
 
 // A frame in stages (seacast.md §4's on_frame, as a binding drives it): Begin opens one frame
@@ -361,7 +363,7 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 		}
 		k := answerKey{id: id}
 		if id == "" {
-			g, i, _ := idCell(c.Group, c.Index)
+			g, i, _ := wire.IDCell(c.Group, c.Index)
 			k = answerKey{cell: chunkKey{g, i}}
 		}
 		j := slices.Index(fr.keys, k)
@@ -379,9 +381,9 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 // answerOfID is the frame's answer of a copy of c's id, if it has one: one whose id cell is c's
 // (idCell), c's own cell or its twin's in the other orientation.
 func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
-	g, i, _ := idCell(c.Group, c.Index)
+	g, i, _ := wire.IDCell(c.Group, c.Index)
 	for _, a := range fr.answers {
-		if ag, ai, _ := idCell(a.Group, a.Index); ag == g && ai == i {
+		if ag, ai, _ := wire.IDCell(a.Group, a.Index); ag == g && ai == i {
 			return a, true
 		}
 	}

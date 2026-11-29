@@ -1,4 +1,4 @@
-package seacast
+package wire
 
 import "math/bits"
 
@@ -36,10 +36,10 @@ func (b *Bits) Clear(i uint32) {
 }
 
 // Or folds an encoded bitmap into b and returns the indices that were clear before, in order.
-func (b *Bits) Or(enc []byte) []uint32 { return b.orInto(enc, nil) }
+func (b *Bits) Or(enc []byte) []uint32 { return b.OrInto(enc, nil) }
 
-// orInto is Or, the indices newly set appended to dst.
-func (b *Bits) orInto(enc []byte, dst []uint32) []uint32 {
+// OrInto is Or, the indices newly set appended to dst.
+func (b *Bits) OrInto(enc []byte, dst []uint32) []uint32 {
 	if len(*b) < len(enc) {
 		*b = append(*b, make([]byte, len(enc)-len(*b))...)
 	}
@@ -91,10 +91,10 @@ func (b Bits) Trim() Bits {
 }
 
 // Indices lists the indices set, in order.
-func (b Bits) Indices() []uint32 { return b.appendIndices(nil) }
+func (b Bits) Indices() []uint32 { return b.AppendIndices(nil) }
 
-// appendIndices is Indices appended to out.
-func (b Bits) appendIndices(out []uint32) []uint32 {
+// AppendIndices is Indices appended to out.
+func (b Bits) AppendIndices(out []uint32) []uint32 {
 	for n, x := range b {
 		for x != 0 {
 			k := bits.TrailingZeros8(x)

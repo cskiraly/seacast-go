@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/cskiraly/seacast-go/wire"
 )
 
 // The hot path: one frame handled at a node of the in-memory network, from the frame's bytes on
@@ -37,7 +39,7 @@ func hotNet(tb testing.TB) (*memNet, []Chunk) {
 
 // hotFrame is m's frame, ready to read.
 func hotFrame(tb testing.TB, m Message) *bufio.Reader {
-	f, err := AppendFrame(nil, m)
+	f, err := wire.AppendFrame(nil, m)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -92,11 +94,11 @@ func (net *memNet) drain() {
 
 // hotHandle is the measured work: read the frame, decode it and hand it to the node.
 func hotHandle(tb testing.TB, n *memNode, from int, r *bufio.Reader) {
-	k, body, err := ReadFrame(r)
+	k, body, err := wire.ReadFrame(r)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	m, err := DecodeBody(k, body)
+	m, err := wire.DecodeBody(k, body)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -188,20 +190,20 @@ func BenchmarkHotPath(b *testing.B) {
 // TestHotPathCases checks that each case does the work it names: the frames node 1 writes in
 // answer, by kind.
 func TestHotPathCases(t *testing.T) {
-	want := map[string]map[Kind]int{
-		"chunk":   {KindPayloadChunk: 2, KindHave: 3},
+	want := map[string]map[wire.Kind]int{
+		"chunk":   {wire.KindPayloadChunk: 2, wire.KindHave: 3},
 		"holding": {},
-		"offer":   {KindWant: 1},
-		"want":    {KindPayloadChunk: 2},
+		"offer":   {wire.KindWant: 1},
+		"want":    {wire.KindPayloadChunk: 2},
 	}
 	for _, c := range hotCases {
 		n, from, r := c.setup(t)
 		hotHandle(t, n, from, r)
-		got := map[Kind]int{}
+		got := map[wire.Kind]int{}
 		for d, s := range n.net.streams {
 			br := bufio.NewReader(bytes.NewReader(s.Bytes()))
 			for {
-				k, _, err := ReadFrame(br)
+				k, _, err := wire.ReadFrame(br)
 				if err != nil {
 					break
 				}
