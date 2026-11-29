@@ -7,11 +7,11 @@ import (
 	"github.com/cskiraly/seacast-go/wire"
 )
 
-// AppendMessages appends to dst the messages an entry's items carry, in order, and then its asks as
+// appendMessages appends to dst the messages an entry's items carry, in order, and then its asks as
 // one WANT per group and probe flag, in the order of each one's first ask (the writer hands out a
 // fragment's asks as items, seacast.EntryItem). The host's own asks of stock messages (AskItem with
 // Stock) have no message on these bindings and are left out.
-func AppendMessages(dst []wire.Message, items []seacast.EntryItem) []wire.Message {
+func appendMessages(dst []wire.Message, items []seacast.EntryItem) []wire.Message {
 	var wants []wire.Want
 	for _, it := range items {
 		a := it.Ask

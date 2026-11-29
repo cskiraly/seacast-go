@@ -169,8 +169,8 @@ func (d *Driver[P]) Run(ctx context.Context) error {
 	}
 }
 
-// stop takes every link down and waits for the writers, then refuses further calls. Node's
-// goroutine.
+// stop takes every link down, refuses further calls, waits for the writers, and gives the node the
+// reports they and the closed queues posted. Node's goroutine.
 func (d *Driver[P]) stop() {
 	now := time.Now()
 	for p, lk := range d.links {
@@ -178,6 +178,7 @@ func (d *Driver[P]) stop() {
 	}
 	close(d.done)
 	d.writers.Wait()
+	d.drain()
 }
 
 // arm sets timer for the earlier of the node's and the writer's deadlines.
@@ -337,7 +338,7 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now()) // its asks lost, as written
 			continue
 		}
-		msgs = AppendMessages(msgs[:0], b.Entry.Items)
+		msgs = appendMessages(msgs[:0], b.Entry.Items)
 		if len(msgs) == 0 {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
