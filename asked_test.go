@@ -37,3 +37,27 @@ func TestNodeAsked(t *testing.T) {
 		t.Fatal("still asked once the group expired")
 	}
 }
+
+// TestNodeAskedFailedWrite: an ask whose write failed still counts as asked: the record is kept from
+// the queueing, whatever the write's fate.
+func TestNodeAskedFailedWrite(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	cfg.KeepAsked = true
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	b, ok := r.pop("B")
+	if !ok || describe(b.Entry) != "ask:"+string(g)+"/0" {
+		t.Fatalf("the ask's pop %q %v", describe(b.Entry), ok)
+	}
+	b, _ = r.n.w.Finalize(r.refs["B"], b)
+	r.n.w.Done(r.refs["B"], b, WriteFailed, r.now)
+	r.written()
+	if r.n.outstanding("B", g, 0) {
+		t.Fatal("the failed ask still outstanding: the write's failure not taken")
+	}
+	if !r.n.Asked("B", g, 0) {
+		t.Fatal("not asked once the ask's write failed")
+	}
+}
