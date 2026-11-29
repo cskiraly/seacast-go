@@ -26,9 +26,10 @@ type Config struct {
 	// binding: the relations are gossipsub's mesh, and the node keeps its own heartbeat. JoinedByLink
 	// and KeepAsked are on (seacast-bindings.md §6): where the node subscribes to a type's topic, a
 	// peer that doesn't counts as joined, its WANTs served; a node that doesn't subscribe takes a
-	// chunk on the topic only as the answer to its ask. A group's state stays until the group
-	// expires: give the node a LiveWindow and advance its slot through Do (Node.AdvanceSlot), or
-	// expire groups (Node.Expire).
+	// chunk on the topic only as the answer to its ask. A WANT from a peer that doesn't subscribe
+	// stands until its chunk comes (seacast.md §4.5); a WantGroupsPerPeer of zero is WantGroups. A
+	// group's state stays until the group expires: give the node a LiveWindow and advance its slot
+	// through Do (Node.AdvanceSlot), or expire groups (Node.Expire).
 	Node seacast.Config
 	// Writer is the node's writer's settings (seacast.NewWriter).
 	Writer seacast.WriterConfig
@@ -61,6 +62,9 @@ const (
 	EarlyMessages = 64
 	EarlyPeers    = 64
 	EarlyTTL      = 10 * time.Second
+	// WantGroups is the node's WantGroupsPerPeer where the config leaves it zero: the groups not yet
+	// open that one peer's WANTs may name at a time, each of which can hold its standing requests.
+	WantGroups = 64
 	// RetryFull is how long a link whose queue the router found full waits before its next batch.
 	RetryFull = 10 * time.Millisecond
 )
@@ -142,6 +146,9 @@ func New(cfg Config) *Driver {
 	cfg.Node.HostHeartbeat = false
 	cfg.Node.JoinedByLink = true
 	cfg.Node.KeepAsked = true
+	if cfg.Node.WantGroupsPerPeer == 0 {
+		cfg.Node.WantGroupsPerPeer = WantGroups
+	}
 	cfg.Topics = maps.Clone(cfg.Topics)
 	d := &Driver{
 		cfg:      cfg,

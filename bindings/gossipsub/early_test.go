@@ -95,3 +95,22 @@ func TestEarlyTTL(t *testing.T) {
 		}
 	})
 }
+
+// TestWantGroupsDefault: New gives the node WantGroups as its WantGroupsPerPeer where the config
+// leaves it zero, and keeps a value set.
+func TestWantGroupsDefault(t *testing.T) {
+	if got := newEarlyDriver().cfg.Node.WantGroupsPerPeer; got != WantGroups {
+		t.Errorf("zero in the config: %d, want %d", got, WantGroups)
+	}
+	cfg := seacasttest.NodeConfig()
+	cfg.WantGroupsPerPeer = 3
+	d := New(Config{
+		Node:     cfg,
+		Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: 8}},
+		Topics:   map[seacast.TypeID]string{seacast.TypePayload: "t"},
+		KeyType:  seacast.TypePayload,
+	})
+	if got := d.cfg.Node.WantGroupsPerPeer; got != 3 {
+		t.Errorf("3 in the config: %d, want 3", got)
+	}
+}
