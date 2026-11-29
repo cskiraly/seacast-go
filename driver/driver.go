@@ -1,0 +1,377 @@
+// Package driver runs a SEACAST node for a binding whose frames carry the protocol's messages
+// (seacast-bindings.md §2 and §3: the libp2p stream binding and the Waggle binding).
+//
+// A [Driver] owns the node's goroutine. Every call into the [seacast.Node] runs there, one at a
+// time, as the node requires. The driver keeps the node's timers and its writer's, starts one writer
+// goroutine per link, which takes batches from the node's [seacast.Writer] and hands their messages
+// to the binding's [Sender], and gives the writer's reports back to the node. A binding tells the
+// driver when a link comes up or goes down, and hands it the messages it reads. The driver never
+// touches the transport itself.
+//
+// A node speaks one binding, with its settings given once, when the driver is made.
+package driver
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"sync"
+	"time"
+
+	seacast "github.com/cskiraly/seacast-go"
+	"github.com/cskiraly/seacast-go/wire"
+)
+
+// Sender is one link's outgoing side, as the binding gives it to the driver.
+type Sender interface {
+	// Send writes msgs to the peer, in order, each in the binding's frame. It returns once the
+	// transport has taken them all, or with the first error; on an error the link is taken down.
+	// The driver calls it from the link's writer goroutine only, one batch at a time, and cancels
+	// ctx when the link goes down or the driver stops.
+	Send(ctx context.Context, msgs []wire.Message) error
+}
+
+// Config is a driver's settings.
+type Config struct {
+	// Node is the node's settings (seacast.NewNode).
+	Node seacast.Config
+	// Writer is the node's writer's settings (seacast.NewWriter).
+	Writer seacast.WriterConfig
+	// Registry is the object types the node runs.
+	Registry seacast.Registry
+	// QueueCap is each link's queue, in entries. Zero: DefaultQueueCap.
+	QueueCap int
+	// WireSize prices an entry for the room: the bytes it takes on the wire. Nil: EstimateSize.
+	WireSize func(seacast.End, seacast.Entry) int
+	// Room is what the writers share before they write data (seacast.md §4.11). Nil: a byte room
+	// of RoomBytes, each copy's room back at the peer's holding or after RoomTimeout.
+	Room seacast.Room
+	// RoomBytes is W_BYTES, the chunks' bytes in flight to all peers together, which the binding
+	// sets from its uplink (seacast.md §4.11). Zero: DefaultRoomBytes.
+	RoomBytes int
+	// RoomTimeout is WINDOW_TIMEOUT. Zero: DefaultRoomTimeout.
+	RoomTimeout time.Duration
+	// ChunkID is a chunk's id, the key of the node's seen cache. Nil: wire.ChunkID, the id on a
+	// binding with no topics (seacast-bindings.md §1.2).
+	ChunkID func(seacast.Chunk) (string, error)
+	// Events, when set, is told of each of the node's events, on the node's goroutine. It must not
+	// block or call the driver.
+	Events func(seacast.NodeEvent)
+}
+
+// The defaults a zero Config field takes.
+const (
+	DefaultQueueCap    = 256
+	DefaultRoomBytes   = 4 << 20
+	DefaultRoomTimeout = 500 * time.Millisecond // WINDOW_TIMEOUT (seacast-lite.md §7.1)
+
+	// EarlyFrames is the frames kept per peer that arrive before its link is up, and EarlyPeers the
+	// peers they are kept for; past either, the newest frame is dropped.
+	EarlyFrames = 64
+	EarlyPeers  = 64
+)
+
+// ErrStopped is a call made after the driver stopped.
+var ErrStopped = errors.New("driver: stopped")
+
+// Driver runs one node. Its methods are safe for concurrent use; each runs on the node's goroutine,
+// which Run keeps, and waits for it.
+type Driver[P cmp.Ordered] struct {
+	cfg   Config
+	node  *seacast.Node[P]
+	w     *seacast.Writer
+	calls chan func(now time.Time)
+	wake  chan struct{}
+	done  chan struct{}
+
+	mu      sync.Mutex
+	reports []report
+
+	// The node's goroutine's own.
+	links   map[P]*link[P]
+	early   map[P][]seacast.Frame // frames read from a peer before its link came up
+	run     context.Context
+	writers sync.WaitGroup
+}
+
+type report struct {
+	end seacast.End
+	r   seacast.Report
+}
+
+// link is one peer's link at the node: its end, its queue and its writer.
+type link[P cmp.Ordered] struct {
+	p      P
+	l      seacast.Link
+	ref    seacast.QueueRef
+	sender Sender
+	cancel context.CancelFunc
+}
+
+// New makes a driver and its node. The node runs once Run is called.
+func New[P cmp.Ordered](cfg Config) *Driver[P] {
+	if cfg.QueueCap == 0 {
+		cfg.QueueCap = DefaultQueueCap
+	}
+	if cfg.WireSize == nil {
+		cfg.WireSize = EstimateSize
+	}
+	if cfg.RoomBytes == 0 {
+		cfg.RoomBytes = DefaultRoomBytes
+	}
+	if cfg.RoomTimeout == 0 {
+		cfg.RoomTimeout = DefaultRoomTimeout
+	}
+	if cfg.ChunkID == nil {
+		cfg.ChunkID = wire.ChunkID
+	}
+	d := &Driver[P]{
+		cfg:   cfg,
+		calls: make(chan func(time.Time)),
+		wake:  make(chan struct{}, 1),
+		done:  make(chan struct{}),
+		links: map[P]*link[P]{},
+		early: map[P][]seacast.Frame{},
+	}
+	room := cfg.Room
+	if room == nil {
+		room = seacast.NewByteRoom(cfg.RoomBytes, cfg.RoomTimeout, time.Now, d.signal)
+	}
+	d.w = seacast.NewWriter(room, time.Now, d.post, cfg.Writer)
+	d.node = seacast.NewNode[P](cfg.Node, host[P]{d}, d.w, cfg.Registry)
+	return d
+}
+
+// Run runs the node until ctx ends, then takes every link down and waits for their writers. It
+// returns ctx's error. Run is called once.
+func (d *Driver[P]) Run(ctx context.Context) error {
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.run = run
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	for {
+		d.arm(timer)
+		select {
+		case f := <-d.calls:
+			f(time.Now())
+		case <-d.wake:
+		case <-timer.C:
+			now := time.Now()
+			d.node.Tick(now)
+			d.w.Tick(now)
+		case <-ctx.Done():
+			d.stop()
+			return ctx.Err()
+		}
+		d.drain()
+	}
+}
+
+// stop takes every link down and waits for the writers, then refuses further calls. Node's
+// goroutine.
+func (d *Driver[P]) stop() {
+	now := time.Now()
+	for p, lk := range d.links {
+		d.down(now, p, lk)
+	}
+	close(d.done)
+	d.writers.Wait()
+}
+
+// arm sets timer for the earlier of the node's and the writer's deadlines.
+func (d *Driver[P]) arm(timer *time.Timer) {
+	at, ok := d.node.Deadline()
+	if wat, wok := d.w.Deadline(); wok && (!ok || wat.Before(at)) {
+		at, ok = wat, true
+	}
+	timer.Stop()
+	select {
+	case <-timer.C:
+	default:
+	}
+	if ok {
+		timer.Reset(time.Until(at))
+	}
+}
+
+// signal wakes the node's goroutine: a report was posted or a deadline moved. It never blocks.
+func (d *Driver[P]) signal() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+// post is the writer's report sink. The writer posts under its locks, so it only queues.
+func (d *Driver[P]) post(end seacast.End, r seacast.Report) {
+	d.mu.Lock()
+	d.reports = append(d.reports, report{end, r})
+	d.mu.Unlock()
+	d.signal()
+}
+
+// drain gives the node the reports posted so far, in order. Node's goroutine.
+func (d *Driver[P]) drain() {
+	d.mu.Lock()
+	rs := d.reports
+	d.reports = nil
+	d.mu.Unlock()
+	if len(rs) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, r := range rs {
+		d.node.Written(now, r.end, r.r)
+	}
+}
+
+// call runs f on the node's goroutine and waits for it.
+func (d *Driver[P]) call(f func(now time.Time)) error {
+	ran := make(chan struct{})
+	select {
+	case d.calls <- func(now time.Time) { f(now); close(ran) }:
+	case <-d.done:
+		return ErrStopped
+	}
+	<-ran
+	return nil
+}
+
+// Do runs f with the node on the node's goroutine and waits for it: for what the driver doesn't
+// wrap, such as a block's gate opening (BlockInstalled) or the slot's advance (AdvanceSlot).
+// f must not call the driver.
+func (d *Driver[P]) Do(f func(n *seacast.Node[P], now time.Time)) error {
+	return d.call(func(now time.Time) { f(d.node, now) })
+}
+
+// LinkUp brings p's link up, with s its outgoing side: the node opens the link and attaches its
+// queue, and a writer starts for it. A link p already has is taken down first.
+func (d *Driver[P]) LinkUp(p P, s Sender) error {
+	return d.call(func(now time.Time) {
+		if old := d.links[p]; old != nil {
+			d.down(now, p, old)
+		}
+		l := d.node.LinkUp(now, p, seacast.ConnUnknown, nil)
+		ref := d.node.AttachQueue(now, l.End(), seacast.NewQueue(d.cfg.QueueCap, d.cfg.WireSize))
+		ctx, cancel := context.WithCancel(d.run)
+		lk := &link[P]{p: p, l: l, ref: ref, sender: s, cancel: cancel}
+		d.links[p] = lk
+		d.writers.Add(1)
+		go d.write(ctx, lk)
+		for _, f := range d.early[p] {
+			d.node.Frame(now, l.End(), f)
+		}
+		delete(d.early, p)
+	})
+}
+
+// LinkDown takes p's link down: its writer stops, its queue goes, then the link.
+func (d *Driver[P]) LinkDown(p P) error {
+	return d.call(func(now time.Time) {
+		if lk := d.links[p]; lk != nil {
+			d.down(now, p, lk)
+		}
+		delete(d.early, p)
+	})
+}
+
+// linkFailed takes lk down if it is still p's link: its sender failed. Writer goroutine.
+func (d *Driver[P]) linkFailed(lk *link[P]) {
+	go d.call(func(now time.Time) {
+		if d.links[lk.p] == lk {
+			d.down(now, lk.p, lk)
+		}
+	})
+}
+
+// down is LinkDown's work. Node's goroutine.
+func (d *Driver[P]) down(now time.Time, p P, lk *link[P]) {
+	lk.cancel()
+	d.node.DetachQueue(now, lk.ref)
+	d.node.LinkDown(now, lk.l)
+	delete(d.links, p)
+}
+
+// Receive hands the node a frame p sent: its messages, in order (seacast.md §4's on_frame). A
+// binding may read a peer's first frames before it brings the peer's link up, since the peer
+// starts writing once its own side is up: such a frame is kept until LinkUp, within EarlyFrames
+// and EarlyPeers, and LinkDown drops what is kept.
+func (d *Driver[P]) Receive(p P, f seacast.Frame) error {
+	return d.call(func(now time.Time) {
+		if lk := d.links[p]; lk != nil {
+			d.node.Frame(now, lk.l.End(), f)
+			return
+		}
+		kept, ok := d.early[p]
+		if (!ok && len(d.early) >= EarlyPeers) || len(kept) >= EarlyFrames {
+			return
+		}
+		d.early[p] = append(kept, f)
+	})
+}
+
+// Publish publishes one group's chunks (seacast.md §4.7).
+func (d *Driver[P]) Publish(in seacast.PublishInput) (seacast.PublishResult, error) {
+	var res seacast.PublishResult
+	err := d.call(func(now time.Time) { res = d.node.Publish(now, in) })
+	return res, err
+}
+
+// write is lk's writer: each batch the node's writer hands out, finalized just before it is
+// encoded, goes to the sender, and its outcome back to the writer. Writer goroutine.
+func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
+	defer d.writers.Done()
+	var msgs []wire.Message
+	for {
+		b, err := d.w.Dispatch(ctx, lk.ref)
+		if err != nil {
+			return // the link went down, or its queue was replaced
+		}
+		b, mode := d.w.Finalize(lk.ref, b)
+		switch mode {
+		case seacast.SkipWrite:
+			continue // a probe settled while queued was all: nothing to write
+		case seacast.LostOnly:
+			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now()) // its asks lost, as written
+			continue
+		}
+		msgs = AppendMessages(msgs[:0], b.Entry.Items)
+		if len(msgs) == 0 {
+			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+			continue
+		}
+		if err := lk.sender.Send(ctx, msgs); err != nil {
+			// Not reported as written: the batch's asks open no promise. A send that failed while
+			// the link stayed up breaks it: the binding's stream or topic is gone.
+			if ctx.Err() != nil {
+				d.w.Done(lk.ref, b, seacast.WriteAborted, time.Now())
+				return
+			}
+			d.w.Done(lk.ref, b, seacast.WriteFailed, time.Now())
+			d.linkFailed(lk)
+			return
+		}
+		d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+	}
+}
+
+// host is the node's host: its events go to Config.Events, and a chunk's id is Config.ChunkID's.
+type host[P cmp.Ordered] struct{ d *Driver[P] }
+
+func (h host[P]) Event(e seacast.NodeEvent) {
+	if h.d.cfg.Events != nil {
+		h.d.cfg.Events(e)
+	}
+}
+
+// ChunkID is the chunk's id. A chunk the encoding can't carry has none: "" keeps it out of the seen
+// cache, and the node's checks reject it.
+func (h host[P]) ChunkID(c seacast.Chunk) string {
+	id, err := h.d.cfg.ChunkID(c)
+	if err != nil {
+		return ""
+	}
+	return id
+}
