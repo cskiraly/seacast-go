@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -215,5 +216,119 @@ func TestWriterDropStockAsks(t *testing.T) {
 	}
 	if got, want := queued(q1), "stock:o | wire:[m o] | wire:[m] | ask:g/0 g/1"; got != want {
 		t.Errorf("queued to 1 without a strip: %q, want %q", got, want)
+	}
+}
+
+// TestWriterPopStamp: with the host's PopStamp, each pop takes the host's stamp under the writer's
+// lock, and the batch's report carries it, a failed report as a written one; without it a report
+// carries 0.
+func TestWriterPopStamp(t *testing.T) {
+	const g = GroupID("g")
+	stamp := uint64(100)
+	r := newWriterRig(t, wideRoom, WriterConfig{PopStamp: func() uint64 { stamp++; return stamp }})
+	e, q := r.end(1, NewQueue(4, nil))
+	last := func() Report { return r.reports[len(r.reports)-1] }
+	for k, want := range []uint64{101, 102} {
+		r.w.Enqueue(e, Entry{ID: EntryID(k + 1), Items: []EntryItem{{ID: ItemID(k + 1), Msg: Graft{}}}})
+		if _, ok := r.poll(q); !ok {
+			t.Fatalf("pop %d: nothing popped", k+1)
+		}
+		if rep := last(); rep.Kind != ReportWritten || rep.PopStamp != want || rep.PopOrder != uint64(k+1) {
+			t.Errorf("pop %d's report: kind %v, stamp %d, order %d; want written, %d, %d", k+1, rep.Kind, rep.PopStamp,
+				rep.PopOrder, want, k+1)
+		}
+	}
+	// A probe settled before Finalize: taken out, its batch reported failed, with its pop's stamp.
+	probe := askOf(3, g, 3)
+	probe.Ask.Ask.Flags.Probe = true
+	r.w.Enqueue(e, Entry{ID: 3, Items: []EntryItem{probe}})
+	b, ok, err := r.w.Poll(q)
+	if !ok || err != nil {
+		t.Fatal("the probe's pop")
+	}
+	r.w.settleProbe(e, g, 3)
+	r.w.Finalize(q, b)
+	if rep := last(); rep.Kind != ReportFailed || rep.PopStamp != 103 {
+		t.Errorf("the dropped probe's report: kind %v, stamp %d; want failed, 103", rep.Kind, rep.PopStamp)
+	}
+
+	r = newWriterRig(t, wideRoom, WriterConfig{})
+	e, q = r.end(1, NewQueue(4, nil))
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{{ID: 1, Msg: Graft{}}}})
+	r.poll(q)
+	if rep := last(); rep.PopStamp != 0 {
+		t.Errorf("without PopStamp: stamp %d, want 0", rep.PopStamp)
+	}
+}
+
+// TestWriterDropStockAsksOwed: an owed answer or relation the queue refused keeps its binding part
+// for its replay; DropStockAsks strips the id's asks from it too, keeping the item and its id.
+func TestWriterDropStockAsksOwed(t *testing.T) {
+	const g = GroupID("g")
+	strip := func(w any) (any, int) {
+		ids, _ := w.(stockWire)
+		rest := slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return id == "m" })
+		if len(rest) == len(ids) {
+			return w, 0
+		}
+		if len(rest) == 0 {
+			return nil, len(ids)
+		}
+		return rest, len(ids) - len(rest)
+	}
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	e, _ := r.end(1, NewQueue(4, nil))
+	we := r.w.ends[e]
+	ans := answer(1, g, 0)
+	ans.Wire = stockWire{"m", "o"}
+	we.mu.Lock()
+	we.owedAnswers = []EntryItem{ans}
+	we.owedRelations = []EntryItem{{ID: 2, Msg: Graft{}, Wire: stockWire{"m"}}}
+	we.mu.Unlock()
+	if n := r.w.DropStockAsks(e, "m", strip); n != 2 {
+		t.Errorf("asks taken: %d, want 2", n)
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	if len(we.owedAnswers) != 1 || we.owedAnswers[0].ID != 1 || we.owedAnswers[0].Msg == nil ||
+		fmt.Sprint(we.owedAnswers[0].Wire) != "[o]" {
+		t.Errorf("owed answers: %+v; want item 1, its chunk, wire [o]", we.owedAnswers)
+	}
+	if len(we.owedRelations) != 1 || we.owedRelations[0].ID != 2 || we.owedRelations[0].Msg == nil ||
+		we.owedRelations[0].Wire != nil {
+		t.Errorf("owed relations: %+v; want item 2, its graft, no wire", we.owedRelations)
+	}
+}
+
+// TestWriterDropWakes: a drop that takes something out of a queue wakes the writer, which may wait
+// for room the entry no longer needs; a drop that takes nothing doesn't. So do the node's own drops.
+func TestWriterDropWakes(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{})
+	e, _ := r.end(1, NewQueue(8, nil))
+	we := r.w.ends[e]
+	drain := func() {
+		select {
+		case <-we.wake:
+		default:
+		}
+	}
+	stock := EntryItem{ID: 1, Ask: &AskItem{Item: 1, Ask: WireAsk{WireID: "m", Stock: true}}}
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{stock, pushOf(2, g, 1)}})
+	drain()
+	r.w.DropStockAsks(e, "m", nil)
+	if len(we.wake) != 1 {
+		t.Error("a stock drop that took an ask left no wake")
+	}
+	drain()
+	r.w.DropStockAsks(e, "m", nil)
+	if len(we.wake) != 0 {
+		t.Error("a stock drop that took nothing left a wake")
+	}
+	r.w.Enqueue(e, Entry{ID: 2, Items: []EntryItem{askOf(3, g, 2), pushOf(4, g, 3)}})
+	drain()
+	r.w.dropQueuedAsks(g)
+	if len(we.wake) != 1 {
+		t.Error("the node's drop that took an ask left no wake")
 	}
 }

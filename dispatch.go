@@ -72,12 +72,16 @@ type AskLoss interface {
 // peer reaches its threshold without [c12], with FanIn and Need (the group's threshold). Counted,
 // when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed, OwedSent,
 // ExpiredDiscard) once per count; it is called on any goroutine, under the writer's locks, and must
-// only count.
+// only count. PopStamp, when set, is called at each pop under the writer's lock, and the batch's
+// report carries its value (Report.PopStamp): a host that numbers its asks on the same counter
+// before it queues them tells an ask the batch carried, numbered lower, from one queued after the
+// pop; it must only take the next number from its counter.
 type WriterConfig struct {
 	Cancel, Rarest, Project bool
 	FanIn                   int
 	Need                    func(GroupID) int
 	Counted                 func(Counter)
+	PopStamp                func() uint64
 }
 
 // NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
@@ -1077,6 +1081,7 @@ type Batch struct {
 	Entry    Entry
 	queue    QueueRef
 	pop      uint64
+	stamp    uint64
 	flights  []Flight
 	lost     []EntryItem
 	popped   []EntryItem
@@ -1128,6 +1133,7 @@ type Report struct {
 	At          time.Time
 	Queue       QueueRef
 	PopOrder    uint64
+	PopStamp    uint64    // the host's stamp of the batch's pop (WriterConfig.PopStamp); 0 without one
 	Entry       EntryID   // the batch written, or not
 	Entries     []EntryID // the entries evicted, or left in a retired queue
 	Evicted     []Entry
@@ -1476,13 +1482,19 @@ func (w *Writer) endList() []*writerEnd {
 
 // takeQueued takes the items that of names out of we's queue, under we's lock, and passes each to
 // taken when it is set. An entry left with no item leaves the queue; one left with some is replaced
-// by a copy, so an adapter's array is not edited. It returns the entries changed.
+// by a copy, so an adapter's array is not edited. A take wakes the writer, whose entry may now fit
+// the room it waited for, or be gone. It returns the entries changed.
 func takeQueued(we *writerEnd, of func(EntryItem) bool, taken func(EntryItem)) int {
 	q := we.q
 	if q == nil {
 		return 0
 	}
 	n := 0
+	defer func() {
+		if n > 0 {
+			we.signal()
+		}
+	}()
 	q.Lock()
 	defer q.Unlock()
 	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
@@ -1571,11 +1583,15 @@ func (w *Writer) dropTiedAsks(end End, g GroupID, i uint32) []endAsk {
 
 // DropStockAsks takes the asks of stock message id out of end's queue, unwritten, as the host drops
 // the offer they answered (seacast.md §4.2's bullet): each stock ask of id (an AskItem with Stock)
-// with its item, and, through strip, those the host's own parts carry (an item's Wire). strip
-// returns the part without id's asks and how many it took, nil when nothing else is left in it; nil
-// strip leaves the parts alone. An item left with nothing goes, and an entry left with no item. The
-// node's own asks stay, which the node drops itself, and so does a batch the writer has popped. It
-// returns how many asks it took.
+// with its item, and, through strip, those the host's own parts carry (an item's Wire), in the
+// queue and in the answers and relations owed for a replay. strip returns the part without id's
+// asks and how many it took, nil when nothing else is left in it; nil strip leaves the parts alone.
+// strip runs under the end's and the queue's locks: it must not call the writer, and it returns a
+// new part instead of changing one in place, which another queue may share. An item left with
+// nothing goes, and an entry left with no item; an owed answer or relation keeps its item. The
+// node's own asks stay, which the node drops itself, and so does a batch the writer has popped. A
+// drop that took any wakes the writer, whose entry may now fit the room it waited for. It returns
+// how many asks it took.
 func (w *Writer) DropStockAsks(end End, id string, strip func(wire any) (rest any, took int)) int {
 	w.mu.Lock()
 	we := w.ends[end]
@@ -1584,12 +1600,34 @@ func (w *Writer) DropStockAsks(end End, id string, strip func(wire any) (rest an
 		return 0
 	}
 	we.mu.Lock()
-	defer we.mu.Unlock()
+	n := dropStockAsks(we, id, strip)
+	we.mu.Unlock()
+	if n > 0 {
+		we.signal()
+	}
+	return n
+}
+
+// dropStockAsks is DropStockAsks at we, under we's lock.
+func dropStockAsks(we *writerEnd, id string, strip func(wire any) (rest any, took int)) int {
+	n := 0
+	if strip != nil {
+		for _, owed := range [2][]EntryItem{we.owedAnswers, we.owedRelations} {
+			for k := range owed {
+				if owed[k].Wire == nil {
+					continue
+				}
+				if rest, took := strip(owed[k].Wire); took > 0 {
+					owed[k].Wire = rest
+					n += took
+				}
+			}
+		}
+	}
 	q := we.q
 	if q == nil {
-		return 0
+		return n
 	}
-	n := 0
 	q.Lock()
 	defer q.Unlock()
 	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
@@ -1871,13 +1909,17 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 	}
 	w.popOrder++
 	pop := w.popOrder
+	var stamp uint64
+	if w.cfg.PopStamp != nil {
+		stamp = w.cfg.PopStamp()
+	}
 	w.mu.Unlock()
 	for _, it := range e.Items {
 		if h, ok := it.Msg.(Have); ok && h.Offer {
 			we.offeredTo.or(h.Group, h.Bits.Bytes(), nil)
 		}
 	}
-	return Batch{Entry: e, queue: we.ref, pop: pop, flights: flights, lost: lost, popped: popped}, true
+	return Batch{Entry: e, queue: we.ref, pop: pop, stamp: stamp, flights: flights, lost: lost, popped: popped}, true
 }
 
 // loseAsks is items without the asks l's loss takes, in order, the asks it took, and items as they
@@ -1909,7 +1951,7 @@ func (w *Writer) Finalize(q QueueRef, b Batch) (Batch, WriteMode) {
 	var dropped []EntryItem
 	b.Entry.Items, dropped = w.dropSettled(q, b.Entry.Items)
 	if len(dropped) > 0 { // not written: the node's record of them goes
-		w.post(q.End, Report{Kind: ReportFailed, At: w.now(), Queue: q, PopOrder: b.pop, Entry: b.Entry.ID,
+		w.post(q.End, Report{Kind: ReportFailed, At: w.now(), Queue: q, PopOrder: b.pop, PopStamp: b.stamp, Entry: b.Entry.ID,
 			Written: dropped})
 	}
 	if len(b.Entry.Items) == 0 {
@@ -1966,7 +2008,7 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	if !b.lostOnly {
 		w.room.Writing(q, false)
 	}
-	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, Entry: b.Entry.ID, Chunks: b.flights,
+	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, PopStamp: b.stamp, Entry: b.Entry.ID, Chunks: b.flights,
 		Written: b.Entry.Items, lost: b.lost, popped: b.popped}
 	if outcome != WriteOK {
 		r.Kind = ReportFailed
