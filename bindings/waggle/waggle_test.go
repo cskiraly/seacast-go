@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -120,7 +121,10 @@ type net struct {
 	rec   *seacasttest.Record
 }
 
-func newNet(t *testing.T, n int) *net {
+func newNet(t *testing.T, n int) *net { return newNetWith(t, n, nil) }
+
+// newNetWith is newNet with set changing node i's driver.Config first, if set is not nil.
+func newNetWith(t *testing.T, n int, set func(i int, c *driver.Config)) *net {
 	nt := &net{t: t, rec: &seacasttest.Record{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -153,9 +157,13 @@ func newNet(t *testing.T, n int) *net {
 			t.Fatal(err)
 		}
 		stops = append(stops, stop)
-		b, err := waggle.New(h, w, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
+		dc := driver.Config{Node: seacasttest.NodeConfig(),
 			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
-			Events:   nt.rec.Events(i)}})
+			Events:   nt.rec.Events(i)}
+		if set != nil {
+			set(i, &dc)
+		}
+		b, err := waggle.New(h, w, waggle.Config{Driver: dc})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,6 +197,7 @@ func (nt *net) await(g seacast.GroupID, d time.Duration) {
 	for end := time.Now().Add(d); time.Now().Before(end) && !nt.rec.AllCompleted(n, g); {
 		time.Sleep(20 * time.Millisecond)
 	}
+	time.Sleep(500 * time.Millisecond) // a second completion would come in this
 	for i := range n {
 		if k := nt.rec.Completed(i, g); k != 1 {
 			nt.t.Errorf("node %d completed group %x… %d times, want 1", i, g[:4], k)
@@ -262,15 +271,16 @@ func (nt *net) linked(when string, want ...int) {
 	}
 }
 
-// settle waits up to 5 s until each node has its count of linked peers, then a little more for the
-// links' JOINs and GRAFTs, which the node doesn't report.
+// settle waits up to 5 s until each node has its count of linked peers, then one heartbeat
+// (seacasttest.NodeConfig's 700 ms) and a little more for the links' JOINs and GRAFTs, which the
+// node doesn't report.
 func (nt *net) settle(want ...int) {
 	nt.t.Helper()
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !nt.hasLinked(want); {
 		time.Sleep(20 * time.Millisecond)
 	}
 	nt.linked("settled", want...)
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(time.Second)
 }
 
 func (nt *net) hasLinked(want []int) bool {
@@ -283,22 +293,29 @@ func (nt *net) hasLinked(want []int) bool {
 }
 
 // TestDoCallsPeers has a Do call Peers while the binding brings a link up: the node's goroutine is
-// busy in the Do when the link comes, and the Do still returns.
+// busy in the Do, which polls Peers until the link shows, so the link's LinkUp waits for the Do. The
+// Do sees the link and returns. A binding that holds what Peers takes across LinkUp hangs here, and
+// the test fails on its timeout.
 func TestDoCallsPeers(t *testing.T) {
 	nt := newNet(t, 2)
-	started, done := make(chan struct{}), make(chan int, 1)
+	started, done := make(chan struct{}), make(chan bool, 1)
 	go nt.bs[0].Driver().Do(func(*seacast.Node[peer.ID], time.Time) {
 		close(started)
-		time.Sleep(time.Second)
-		done <- len(nt.bs[0].Peers())
+		end := time.Now().Add(5 * time.Second)
+		for len(nt.bs[0].Peers()) == 0 && time.Now().Before(end) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		done <- len(nt.bs[0].Peers()) == 1
 	})
 	<-started
 	nt.connect(0, 1)
 	select {
-	case n := <-done:
-		t.Logf("the Do saw %d linked peers", n)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the Do did not return within 5 s")
+	case saw := <-done:
+		if !saw {
+			t.Fatal("the Do never saw the link")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the Do did not return within 10 s")
 	}
 	nt.settle(1, 1)
 }
@@ -367,5 +384,58 @@ func TestDecodeBounds(t *testing.T) {
 	}
 	if !errors.Is(waggle.ErrMismatch, wire.ErrViolation) {
 		t.Errorf("ErrMismatch is not a violation")
+	}
+	pieced := &pb.ObjectPieces{ObjectID: []byte{0x00}, PiecesMetadata: []byte{0x09}, Pieces: make([]byte, 100)}
+	if _, err := waggle.Decode(seacast.TypePayload, pieced); !errors.Is(err, wire.ErrUnknownKind) {
+		t.Errorf("an unknown kind with pieces: %v, want ErrUnknownKind", err)
+	}
+	split := &pb.ObjectPieces{ObjectID: []byte{0x00}, PiecesMetadata: append([]byte{0x09}, make([]byte, 100)...),
+		Pieces: make([]byte, wire.MaxFrameLen)}
+	if _, err := waggle.Decode(seacast.TypePayload, split); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("an unknown kind past MaxFrameLen across metadata and pieces: %v, want ErrViolation", err)
+	}
+}
+
+// TestEncodeFailureRelinks publishes at node 0 a group whose chunks the encoding refuses (a header
+// one byte too long), with a ChunkID that lets the node take them: node 0's batch fails, its link
+// to node 1 goes down and comes back, and a valid group published after it reaches node 1.
+func TestEncodeFailureRelinks(t *testing.T) {
+	nt := newNetWith(t, 2, func(i int, c *driver.Config) {
+		if i == 0 {
+			c.ChunkID = func(c seacast.Chunk) (string, error) {
+				return fmt.Sprintf("%x/%d/%d", []byte(c.Group), c.Index, len(c.Header)), nil
+			}
+		}
+	})
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+
+	bad := seacasttest.Payload(2, chunks)
+	for i := range bad {
+		bad[i].Header = make([]byte, wire.DescriptorLen+1)
+	}
+	if _, _, err := waggle.Encode(bad[0]); err == nil {
+		t.Fatal("the bad chunk encodes")
+	}
+	res, err := nt.bs[0].Driver().Publish(seacast.PublishInput{Shards: bad})
+	if err != nil || res.Refused {
+		t.Fatalf("publish of the bad group: %+v, %v", res, err)
+	}
+	down := false
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !down; {
+		down = len(nt.bs[0].Peers()) == 0
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !down {
+		t.Fatal("node 0's link did not go down after its batch failed to encode")
+	}
+	nt.settle(1, 1)
+	g := nt.publish(0, 3)
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && nt.rec.Completed(1, g) == 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if k := nt.rec.Completed(1, g); k != 1 {
+		t.Errorf("node 1 completed the valid group %d times, want 1", k)
 	}
 }

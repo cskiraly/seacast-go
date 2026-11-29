@@ -20,10 +20,13 @@
 // What go-waggle's API leaves out limits the binding, which is experimental:
 //   - It runs the payload type alone. §3 brings a link up per type, each with its own JOIN, and the
 //     node sends one JOIN per link; New refuses other types until the node joins per type.
-//   - Waggle reports a message written by peer and topic, not by message, and queues by peer, not
-//     by stream. WriteTimeout is therefore longer than go-waggle's own write deadline (10 s), so a
-//     batch that timed out has no write left that could report later; a batch that Send was queuing
-//     when its link went down may still reach a newer stream of the peer.
+//   - Waggle reports a message written by peer and topic, with the context of the stream it went
+//     on, not by message, and queues by peer, not by stream. A report from a stream Waggle has
+//     replaced or stopped counts for no link, and a report from a new stream ends the link, whose
+//     messages on the old one are lost. WriteTimeout is longer than go-waggle's own write deadline
+//     (10 s), so a batch that timed out has no write left that could report later. A report that
+//     Waggle's sender is slow to deliver can still count for the next link on the same stream, and
+//     a batch that Send was queueing when its link went down may still reach a newer stream.
 //   - The binding cannot reset a peer's Waggle stream. A violation is reported and the message
 //     dropped, but the stream stays; and a link that failed a write comes back on the same stream,
 //     where the peer's node, which kept its side of the link, does not answer the new JOIN. Such a
@@ -172,8 +175,8 @@ func (b *Binding) Peers() []peer.ID {
 // Run is called once.
 func (b *Binding) Run(ctx context.Context) error {
 	for i, t := range b.cfg.Types {
-		topic, err := b.w.NewTopic(b.cfg.TopicName(t), b.cfg.SendQueue, func(_ context.Context, p peer.ID) {
-			b.written(i, p)
+		topic, err := b.w.NewTopic(b.cfg.TopicName(t), b.cfg.SendQueue, func(ctx context.Context, p peer.ID) {
+			b.written(i, ctx, p)
 		})
 		if err != nil {
 			for _, t := range b.topics {
@@ -262,7 +265,8 @@ func (b *Binding) subscribed(p peer.ID) bool {
 
 func (b *Binding) linkUp(p peer.ID) {
 	s := &sender{b: b, p: p, sent: make([]int, len(b.topics)), done: make([]int, len(b.topics)),
-		progress: make(chan struct{}, 1)}
+		streams: make([]context.Context, len(b.topics)), progress: make(chan struct{}, 1),
+		dead: make(chan struct{})}
 	b.lmu.Lock()
 	defer b.lmu.Unlock()
 	b.mu.Lock()
@@ -294,24 +298,30 @@ func (b *Binding) linkDown(p peer.ID, s *sender) {
 	b.d.LinkDown(p)
 }
 
-// failed drops s, p's outgoing side, after its batch wasn't written in time: the driver has taken
-// the link down. The link comes up again after RelinkDelay if p is still subscribed.
+// failed drops s, p's outgoing side, after a batch of it failed or its stream changed; its Send
+// fails from then on, so the driver takes the link down. The link comes up again after
+// RelinkDelay if p is still subscribed.
 func (b *Binding) failed(p peer.ID, s *sender) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	s.die()
 	if b.senders[p] == s {
 		delete(b.senders, p)
 		b.resting[p] = time.Now().Add(b.cfg.RelinkDelay)
 	}
 }
 
-// written is topic i's report that a message to p was written (go-waggle's onSendComplete).
-func (b *Binding) written(i int, p peer.ID) {
+// written is topic i's report that a message to p was written on the stream whose context is ctx
+// (go-waggle's onSendComplete). A stream Waggle has replaced or stopped has its context ended.
+func (b *Binding) written(i int, ctx context.Context, p peer.ID) {
+	if ctx.Err() != nil {
+		return
+	}
 	b.mu.Lock()
 	s := b.senders[p]
 	b.mu.Unlock()
 	if s != nil {
-		s.written(i)
+		s.written(i, ctx)
 	}
 }
 
@@ -343,12 +353,24 @@ type sender struct {
 	mu       sync.Mutex
 	sent     []int
 	done     []int
-	progress chan struct{} // a message was written
+	streams  []context.Context // per topic, the stream the link's first written message went on
+	progress chan struct{}     // a message was written
+	dead     chan struct{}     // closed once the sender failed
+	died     bool
 }
 
-// written counts one of topic i's messages written, never more than were queued.
-func (s *sender) written(i int) {
+// written counts one of topic i's messages written on the stream whose context is ctx, never more
+// than were queued. A message written on another stream than the link's first ends the link.
+func (s *sender) written(i int, ctx context.Context) {
 	s.mu.Lock()
+	switch {
+	case s.streams[i] == nil:
+		s.streams[i] = ctx
+	case s.streams[i] != ctx:
+		s.mu.Unlock()
+		s.b.failed(s.p, s)
+		return
+	}
 	if s.done[i] < s.sent[i] {
 		s.done[i]++
 	}
@@ -356,6 +378,16 @@ func (s *sender) written(i int) {
 	select {
 	case s.progress <- struct{}{}:
 	default:
+	}
+}
+
+// die makes s's Send fail from now on. b.mu is held.
+func (s *sender) die() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.died {
+		s.died = true
+		close(s.dead)
 	}
 }
 
@@ -369,11 +401,22 @@ func (s *sender) queued(i int) int {
 var (
 	errTimeout = errors.New("waggle: messages not written in time")
 	errNoTopic = errors.New("waggle: a message of a type the binding has no topic for")
+	errFailed  = errors.New("waggle: the link failed")
 )
 
 // Send queues msgs, each as one ObjectPieces on its type's topic, and returns once Waggle has
-// written them all (driver.Sender). A topic's queue to the peer holds at most SendQueue messages.
+// written them all (driver.Sender). A topic's queue to the peer holds at most SendQueue messages. A
+// batch that fails while the link is up fails the sender, so the link comes up again after
+// RelinkDelay.
 func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
+	err := s.send(ctx, msgs)
+	if err != nil && ctx.Err() == nil {
+		s.b.failed(s.p, s)
+	}
+	return err
+}
+
+func (s *sender) send(ctx context.Context, msgs []wire.Message) error {
 	for _, m := range msgs {
 		op, t, err := Encode(m)
 		if err != nil {
@@ -388,6 +431,11 @@ func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
 		}
 		if err := ctx.Err(); err != nil {
 			return err // the link went down: Waggle would queue to the peer's next stream
+		}
+		select {
+		case <-s.dead:
+			return errFailed
+		default:
 		}
 		s.mu.Lock()
 		s.sent[i]++
@@ -414,8 +462,9 @@ func (s *sender) await(ctx context.Context, ok func() bool) error {
 			t.Reset(s.b.cfg.WriteTimeout)
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-s.dead:
+			return errFailed
 		case <-t.C:
-			s.b.failed(s.p, s)
 			return errTimeout
 		}
 	}
@@ -464,6 +513,9 @@ func Decode(t seacast.TypeID, op *pb.ObjectPieces) (wire.Message, error) {
 		return nil, wire.ErrViolation
 	}
 	k := wire.Kind(md[0])
+	if wire.MaxBody(k) == 0 {
+		return nil, wire.ErrUnknownKind // skipped whatever its shape, within the bound (§1.1)
+	}
 	var body []byte
 	switch k {
 	case wire.KindPayloadChunk, wire.KindCellChunk:
