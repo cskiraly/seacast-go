@@ -300,11 +300,6 @@ func (n *Node[P]) LinkUp(now time.Time, p P, _ ConnDirection, _ *OpenRequest) Li
 	return Link{end: e}
 }
 
-// joinLink sends the node's JOIN for the payload to p.
-func (n *Node[P]) joinLink(p P) {
-	n.rel.SendJoin(n.relEnv(), p, n.relEnv().OurJoin(TypePayload))
-}
-
 // AttachQueue gives end its storage: the writer takes entries for it from q, and what the node owes
 // the peer is queued, the answers of its kept probes among it.
 func (n *Node[P]) AttachQueue(now time.Time, end End, q Queue) QueueRef {
@@ -812,12 +807,6 @@ func (n *Node[P]) headerOpening(root [32]byte, g GroupID) bool {
 	return false
 }
 
-// upkeep is the relations' upkeep for the payload at a heartbeat (§4.1's maintain_relations).
-func (n *Node[P]) upkeep(now time.Time) {
-	n.now = now
-	n.rel.MaintainRelations(n.relEnv(), TypePayload)
-}
-
 // Written is the writer's report for end, on the node's goroutine: a written ask opens its promise
 // (with Retry), PROMISE after its write, and a written probe still unsettled starts its own
 // (probeWritten). An evicted ask opens none; its retry is armed already. A queue that evicted a
@@ -1258,16 +1247,6 @@ func (n *Node[P]) objectType(g GroupID) (ObjectType, bool) {
 	return n.reg.Type(g.Type())
 }
 
-// projector is c's type's project, if it has one.
-func (n *Node[P]) projector(c Chunk) (Projector, bool) {
-	t, ok := n.objectType(c.Group)
-	if !ok {
-		return nil, false
-	}
-	pr, ok := t.(Projector)
-	return pr, ok
-}
-
 // dutyFor is the node's duty on type t (duty_for).
 func (n *Node[P]) dutyFor(t TypeID) Duty {
 	if d, ok := n.cfg.Duties[t]; ok {
@@ -1276,7 +1255,6 @@ func (n *Node[P]) dutyFor(t TypeID) Duty {
 	return n.cfg.Duty
 }
 
-// indexCount is g's index count, 0 for a type the node doesn't run.
 // family is g's family: its type's Families, else 0.
 func (n *Node[P]) family(g GroupID) FamilyID {
 	if t, ok := n.objectType(g); ok {
@@ -1301,6 +1279,7 @@ func (n *Node[P]) invalid(g GroupID) bool {
 	return s != nil && s.State == Invalid
 }
 
+// indexCount is g's index count, 0 for a type the node doesn't run.
 func (n *Node[P]) indexCount(g GroupID) int {
 	if t, ok := n.objectType(g); ok {
 		return t.IndexCount(g)

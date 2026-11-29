@@ -207,7 +207,7 @@ func (t *Ties[P]) Release(env ReleaseEnv[P], root [32]byte, gate func(GroupID) b
 			delete(t.slot, tieKey[P]{root, p})
 		}
 	}
-	if byPeer != nil && len(byPeer) == 0 {
+	if len(byPeer) == 0 {
 		delete(t.tied, root)
 	}
 }

@@ -43,7 +43,8 @@ type Colour uint16
 // NodeID is the id derived interest is computed from (the ENR's node id).
 type NodeID [32]byte
 
-// Message is one of the seven messages below, and no other.
+// Message is one of the seven messages below, as a value, and no other. A pointer to one satisfies
+// the interface too, but is not a message: Encode refuses it, and the node's Frame skips it.
 type Message interface{ isMessage() }
 
 // Frame is one frame's messages, in order (§4's on_frame).

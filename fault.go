@@ -1,6 +1,6 @@
 package seacast
 
-// A Fault is one of seacast.md's penalise(p) points: what a peer did that counts against it.
+// Fault is one of seacast.md's penalise(p) points: what a peer did that counts against it.
 // Scoring is the client's (seacast.md §4.1; seacast-lite.md §8's penalise, "the client's peer
 // scoring, if it has one; a client may ignore it"), so the core names the fault and the binding
 // hands it to its score: on gossipsub, gossipsub's; on the libp2p stream binding and Waggle, which

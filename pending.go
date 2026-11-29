@@ -48,8 +48,10 @@ func (s *Pending[P]) Has(mid string) bool {
 	return ok
 }
 
-// Len is the number of copies kept, and Of the number kept from p: its reservations.
+// Len is the number of copies kept.
 func (s *Pending[P]) Len() int { return len(s.ids) }
+
+// Of is the number of copies kept from p: its reservations in use.
 func (s *Pending[P]) Of(p P) int {
 	return s.of[p]
 }
