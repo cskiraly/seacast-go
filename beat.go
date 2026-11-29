@@ -210,9 +210,14 @@ func (n *Node[P]) refreshHolding(g GroupID) {
 	}
 }
 
-// pushRecord is the record of what the node pushed p of g, its lifetime renewed (PushTTL).
+// pushRecord is note_push's record of what the node pushed p of g, before its caller sets the
+// index: the proof guard's clock started now when it holds no index, made or emptied by an unpush
+// (first_push), and its lifetime renewed (PushTTL).
 func (n *Node[P]) pushRecord(p P, g GroupID) *Push {
 	e, _ := n.pushed.Entry(p, g)
+	if e.Bits.Count() == 0 {
+		e.First = n.now
+	}
 	e.TTL = n.cfg.PushTTL
 	return e
 }

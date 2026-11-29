@@ -174,6 +174,106 @@ func TestPushTTL(t *testing.T) {
 	}
 }
 
+// guardDraws is the rig's draws with the proof guard on: GUARD_GRACE 200 ms after GuardPushes 2, at
+// the rig's time, and each demotion recorded.
+type guardDraws struct {
+	Draws[string]
+	r       *nodeRig
+	demoted *[]string
+}
+
+func (d guardDraws) PushChoice(g GroupID, i uint32) PushChoice[string] {
+	c := d.Draws.PushChoice(g, i)
+	c.Now, c.GuardGrace, c.GuardPushes = d.r.now, 200*time.Millisecond, 2
+	c.Demoted = func(p string) { *d.demoted = append(*d.demoted, p) }
+	return c
+}
+
+// TestGuardClockForward: the guard's clock starts at a peer's first push of the group (note_push's
+// first_push), so a peer pushed twice within GUARD_GRACE is not demoted, and is once GUARD_GRACE has
+// passed with nothing said of the group.
+func TestGuardClockForward(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, Config{Duty: DutyForward, RNode: 2}, func() Queue { return NewQueue(64, nil) }, "B", "C", "D", "E")
+	var demoted []string
+	r.n.draws = guardDraws{Draws: r.n.draws, r: r, demoted: &demoted}
+	t0 := r.now
+	for i := range uint32(6) {
+		r.frame("B", rigChunk(g, i))
+	}
+	records := 0
+	for _, p := range []string{"C", "D", "E"} {
+		if e := r.n.pushed.Of(p, g); e != nil {
+			records++
+			if !e.First.Equal(t0) {
+				t.Errorf("%s's push record starts its clock at %v, want t0 (%v)", p, e.First, t0)
+			}
+		}
+	}
+	if records == 0 || len(demoted) != 0 {
+		t.Fatalf("after the frames at t0: %d push records, demoted %q; want some, and none demoted", records, demoted)
+	}
+	r.now = t0.Add(300 * time.Millisecond)
+	r.frame("B", rigChunk(g, 6))
+	if len(demoted) == 0 {
+		t.Fatal("past GUARD_GRACE: nobody demoted")
+	}
+	seen := map[string]bool{}
+	for _, p := range demoted {
+		if seen[p] {
+			t.Errorf("%s demoted twice", p)
+		}
+		seen[p] = true
+		if e := r.n.pushed.Of(p, g); e == nil || e.Bits.Count() < 2 {
+			t.Errorf("%s demoted with push record %+v, want at least 2 indices", p, e)
+		}
+	}
+}
+
+// TestGuardClockRestart: a push record starts the guard's clock when it holds no index, made or
+// emptied (note_push's e.empty()), and keeps it while it holds one.
+func TestGuardClockRestart(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, Config{Duty: DutyForward}, func() Queue { return NewQueue(64, nil) }, "C")
+	t1 := r.now.Add(time.Second)
+	r.n.now = t1
+	e := r.n.pushRecord("C", g)
+	if !e.First.Equal(t1) {
+		t.Fatalf("a new record's clock %v, want t1 (%v)", e.First, t1)
+	}
+	e.Bits.Set(0)
+	r.n.now = t1.Add(time.Second)
+	if e = r.n.pushRecord("C", g); !e.First.Equal(t1) {
+		t.Fatalf("a record holding an index restarted its clock at %v, want t1 (%v)", e.First, t1)
+	}
+	e.Bits.Clear(0) // as the unpush clears it
+	t3 := t1.Add(2 * time.Second)
+	r.n.now = t3
+	if e = r.n.pushRecord("C", g); !e.First.Equal(t3) {
+		t.Fatalf("an emptied record's clock %v, want t3 (%v)", e.First, t3)
+	}
+}
+
+// TestGuardClockSource: the source's pushes start the guard's clock at the publish.
+func TestGuardClockSource(t *testing.T) {
+	g := rigGroup(1)
+	r := newNodeRig(t, Config{Duty: DutyForward, RNode: 2}, func() Queue { return NewQueue(64, nil) }, "B", "C")
+	t0 := r.now
+	r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0), rigChunk(g, 1)}})
+	records := 0
+	for _, p := range []string{"B", "C"} {
+		if e := r.n.pushed.Of(p, g); e != nil {
+			records++
+			if !e.First.Equal(t0) {
+				t.Errorf("%s's push record starts its clock at %v, want t0 (%v)", p, e.First, t0)
+			}
+		}
+	}
+	if records == 0 {
+		t.Fatal("the publish left no push record")
+	}
+}
+
 // forgetRoom is a byte room that records its Forget calls.
 type forgetRoom struct {
 	Room
