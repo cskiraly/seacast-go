@@ -31,3 +31,10 @@ jobs:
 
       - name: Test
         run: go test -count=1 ./...
+
+      # The bindings are modules of their own, which ./... leaves out.
+      - name: Vet and test the bindings
+        run: |
+          for m in bindings/stream bindings/waggle; do
+            (cd "$m" && go vet ./... && go test -count=1 ./...) || exit 1
+          done
