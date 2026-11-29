@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -368,61 +369,144 @@ func TestReopenWaits(t *testing.T) {
 	nt.noFaults()
 }
 
-// refusing is a host whose first NewStream waits until release is closed and then fails as a
-// refusal of the protocol; it opens every later stream as its host does.
-type refusing struct {
+// gated is a host whose first NewStream waits until release is closed, if release isn't nil. With
+// refuse that call fails as a refusal of the protocol, and with always every call does; the other
+// calls open streams as the host does.
+type gated struct {
 	host.Host
-	once    sync.Once
-	entered chan struct{}
-	release chan struct{}
+	refuse, always   bool
+	calls            atomic.Int32
+	entered, release chan struct{}
 }
 
-func (h *refusing) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
-	first := false
-	h.once.Do(func() { first = true })
-	if !first {
-		return h.Host.NewStream(ctx, p, pids...)
-	}
-	close(h.entered)
-	select {
-	case <-h.release:
-	case <-ctx.Done():
-	}
-	return nil, msmux.ErrNotSupported[protocol.ID]{Protos: pids}
-}
-
-// TestRefusedOpenRetried holds node 0's first open to node 1 while node 1's link comes up and its
-// stream reaches node 0, then has the open fail as a refusal of the protocol. Node 1 has shown it
-// speaks the protocol, so node 0 opens again after RelinkDelay and both links come up.
-func TestRefusedOpenRetried(t *testing.T) {
-	r := &refusing{entered: make(chan struct{}), release: make(chan struct{})}
-	nt := newNetWith(t, 2, func(i int, h host.Host, c *stream.Config) host.Host {
-		c.RelinkDelay = 500 * time.Millisecond
-		if i == 0 {
-			r.Host = h
-			return r
+func (h *gated) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
+	n := h.calls.Add(1)
+	if n == 1 && h.release != nil {
+		close(h.entered)
+		select {
+		case <-h.release:
+		case <-ctx.Done():
 		}
-		return h
-	})
-	nt.connect(0, 1)
+	}
+	if h.always || (n == 1 && h.refuse) {
+		return nil, msmux.ErrNotSupported[protocol.ID]{Protos: pids}
+	}
+	return h.Host.NewStream(ctx, p, pids...)
+}
+
+// newGated makes a gated host whose first NewStream waits for release.
+func newGated(refuse bool) *gated {
+	return &gated{refuse: refuse, entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+// wait waits for the gated host's first NewStream to start.
+func (h *gated) wait(t *testing.T) {
+	t.Helper()
 	select {
-	case <-r.entered:
+	case <-h.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("node 0 opened no stream")
 	}
+}
+
+// at0 has node 0's binding run on g, with RelinkDelay d at both nodes.
+func at0(g *gated, d time.Duration) func(int, host.Host, *stream.Config) host.Host {
+	return func(i int, h host.Host, c *stream.Config) host.Host {
+		c.RelinkDelay = d
+		if i == 0 {
+			g.Host = h
+			return g
+		}
+		return h
+	}
+}
+
+// arrived waits until node 1's link is up and its stream has reached node 0's host, then a little
+// for node 0's handler to take it.
+func (nt *net) arrived() {
+	nt.t.Helper()
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
 		if _, in := nt.streams(0, 1, nil); in == 1 && len(nt.bs[1].Peers()) == 1 {
 			break
 		}
 	}
 	if _, in := nt.streams(0, 1, nil); in != 1 || len(nt.bs[1].Peers()) != 1 {
-		t.Fatalf("node 1's stream did not reach node 0: %d inbound, node 1 lists %d", in, len(nt.bs[1].Peers()))
+		nt.t.Fatalf("node 1's stream did not reach node 0: %d inbound, node 1 lists %d", in, len(nt.bs[1].Peers()))
 	}
-	time.Sleep(200 * time.Millisecond) // node 0's handler takes the stream
-	close(r.release)
+	time.Sleep(200 * time.Millisecond)
+}
+
+// TestRefusedOpenRetried holds node 0's first open to node 1 while node 1's link comes up and its
+// stream reaches node 0, then has the open fail as a refusal of the protocol. Node 1 has shown it
+// speaks the protocol, so node 0 opens again after RelinkDelay and both links come up.
+func TestRefusedOpenRetried(t *testing.T) {
+	g := newGated(true)
+	nt := newNetWith(t, 2, at0(g, 500*time.Millisecond))
+	nt.connect(0, 1)
+	g.wait(t)
+	nt.arrived()
+	close(g.release)
 	nt.settle(1, 1)
 	nt.await(nt.publish(0, 1), 10*time.Second)
 	nt.noFaults()
+}
+
+// TestRefusalRetriedOnce has node 0's host refuse every open while node 1's link stays up: node 0
+// tries again once for node 1's stream, not every RelinkDelay.
+func TestRefusalRetriedOnce(t *testing.T) {
+	g := &gated{always: true}
+	nt := newNetWith(t, 2, at0(g, 300*time.Millisecond))
+	nt.connect(0, 1)
+	time.Sleep(3 * time.Second)
+	if n := g.calls.Load(); n > 3 {
+		t.Errorf("node 0 opened %d streams in 3 s, want at most 3", n)
+	}
+	if len(nt.bs[1].Peers()) != 1 {
+		t.Errorf("node 1 lists %d peers, want 1", len(nt.bs[1].Peers()))
+	}
+}
+
+// TestCrossedOpenWaits holds node 0's first open while a second stream opened by hand on node 1's
+// host ends the link, then releases it: node 0 drops the stream it opened across the ending and
+// opens again only after RelinkDelay.
+func TestCrossedOpenWaits(t *testing.T) {
+	const delay = time.Second
+	g := newGated(false)
+	nt := newNetWith(t, 2, at0(g, delay))
+	nt.connect(0, 1)
+	g.wait(t)
+	nt.arrived()
+	extra := nt.openExtra(1, 0)
+	time.Sleep(delay + 500*time.Millisecond)
+	close(g.release)
+	time.Sleep(400 * time.Millisecond)
+	if out, _ := nt.streams(0, 1, extra); out != 0 {
+		t.Fatalf("node 0 has %d outbound streams to node 1 400 ms after the release, want none before RelinkDelay", out)
+	}
+	nt.oneEachWay(extra, 2*delay+5*time.Second)
+	time.Sleep(time.Second)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.noFaults()
+}
+
+// TestEndsForgottenAfterOpen holds node 0's first open while node 0's host closes its connection to
+// node 1: once the open fails, node 0's binding keeps no count of node 1's link endings.
+func TestEndsForgottenAfterOpen(t *testing.T) {
+	g := newGated(false)
+	nt := newNetWith(t, 2, at0(g, 300*time.Millisecond))
+	nt.connect(0, 1)
+	g.wait(t)
+	if err := nt.hosts[0].Network().ClosePeer(nt.hosts[1].ID()); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond) // the disconnect is handled while the open is held
+	close(g.release)
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end) && nt.bs[0].Ends() > 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if k := nt.bs[0].Ends(); k != 0 {
+		t.Errorf("node 0 counts endings of %d peers, want none", k)
+	}
 }
 
 // TestEndsForgotten closes node 0's connection to node 1 once their link is up: node 0's binding

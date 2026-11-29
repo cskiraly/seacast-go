@@ -168,9 +168,9 @@ func (b *Binding) spawn(f func()) {
 
 // connect opens the outbound stream to p and brings p's link up, unless p is linked or a stream to
 // it is being opened. It never dials: a peer the host is no longer connected to gets no link. A
-// stream opened across one of p's link endings is dropped and opened again. An opening that
-// failed is tried again after RelinkDelay while p stays connected, unless p refused the protocol
-// and has opened no stream of it since.
+// stream opened across one of p's link endings is dropped and opened again after RelinkDelay. An
+// opening that failed is tried again after RelinkDelay while p stays connected, unless p refused
+// the protocol, opened no new stream of it and had no link ending while the opening was pending.
 func (b *Binding) connect(p peer.ID) {
 	if p == b.h.ID() {
 		return
@@ -181,7 +181,7 @@ func (b *Binding) connect(p peer.ID) {
 		return
 	}
 	b.busy[p] = true
-	ends := b.ends[p]
+	ends, in := b.ends[p], b.ins[p]
 	b.mu.Unlock()
 
 	ctx, cancel := context.WithTimeout(network.WithNoDial(b.ctx, "seacast: a link on a connection"), b.cfg.OpenTimeout)
@@ -193,9 +193,14 @@ func (b *Binding) connect(p peer.ID) {
 	b.mu.Lock()
 	delete(b.busy, p)
 	connected := b.h.Network().Connectedness(p) == network.Connected
+	crossed := b.ends[p] != ends
+	if !connected {
+		delete(b.ends, p) // no opening to p is pending any more
+	}
 	switch {
 	case err != nil:
-		retry := connected && (b.ins[p] != nil || !errors.Is(err, msmux.ErrNotSupported[protocol.ID]{}))
+		reopened := b.ins[p] != nil && b.ins[p] != in
+		retry := connected && (reopened || crossed || !errors.Is(err, msmux.ErrNotSupported[protocol.ID]{}))
 		b.mu.Unlock()
 		if retry {
 			b.relinkLater(p)
@@ -205,10 +210,10 @@ func (b *Binding) connect(p peer.ID) {
 		b.mu.Unlock()
 		s.Reset()
 		return
-	case b.ends[p] != ends:
+	case crossed:
 		b.mu.Unlock()
 		s.Reset()
-		b.spawn(func() { b.connect(p) })
+		b.relinkLater(p)
 		return
 	}
 	o := &sender{b: b, p: p, s: s}
