@@ -153,9 +153,12 @@ func newNet(t *testing.T, n int) *net {
 			t.Fatal(err)
 		}
 		stops = append(stops, stop)
-		b := waggle.New(h, w, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
+		b, err := waggle.New(h, w, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
 			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
 			Events:   nt.rec.Events(i)}})
+		if err != nil {
+			t.Fatal(err)
+		}
 		nt.bs = append(nt.bs, b)
 		wg.Go(func() { b.Run(ctx) })
 	}
@@ -216,7 +219,12 @@ func TestBindingDelivers(t *testing.T) {
 			for _, l := range c.links {
 				nt.connect(l[0], l[1])
 			}
-			time.Sleep(2 * time.Second)
+			deg := make([]int, c.n)
+			for _, l := range c.links {
+				deg[l[0]]++
+				deg[l[1]]++
+			}
+			nt.settle(deg...)
 			nt.await(nt.publish(c.src, 1), 10*time.Second)
 			nt.noFaults()
 		})
@@ -229,7 +237,7 @@ func TestBindingRelinks(t *testing.T) {
 	nt := newNet(t, 3)
 	nt.connect(0, 1)
 	nt.connect(1, 2)
-	time.Sleep(2 * time.Second)
+	nt.settle(1, 2, 1)
 	nt.await(nt.publish(0, 1), 10*time.Second)
 	nt.linked("before the close", 1, 2, 1)
 
@@ -239,8 +247,7 @@ func TestBindingRelinks(t *testing.T) {
 	time.Sleep(time.Second)
 	nt.linked("after the close", 1, 1, 0)
 	nt.connect(2, 1)
-	time.Sleep(2 * time.Second)
-	nt.linked("after the redial", 1, 2, 1)
+	nt.settle(1, 2, 1)
 	nt.await(nt.publish(0, 2), 10*time.Second)
 	nt.noFaults()
 }
@@ -252,5 +259,113 @@ func (nt *net) linked(when string, want ...int) {
 		if n := len(nt.bs[i].Peers()); n != w {
 			nt.t.Errorf("%s: node %d has %d linked peers, want %d", when, i, n, w)
 		}
+	}
+}
+
+// settle waits up to 5 s until each node has its count of linked peers, then a little more for the
+// links' JOINs and GRAFTs, which the node doesn't report.
+func (nt *net) settle(want ...int) {
+	nt.t.Helper()
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !nt.hasLinked(want); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	nt.linked("settled", want...)
+	time.Sleep(300 * time.Millisecond)
+}
+
+func (nt *net) hasLinked(want []int) bool {
+	for i, w := range want {
+		if len(nt.bs[i].Peers()) != w {
+			return false
+		}
+	}
+	return true
+}
+
+// TestDoCallsPeers has a Do call Peers while the binding brings a link up: the node's goroutine is
+// busy in the Do when the link comes, and the Do still returns.
+func TestDoCallsPeers(t *testing.T) {
+	nt := newNet(t, 2)
+	started, done := make(chan struct{}), make(chan int, 1)
+	go nt.bs[0].Driver().Do(func(*seacast.Node[peer.ID], time.Time) {
+		close(started)
+		time.Sleep(time.Second)
+		done <- len(nt.bs[0].Peers())
+	})
+	<-started
+	nt.connect(0, 1)
+	select {
+	case n := <-done:
+		t.Logf("the Do saw %d linked peers", n)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the Do did not return within 5 s")
+	}
+	nt.settle(1, 1)
+}
+
+// twoTypes runs the payload and the column.
+type twoTypes struct{}
+
+func (twoTypes) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	return seacasttest.PayloadType{N: chunks}, t == seacast.TypePayload || t == seacast.TypeColumn
+}
+
+// TestNewRefuses checks that New refuses a type other than the payload, in Types or in the
+// Registry.
+func TestNewRefuses(t *testing.T) {
+	reg := seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}
+	for _, c := range []struct {
+		name  string
+		types []seacast.TypeID
+		reg   seacast.Registry
+		ok    bool
+	}{
+		{"the payload", nil, reg, true},
+		{"the payload, named", []seacast.TypeID{seacast.TypePayload}, reg, true},
+		{"the column", []seacast.TypeID{seacast.TypeColumn}, reg, false},
+		{"both", []seacast.TypeID{seacast.TypePayload, seacast.TypeColumn}, reg, false},
+		{"a Registry of both", nil, twoTypes{}, false},
+	} {
+		_, err := waggle.New(nil, nil, waggle.Config{Types: c.types,
+			Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: c.reg}})
+		if c.ok && err != nil || !c.ok && !errors.Is(err, waggle.ErrTypes) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+	}
+}
+
+// TestEncodeOwnsObjectID changes one encoded JOIN's objectID, and the next JOIN's is still 0x00.
+func TestEncodeOwnsObjectID(t *testing.T) {
+	j := wire.Join{ObjectType: seacast.TypePayload, ForkDigest: [4]byte{1, 2, 3, 4}, Duty: seacast.DutyForward, Colours: 1}
+	op, _, err := waggle.Encode(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.ObjectID[0] = 0x7f
+	op, _, err = waggle.Encode(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(op.GetObjectID(), []byte{0x00}) {
+		t.Errorf("the next JOIN's objectID is %x, want 00", op.GetObjectID())
+	}
+	if _, err := waggle.Decode(seacast.TypePayload, op); err != nil {
+		t.Errorf("the next JOIN: %v", err)
+	}
+}
+
+// TestDecodeBounds checks that a message longer than a frame is a violation whatever its kind, a
+// short one of an unknown kind is skipped, and that ErrMismatch is a violation.
+func TestDecodeBounds(t *testing.T) {
+	long := &pb.ObjectPieces{ObjectID: []byte{0x00}, PiecesMetadata: append([]byte{0x09}, make([]byte, wire.MaxFrameLen)...)}
+	if _, err := waggle.Decode(seacast.TypePayload, long); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("an unknown kind past MaxFrameLen: %v, want ErrViolation", err)
+	}
+	short := &pb.ObjectPieces{ObjectID: []byte{0x00}, PiecesMetadata: []byte{0x09, 0x01}}
+	if _, err := waggle.Decode(seacast.TypePayload, short); !errors.Is(err, wire.ErrUnknownKind) {
+		t.Errorf("a short unknown kind: %v, want ErrUnknownKind", err)
+	}
+	if !errors.Is(waggle.ErrMismatch, wire.ErrViolation) {
+		t.Errorf("ErrMismatch is not a violation")
 	}
 }

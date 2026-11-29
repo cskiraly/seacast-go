@@ -12,10 +12,22 @@
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
 // or for a chunk its kind byte alone; pieces is a chunk's compressed body. A message that breaks
-// these rules, or whose type is not its topic's, is dropped.
+// these rules, or whose type is not its topic's, is dropped, and Config.Violation is told.
 //
 // The binding has no mesh of its own: the node keeps its own relations, so the Node settings in its
 // driver.Config set Relations.
+//
+// What go-waggle's API leaves out limits the binding, which is experimental:
+//   - It runs the payload type alone. §3 brings a link up per type, each with its own JOIN, and the
+//     node sends one JOIN per link; New refuses other types until the node joins per type.
+//   - Waggle reports a message written by peer and topic, not by message, and queues by peer, not
+//     by stream. WriteTimeout is therefore longer than go-waggle's own write deadline (10 s), so a
+//     batch that timed out has no write left that could report later; a batch that Send was queuing
+//     when its link went down may still reach a newer stream of the peer.
+//   - The binding cannot reset a peer's Waggle stream. A violation is reported and the message
+//     dropped, but the stream stays; and a link that failed a write comes back on the same stream,
+//     where the peer's node, which kept its side of the link, does not answer the new JOIN. Such a
+//     link joins again once the peer's subscription or connection goes and comes back.
 package waggle
 
 import (
@@ -42,10 +54,14 @@ import (
 // The defaults a zero Config field takes.
 const (
 	DefaultSendQueue    = 16
-	DefaultWriteTimeout = 10 * time.Second
+	DefaultWriteTimeout = 15 * time.Second
 	DefaultPoll         = 100 * time.Millisecond
 	DefaultRelinkDelay  = time.Second
 )
+
+// MinWriteTimeout is the least WriteTimeout: go-waggle's write deadline for one message, 10 s, and
+// a second more. A smaller one is raised to it.
+const MinWriteTimeout = 11 * time.Second
 
 // Config is a binding's settings.
 type Config struct {
@@ -59,7 +75,7 @@ type Config struct {
 	// SendQueue is the messages in Waggle's queue to one peer on one topic. Zero: DefaultSendQueue.
 	SendQueue int
 	// WriteTimeout bounds the wait for a batch's messages to be written once queued: past it the
-	// link goes down. Zero: DefaultWriteTimeout.
+	// link goes down. Zero: DefaultWriteTimeout; at least MinWriteTimeout.
 	WriteTimeout time.Duration
 	// Poll is how often the binding looks for peers whose subscriptions came or went. Zero:
 	// DefaultPoll.
@@ -67,6 +83,10 @@ type Config struct {
 	// RelinkDelay is the wait, after a link failed while its peer stayed subscribed, before the link
 	// comes up again. Zero: DefaultRelinkDelay.
 	RelinkDelay time.Duration
+	// Violation, when set, is told of each message a peer sent that breaks §1 or §3 (an error that
+	// is wire.ErrViolation): for the application's peer scoring. It must not block or call the
+	// binding.
+	Violation func(p peer.ID, err error)
 }
 
 // DefaultTopicName is the topic of type t: "/seacast/2.0.0/type/" and t's number.
@@ -80,15 +100,34 @@ type Binding struct {
 	d      *driver.Driver[peer.ID]
 	topics []*gw.Topic // Run's; one per cfg.Types, in order
 
+	// lmu orders a peer's link changes, the driver's LinkUp and LinkDown, as the binding decides
+	// them; it is held across those calls. mu guards the maps and is never held across a driver
+	// call, so Peers and Waggle's callbacks never wait for the node.
+	lmu     sync.Mutex
 	mu      sync.Mutex
 	senders map[peer.ID]*sender   // each linked peer's outgoing side
 	resting map[peer.ID]time.Time // peers whose link failed, and when it may come up again
 }
 
-// New makes a binding of w, the Waggle on h. The node runs once Run is called.
-func New(h host.Host, w *gw.Waggle, cfg Config) *Binding {
+// ErrTypes is a Config whose types, or whose node's, are not the payload alone (see the package's
+// limits).
+var ErrTypes = errors.New("waggle: the binding runs the payload type alone")
+
+// New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
+// for a Config that runs a type other than the payload, in Types or in the driver's Registry.
+func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Types == nil {
 		cfg.Types = []seacast.TypeID{seacast.TypePayload}
+	}
+	if !slices.Equal(cfg.Types, []seacast.TypeID{seacast.TypePayload}) {
+		return nil, ErrTypes
+	}
+	if r := cfg.Driver.Registry; r != nil {
+		for t := range 256 {
+			if _, ok := r.Type(seacast.TypeID(t)); ok && seacast.TypeID(t) != seacast.TypePayload {
+				return nil, fmt.Errorf("%w: the Registry runs type %d", ErrTypes, t)
+			}
+		}
 	}
 	if cfg.TopicName == nil {
 		cfg.TopicName = DefaultTopicName
@@ -99,6 +138,7 @@ func New(h host.Host, w *gw.Waggle, cfg Config) *Binding {
 	if cfg.WriteTimeout == 0 {
 		cfg.WriteTimeout = DefaultWriteTimeout
 	}
+	cfg.WriteTimeout = max(cfg.WriteTimeout, MinWriteTimeout)
 	if cfg.Poll == 0 {
 		cfg.Poll = DefaultPoll
 	}
@@ -112,7 +152,7 @@ func New(h host.Host, w *gw.Waggle, cfg Config) *Binding {
 		d:       driver.New[peer.ID](cfg.Driver),
 		senders: map[peer.ID]*sender{},
 		resting: map[peer.ID]time.Time{},
-	}
+	}, nil
 }
 
 // Driver is the binding's driver, for what the application asks of the node: Publish, and Do for
@@ -127,7 +167,9 @@ func (b *Binding) Peers() []peer.ID {
 }
 
 // Run makes the binding's topics and subscribes to them, runs the node until ctx ends, and then
-// takes every link down, closes the topics and returns ctx's error. Run is called once.
+// takes every link down, closes the topics and returns ctx's error. If a topic can't be made, the
+// node stops at once, so the driver's calls return driver.ErrStopped, and Run returns the error.
+// Run is called once.
 func (b *Binding) Run(ctx context.Context) error {
 	for i, t := range b.cfg.Types {
 		topic, err := b.w.NewTopic(b.cfg.TopicName(t), b.cfg.SendQueue, func(_ context.Context, p peer.ID) {
@@ -137,6 +179,9 @@ func (b *Binding) Run(ctx context.Context) error {
 			for _, t := range b.topics {
 				t.Close()
 			}
+			stopped, stop := context.WithCancel(ctx)
+			stop()
+			b.d.Run(stopped)
 			return fmt.Errorf("waggle: topic for type %d: %w", t, err)
 		}
 		b.topics = append(b.topics, topic)
@@ -218,23 +263,35 @@ func (b *Binding) subscribed(p peer.ID) bool {
 func (b *Binding) linkUp(p peer.ID) {
 	s := &sender{b: b, p: p, sent: make([]int, len(b.topics)), done: make([]int, len(b.topics)),
 		progress: make(chan struct{}, 1)}
+	b.lmu.Lock()
+	defer b.lmu.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.senders[p] != nil {
+		b.mu.Unlock()
 		return
 	}
-	if b.d.LinkUp(p, s) == nil {
-		b.senders[p] = s
+	b.senders[p] = s // before LinkUp: the link's first writes report to s
+	b.mu.Unlock()
+	if b.d.LinkUp(p, s) != nil {
+		b.mu.Lock()
+		if b.senders[p] == s {
+			delete(b.senders, p)
+		}
+		b.mu.Unlock()
 	}
 }
 
 func (b *Binding) linkDown(p peer.ID, s *sender) {
+	b.lmu.Lock()
+	defer b.lmu.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.senders[p] == s {
-		delete(b.senders, p)
-		b.d.LinkDown(p)
+	if b.senders[p] != s {
+		b.mu.Unlock()
+		return
 	}
+	delete(b.senders, p)
+	b.mu.Unlock()
+	b.d.LinkDown(p)
 }
 
 // failed drops s, p's outgoing side, after its batch wasn't written in time: the driver has taken
@@ -267,6 +324,9 @@ func (b *Binding) read(i int, t *gw.Topic) {
 		}
 		m, err := Decode(b.cfg.Types[i], op)
 		if err != nil {
+			if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
+				b.cfg.Violation(p, err)
+			}
 			continue
 		}
 		if b.d.Receive(p, seacast.Frame{m}) != nil {
@@ -286,9 +346,12 @@ type sender struct {
 	progress chan struct{} // a message was written
 }
 
+// written counts one of topic i's messages written, never more than were queued.
 func (s *sender) written(i int) {
 	s.mu.Lock()
-	s.done[i]++
+	if s.done[i] < s.sent[i] {
+		s.done[i]++
+	}
 	s.mu.Unlock()
 	select {
 	case s.progress <- struct{}{}:
@@ -303,7 +366,10 @@ func (s *sender) queued(i int) int {
 	return s.sent[i] - s.done[i]
 }
 
-var errTimeout = errors.New("waggle: messages not written in time")
+var (
+	errTimeout = errors.New("waggle: messages not written in time")
+	errNoTopic = errors.New("waggle: a message of a type the binding has no topic for")
+)
 
 // Send queues msgs, each as one ObjectPieces on its type's topic, and returns once Waggle has
 // written them all (driver.Sender). A topic's queue to the peer holds at most SendQueue messages.
@@ -315,10 +381,13 @@ func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
 		}
 		i := slices.Index(s.b.cfg.Types, t)
 		if i < 0 {
-			continue // a type the binding has no topic for
+			return errNoTopic
 		}
 		if err := s.await(ctx, func() bool { return s.queued(i) < s.b.cfg.SendQueue }); err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err // the link went down: Waggle would queue to the peer's next stream
 		}
 		s.mu.Lock()
 		s.sent[i]++
@@ -353,8 +422,9 @@ func (s *sender) await(ctx context.Context, ok func() bool) error {
 	return nil
 }
 
-// noGroup is the objectID of JOIN, GRAFT and PRUNE, which name no group.
-var noGroup = []byte{0x00}
+// noGroup is the objectID of JOIN, GRAFT and PRUNE, which name no group: a new slice each time,
+// since the caller owns an ObjectPieces.
+func noGroup() []byte { return []byte{0x00} }
 
 // Encode is m as one ObjectPieces (§3), and the object type whose topic carries it.
 func Encode(m wire.Message) (*pb.ObjectPieces, seacast.TypeID, error) {
@@ -364,11 +434,11 @@ func Encode(m wire.Message) (*pb.ObjectPieces, seacast.TypeID, error) {
 	}
 	switch m := m.(type) {
 	case wire.Join:
-		return &pb.ObjectPieces{ObjectID: noGroup, PiecesMetadata: enc}, m.ObjectType, nil
+		return &pb.ObjectPieces{ObjectID: noGroup(), PiecesMetadata: enc}, m.ObjectType, nil
 	case wire.Graft:
-		return &pb.ObjectPieces{ObjectID: noGroup, PiecesMetadata: enc}, m.ObjectType, nil
+		return &pb.ObjectPieces{ObjectID: noGroup(), PiecesMetadata: enc}, m.ObjectType, nil
 	case wire.Prune:
-		return &pb.ObjectPieces{ObjectID: noGroup, PiecesMetadata: enc}, m.ObjectType, nil
+		return &pb.ObjectPieces{ObjectID: noGroup(), PiecesMetadata: enc}, m.ObjectType, nil
 	case wire.Have:
 		return &pb.ObjectPieces{ObjectID: []byte(m.Group), PiecesMetadata: enc}, m.Group.Type(), nil
 	case wire.Want:
@@ -380,15 +450,17 @@ func Encode(m wire.Message) (*pb.ObjectPieces, seacast.TypeID, error) {
 	return nil, 0, fmt.Errorf("waggle: no ObjectPieces for %T", m)
 }
 
-// ErrMismatch is an ObjectPieces whose objectID, or whose type, is not its message's.
-var ErrMismatch = errors.New("waggle: objectID or type not the message's")
+// ErrMismatch is an ObjectPieces whose objectID, or whose type, is not its message's. It is a
+// wire.ErrViolation.
+var ErrMismatch = fmt.Errorf("%w: waggle: objectID or type not the message's", wire.ErrViolation)
 
 // Decode is the message an ObjectPieces read on type t's topic carries (§3). It gives
-// wire.ErrUnknownKind for a kind this version doesn't define, and ErrMismatch where the objectID or
-// the type is not the message's.
+// wire.ErrUnknownKind for a kind this version doesn't define, ErrMismatch where the objectID or
+// the type is not the message's, and wire.ErrViolation for any other break of the rules, such as a
+// message longer than a frame of the stream binding may be (wire.MaxFrameLen), whatever its kind.
 func Decode(t seacast.TypeID, op *pb.ObjectPieces) (wire.Message, error) {
 	md := op.GetPiecesMetadata()
-	if len(md) == 0 {
+	if len(md) == 0 || len(md)+len(op.GetPieces()) > wire.MaxFrameLen {
 		return nil, wire.ErrViolation
 	}
 	k := wire.Kind(md[0])
@@ -413,11 +485,11 @@ func Decode(t seacast.TypeID, op *pb.ObjectPieces) (wire.Message, error) {
 	var mt seacast.TypeID
 	switch m := m.(type) {
 	case wire.Join:
-		id, mt = noGroup, m.ObjectType
+		id, mt = []byte{0x00}, m.ObjectType
 	case wire.Graft:
-		id, mt = noGroup, m.ObjectType
+		id, mt = []byte{0x00}, m.ObjectType
 	case wire.Prune:
-		id, mt = noGroup, m.ObjectType
+		id, mt = []byte{0x00}, m.ObjectType
 	case wire.Have:
 		id, mt = []byte(m.Group), m.Group.Type()
 	case wire.Want:

@@ -53,7 +53,7 @@ go get github.com/cskiraly/seacast-go/bindings/waggle
 | `wire` | The messages, their ids and their byte encoding (`seacast-bindings.md` §1), with the libp2p stream binding's frame (§2.2). `seacast` names the messages through aliases: a `seacast.Chunk` is a `wire.Chunk`. The payload's chunk and a cell's each have a file of their own. |
 | `driver` | Runs a node and its writer on goroutines, for a binding whose frames carry SEACAST's messages: the node's goroutine and timers, and a writer goroutine per link. A binding gives it links and the messages it reads. |
 | `bindings/stream` | The libp2p stream binding (§2): the protocol on a stream of its own, `/seacast/2.0.0`, on a libp2p host. A module of its own. |
-| `bindings/waggle` | The Waggle binding (§3): SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). A module of its own. |
+| `bindings/waggle` | The Waggle binding (§3): SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). A module of its own, experimental: it runs the payload type alone, and go-waggle's API limits its recovery from a failed write (see its package documentation). |
 
 The bindings are modules of their own so that go-libp2p's requirements enter the builds of only the importers that use
 one. The gossipsub binding (§4) lives in a fork of go-libp2p-pubsub, since it needs the router's own state.
