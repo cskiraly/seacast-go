@@ -23,6 +23,13 @@
 // of the disconnect keeps its old JOIN, and what Waggle read from a connection before it closed can
 // still follow the next connection's JOIN.
 //
+// While the node has no link to a peer, or the link's sender has failed, the binding keeps what the
+// peer sends (within driver.EarlyFrames and driver.EarlyPeers), and apart from it the peer's last
+// JOIN that the node would take, until it sees the peer disconnect. When a link comes up, the node
+// gets that JOIN first, then what was kept, in order. The peer's own link may have gone on, so that it sends no new JOIN, and
+// the JOIN that started the peer's new link may have reached the link the binding was taking down.
+// As with the gate, a peer that is connected again by the time the binding looks keeps its JOIN.
+//
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
 // or for a chunk its kind byte alone; pieces is a chunk's compressed body. A message that breaks
@@ -42,9 +49,7 @@
 //     Waggle's sender is slow to deliver can still count for the next link on the same stream, and
 //     a batch that Send was queueing when its link went down may still reach a newer stream.
 //   - The binding cannot reset a peer's Waggle stream. A violation is reported and the message
-//     dropped, but the stream stays; and a link that failed a write comes back on the same stream,
-//     where the peer's node, which kept its side of the link, does not answer the new JOIN. Such a
-//     link joins again once the peer's subscription or connection goes and comes back.
+//     dropped, but the stream stays, and a link that failed a write can come back on the same stream.
 package waggle
 
 import (
@@ -55,6 +60,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/host"
@@ -154,13 +160,24 @@ type Binding struct {
 
 	gate *gate // nil with SplitNone
 
-	// lmu orders a peer's link changes, the driver's LinkUp and LinkDown, as the binding decides
-	// them; it is held across those calls. mu guards the maps and is never held across a driver
-	// call, so Peers and Waggle's callbacks never wait for the node.
-	lmu     sync.Mutex
+	// The watch alone changes links. mu guards the maps and is never held across a driver call, so
+	// Peers and Waggle's callbacks never wait for the node.
 	mu      sync.Mutex
 	senders map[peer.ID]*sender   // each linked peer's outgoing side
 	resting map[peer.ID]time.Time // peers whose link failed, and when it may come up again
+
+	// jmu serializes what the driver gets from a peer, read or kept, with the binding's delivery
+	// state; it is held across those driver calls, and never taken under mu. linked is the sender
+	// of each peer whose messages go to the driver while the sender lives. joins is each peer's
+	// last JOIN the node would take, and early what else the peer sent meanwhile; a new link gets
+	// both, in that order.
+	jmu    sync.Mutex
+	linked map[peer.ID]*sender
+	joins  map[peer.ID]wire.Join
+	early  map[peer.ID][]wire.Message
+
+	// A test's view of each message the readers take, and of each one the driver gets.
+	onRead, onHand atomic.Pointer[func(peer.ID, wire.Message)]
 }
 
 // ErrTypes is a Config whose types, or whose node's, are not the payload alone (see the package's
@@ -230,6 +247,9 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		gate:       g,
 		senders:    map[peer.ID]*sender{},
 		resting:    map[peer.ID]time.Time{},
+		linked:     map[peer.ID]*sender{},
+		joins:      map[peer.ID]wire.Join{},
+		early:      map[peer.ID][]wire.Message{},
 	}, nil
 }
 
@@ -348,6 +368,7 @@ func (b *Binding) pruneGate(ctx context.Context, gone <-chan struct{}) {
 func (b *Binding) watch(ctx context.Context) {
 	tick := time.NewTicker(b.cfg.Poll)
 	defer tick.Stop()
+	due := map[peer.ID]bool{} // peers for drop
 	for {
 		select {
 		case <-ctx.Done():
@@ -370,10 +391,11 @@ func (b *Binding) watch(ctx context.Context) {
 			}
 		}
 		b.mu.Lock()
-		var gone []peer.ID
-		for p := range b.senders {
+		for p, s := range b.senders {
 			if b.h.Network().Connectedness(p) != network.Connected {
-				gone = append(gone, p)
+				delete(b.senders, p) // gone from Peers at once,
+				s.die()              // and what p sends is kept from now on
+				due[p] = true
 			}
 		}
 		for p, t := range b.resting {
@@ -382,14 +404,42 @@ func (b *Binding) watch(ctx context.Context) {
 			}
 		}
 		b.mu.Unlock()
-		for _, p := range gone {
-			b.mu.Lock()
-			s := b.senders[p]
-			b.mu.Unlock()
-			if s != nil {
-				b.linkDown(p, s)
+		// A delivery holds jmu while it waits for the node: the watch never waits for it, so that its
+		// next look at the peers comes on time.
+		if !b.jmu.TryLock() {
+			continue
+		}
+		for _, ps := range [][]peer.ID{slices.Collect(maps.Keys(b.linked)), slices.Collect(maps.Keys(b.joins)),
+			slices.Collect(maps.Keys(b.early))} {
+			for _, p := range ps {
+				if b.h.Network().Connectedness(p) != network.Connected {
+					due[p] = true
+				}
 			}
 		}
+		for p := range due {
+			b.drop(p)
+		}
+		clear(due)
+		b.jmu.Unlock()
+	}
+}
+
+// drop takes p's link down if its sender is no longer p's, and forgets what the binding keeps for p
+// if p is not connected. That look is under jmu, so that what p sent before it goes too. jmu is held.
+func (b *Binding) drop(p peer.ID) {
+	if s := b.linked[p]; s != nil {
+		b.mu.Lock()
+		retired := b.senders[p] != s
+		b.mu.Unlock()
+		if retired {
+			delete(b.linked, p)
+			b.d.LinkDown(p)
+		}
+	}
+	if b.h.Network().Connectedness(p) != network.Connected {
+		delete(b.joins, p)
+		delete(b.early, p)
 	}
 }
 
@@ -408,35 +458,99 @@ func (b *Binding) linkUp(p peer.ID) {
 		streams: make([]context.Context, len(b.topics)), progress: make(chan struct{}, 1),
 		dead: make(chan struct{})}
 	s.die = sync.OnceFunc(func() { close(s.dead) })
-	b.lmu.Lock()
-	defer b.lmu.Unlock()
 	b.mu.Lock()
 	if b.senders[p] != nil {
 		b.mu.Unlock()
 		return
 	}
-	b.senders[p] = s // before LinkUp: the link's first writes report to s
+	b.senders[p] = s // before LinkUp, so the link's first writes report to s; before jmu, for Peers
 	b.mu.Unlock()
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
 	if b.d.LinkUp(p, s) != nil {
 		b.mu.Lock()
 		if b.senders[p] == s {
 			delete(b.senders, p)
 		}
 		b.mu.Unlock()
+		return
+	}
+	b.linked[p] = s
+	kept := b.early[p]
+	delete(b.early, p)
+	if j, ok := b.joins[p]; ok {
+		kept = append([]wire.Message{j}, kept...)
+	}
+	for _, m := range kept {
+		if b.hand(p, m) != nil {
+			return // the driver stopped
+		}
 	}
 }
 
 func (b *Binding) linkDown(p peer.ID, s *sender) {
-	b.lmu.Lock()
-	defer b.lmu.Unlock()
 	b.mu.Lock()
 	if b.senders[p] != s {
 		b.mu.Unlock()
 		return
 	}
-	delete(b.senders, p)
+	delete(b.senders, p) // before jmu, for Peers
 	b.mu.Unlock()
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	delete(b.linked, p)
 	b.d.LinkDown(p)
+}
+
+// unlink ends s's link in the binding's view, before the driver takes it down after a failed Send:
+// what p sends from then on is kept for p's next link.
+func (b *Binding) unlink(p peer.ID, s *sender) {
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	if b.linked[p] == s {
+		delete(b.linked, p)
+	}
+}
+
+// deliver hands the driver m, read from p, while p's linked sender lives, and otherwise keeps it for
+// p's next link. A JOIN the node would take is kept as p's last, and then not among the messages.
+func (b *Binding) deliver(p peer.ID, m wire.Message) error {
+	if f := b.onRead.Load(); f != nil {
+		(*f)(p, m)
+	}
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	j, join := m.(wire.Join)
+	join = join && b.takes(j)
+	if join {
+		b.joins[p] = j
+	}
+	if s := b.linked[p]; s != nil && s.alive() {
+		return b.hand(p, m)
+	}
+	if join {
+		return nil // the next link gets it first
+	}
+	kept, ok := b.early[p]
+	if (ok || len(b.early) < driver.EarlyPeers) && len(kept) < driver.EarlyFrames {
+		b.early[p] = append(kept, m)
+	}
+	return nil
+}
+
+// hand gives the driver m from p, a frame of its own (§3). jmu is held.
+func (b *Binding) hand(p peer.ID, m wire.Message) error {
+	if f := b.onHand.Load(); f != nil {
+		(*f)(p, m)
+	}
+	return b.d.Receive(p, seacast.Frame{m})
+}
+
+// takes reports whether the node would take j, as the node's Relations.OnJoin checks: the payload's
+// JOIN, with the node's colours and fork digest.
+func (b *Binding) takes(j wire.Join) bool {
+	n := b.cfg.Driver.Node
+	return j.ObjectType == seacast.TypePayload && j.Colours == n.RelationParams.M && j.ForkDigest == n.ForkDigest
 }
 
 // failed drops s, p's outgoing side, after a batch of it failed or its stream changed; its Send
@@ -466,7 +580,7 @@ func (b *Binding) written(i int, ctx context.Context, p peer.ID) {
 	}
 }
 
-// read hands the node each message read on topic i, a frame of its own (§3), through the gate.
+// read hands each message read on topic i, through the gate, to deliver.
 func (b *Binding) read(i int, t *gw.Topic) {
 	for {
 		p, op := t.ReceiveMessage()
@@ -480,7 +594,7 @@ func (b *Binding) read(i int, t *gw.Topic) {
 			}
 			continue
 		}
-		deliver := func(m wire.Message) error { return b.d.Receive(p, seacast.Frame{m}) }
+		deliver := func(m wire.Message) error { return b.deliver(p, m) }
 		if b.gate != nil {
 			err = b.gate.read(p, !b.controls[i], m, deliver)
 		} else {
@@ -533,6 +647,16 @@ func (s *sender) written(i int, ctx context.Context) {
 	}
 }
 
+// alive reports whether s has not failed.
+func (s *sender) alive() bool {
+	select {
+	case <-s.dead:
+		return false
+	default:
+		return true
+	}
+}
+
 // queued is topic i's messages queued and not yet written.
 func (s *sender) queued(i int) int {
 	s.mu.Lock()
@@ -554,6 +678,7 @@ func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
 	err := s.send(ctx, msgs)
 	if err != nil && ctx.Err() == nil {
 		s.b.failed(s.p, s)
+		s.b.unlink(s.p, s) // the driver takes the link down once Send returns
 	}
 	return err
 }

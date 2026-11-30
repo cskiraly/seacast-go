@@ -1,6 +1,8 @@
 package waggle
 
 import (
+	"slices"
+
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	"github.com/cskiraly/seacast-go/wire"
@@ -23,4 +25,44 @@ func HeldChunks(b *Binding, p peer.ID, g string) int {
 		}
 	}
 	return len(seen)
+}
+
+// OnRead has f called with each message b's readers take, from then on.
+func OnRead(b *Binding, f func(peer.ID, wire.Message)) { b.onRead.Store(&f) }
+
+// OnHand has f called with each message b hands its driver, from then on.
+func OnHand(b *Binding, f func(peer.ID, wire.Message)) { b.onHand.Store(&f) }
+
+// Deliver has b take m from p, as its readers do.
+func Deliver(b *Binding, p peer.ID, m wire.Message) error { return b.deliver(p, m) }
+
+// KeptJoin is the JOIN of p that b keeps for p's next link, if any.
+func KeptJoin(b *Binding, p peer.ID) (wire.Join, bool) {
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	j, ok := b.joins[p]
+	return j, ok
+}
+
+// Kept is what b keeps of p's messages while p has no link.
+func Kept(b *Binding, p peer.ID) []wire.Message {
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	return slices.Clone(b.early[p])
+}
+
+// LinkFailed has b take p's messages as for a link whose sender failed.
+func LinkFailed(b *Binding, p peer.ID) {
+	s := &sender{dead: make(chan struct{})}
+	close(s.dead)
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	b.linked[p] = s
+}
+
+// Linked reports whether, in b's view, b's driver has a link to p.
+func Linked(b *Binding, p peer.ID) bool {
+	b.jmu.Lock()
+	defer b.jmu.Unlock()
+	return b.linked[p] != nil
 }

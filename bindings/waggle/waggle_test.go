@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,16 +251,128 @@ func TestBindingRelinks(t *testing.T) {
 	nt.settle(1, 2, 1)
 	nt.await(nt.publish(0, 1), 10*time.Second)
 	nt.linked("before the close", 1, 2, 1)
+	nt.keptJoins("before the close", true)
 
 	if err := nt.hosts[2].Network().ClosePeer(nt.hosts[1].ID()); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(time.Second)
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !nt.hasLinked([]int{1, 1, 0}); {
+		time.Sleep(20 * time.Millisecond)
+	}
 	nt.linked("after the close", 1, 1, 0)
+	nt.keptJoins("after the close", false)
 	nt.connect(2, 1)
 	nt.settle(1, 2, 1)
 	nt.await(nt.publish(0, 2), 10*time.Second)
 	nt.noFaults()
+}
+
+// keptJoins checks, within 5 s, whether nodes 1 and 2 each keep the other's JOIN for a next link.
+func (nt *net) keptJoins(when string, want bool) {
+	nt.t.Helper()
+	pairs := [][2]int{{1, 2}, {2, 1}}
+	kept := func(c [2]int) bool { _, ok := waggle.KeptJoin(nt.bs[c[0]], nt.hosts[c[1]].ID()); return ok }
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if kept(pairs[0]) == want && kept(pairs[1]) == want {
+			break
+		}
+	}
+	for _, c := range pairs {
+		if got := kept(c); got != want {
+			nt.t.Errorf("%s: node %d keeps node %d's JOIN: %v, want %v", when, c[0], c[1], got, want)
+		}
+	}
+}
+
+// TestKeptWhileUnlinked: what a peer with no link, or with a failed sender, sends is kept in order,
+// within driver.EarlyFrames and driver.EarlyPeers. Its last JOIN that the node would take is kept
+// apart, past those bounds too, and not among the messages; a JOIN of another fork digest is not
+// kept as its last. The watch forgets both for a peer not connected.
+func TestKeptWhileUnlinked(t *testing.T) {
+	h, err := libp2p.New(libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	w := gw.NewWaggle()
+	w.Start()
+	defer w.Close()
+	node := seacasttest.NodeConfig()
+	b, err := waggle.New(h, w, waggle.Config{Poll: 10 * time.Millisecond, Driver: driver.Config{Node: node,
+		Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours := wire.Join{ObjectType: seacast.TypePayload, ForkDigest: node.ForkDigest, Colours: node.RelationParams.M}
+	other := ours
+	other.ForkDigest[0]++
+	chunk := func(i int) wire.Message { return wire.Chunk{Group: wire.GroupID("g"), Index: uint32(i)} }
+	deliver := func(p peer.ID, m wire.Message) { // b does not run yet: its driver takes nothing
+		errc := make(chan error, 1)
+		go func() { errc <- waggle.Deliver(b, p, m) }()
+		select {
+		case err := <-errc:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a message went to the driver, though its peer has no link")
+		}
+	}
+	for _, m := range []wire.Message{ours, chunk(0), other} {
+		deliver("a", m)
+	}
+	if j, ok := waggle.KeptJoin(b, "a"); !ok || !reflect.DeepEqual(j, ours) {
+		t.Errorf("a's kept JOIN is %v (%v), want %v: a JOIN of another fork digest is not kept", j, ok, ours)
+	}
+	if got, want := waggle.Kept(b, "a"), []wire.Message{chunk(0), other}; !reflect.DeepEqual(got, want) {
+		t.Errorf("kept of a: %v, want %v: the JOIN the node takes is kept apart", got, want)
+	}
+	for i := range driver.EarlyFrames {
+		deliver("a", chunk(1+i))
+	}
+	if n := len(waggle.Kept(b, "a")); n != driver.EarlyFrames {
+		t.Errorf("%d of a's messages kept, want %d", n, driver.EarlyFrames)
+	}
+	later := ours
+	later.Duty++
+	deliver("a", later)
+	if j, _ := waggle.KeptJoin(b, "a"); !reflect.DeepEqual(j, later) {
+		t.Errorf("a's kept JOIN is %v, want the later %v", j, later)
+	}
+	for _, m := range waggle.Kept(b, "a") {
+		if reflect.DeepEqual(m, ours) || reflect.DeepEqual(m, later) {
+			t.Errorf("a JOIN the node takes, %v, is among a's kept messages, where it would follow the later one", m)
+		}
+	}
+	waggle.LinkFailed(b, "d")
+	deliver("d", chunk(0))
+	if got := waggle.Kept(b, "d"); !reflect.DeepEqual(got, []wire.Message{chunk(0)}) {
+		t.Errorf("kept of d, whose sender failed: %v, want its chunk", got)
+	}
+	for i := range driver.EarlyPeers {
+		deliver(peer.ID(fmt.Sprint("p", i)), chunk(0))
+	}
+	last := peer.ID(fmt.Sprint("p", driver.EarlyPeers-1))
+	deliver(last, ours)
+	if got := waggle.Kept(b, last); len(got) != 0 {
+		t.Errorf("the peer past EarlyPeers has %v kept, want nothing", got)
+	}
+	if _, ok := waggle.KeptJoin(b, last); !ok {
+		t.Error("the JOIN of the peer past EarlyPeers is not kept")
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); b.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	gone := func() bool { _, ok := waggle.KeptJoin(b, "a"); return !ok && len(waggle.Kept(b, "a")) == 0 }
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !gone(); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !gone() {
+		t.Error("the watch kept a's JOIN or messages, though a is not connected")
+	}
 }
 
 // linked checks each node's count of linked peers.
@@ -293,21 +407,39 @@ func (nt *net) hasLinked(want []int) bool {
 }
 
 // TestDoCallsPeers has a Do call Peers while the binding brings a link up: the node's goroutine is
-// busy in the Do, which polls Peers until the link shows, so the link's LinkUp waits for the Do. The
-// Do sees the link and returns. A binding that holds what Peers takes across LinkUp hangs here, and
-// the test fails on its timeout.
+// busy in the Do, which polls Peers until the link shows, so the link's LinkUp waits for the Do.
+// Meanwhile node 2, linked to node 0 before, publishes. Node 1 connects only once node 0's driver
+// is being handed a message of node 2's, a delivery that waits for the node's goroutine too, and
+// the watch has swept since. The Do sees the link and returns. A binding that holds what Peers takes across LinkUp, or
+// waits for a delivery before it looks at the peers, hangs here, and the test fails on its timeout.
 func TestDoCallsPeers(t *testing.T) {
-	nt := newNet(t, 2)
+	nt := newNet(t, 3)
+	nt.connect(0, 2)
+	nt.settle(1, 0, 1)
 	started, done := make(chan struct{}), make(chan bool, 1)
 	go nt.bs[0].Driver().Do(func(*seacast.Node[peer.ID], time.Time) {
 		close(started)
 		end := time.Now().Add(5 * time.Second)
-		for len(nt.bs[0].Peers()) == 0 && time.Now().Before(end) {
+		for len(nt.bs[0].Peers()) < 2 && time.Now().Before(end) {
 			time.Sleep(10 * time.Millisecond)
 		}
-		done <- len(nt.bs[0].Peers()) == 1
+		done <- len(nt.bs[0].Peers()) == 2
 	})
 	<-started
+	handed, id2 := make(chan struct{}), nt.hosts[2].ID()
+	var once sync.Once
+	waggle.OnHand(nt.bs[0], func(p peer.ID, _ wire.Message) {
+		if p == id2 {
+			once.Do(func() { close(handed) })
+		}
+	})
+	nt.publish(2, 1)
+	select {
+	case <-handed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("node 0's driver was handed nothing of node 2's during the Do")
+	}
+	time.Sleep(3 * waggle.DefaultPoll)
 	nt.connect(0, 1)
 	select {
 	case saw := <-done:
@@ -317,7 +449,7 @@ func TestDoCallsPeers(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the Do did not return within 10 s")
 	}
-	nt.settle(1, 1)
+	nt.settle(2, 1, 1)
 }
 
 // twoTypes runs the payload and the column.
@@ -399,8 +531,9 @@ func TestDecodeBounds(t *testing.T) {
 // TestEncodeFailureRelinks publishes at node 0 a group whose chunks the encoding refuses (a header
 // one byte too long), with a ChunkID that lets the node take them: node 0's batch fails, its link
 // to node 1 goes down and comes back, and a valid group published after it at either node reaches
-// the other. With a control topic, node 0 keeps node 1's JOIN through the relink: node 1 kept its
-// side of the link and sends no new one.
+// the other. Node 1 kept its side of the link and sends no new JOIN. A group node 1 publishes while
+// node 0 has no link reaches node 0 too. On the new link node 0's driver gets node 1's last JOIN
+// first, then what node 1 sent meanwhile, and node 1 reads a GRAFT from node 0 again.
 func TestEncodeFailureRelinks(t *testing.T) {
 	for _, split := range []waggle.Split{waggle.SplitNone, waggle.SplitControl} {
 		t.Run(fmt.Sprint("split", split), func(t *testing.T) { encodeFailureRelinks(t, split) })
@@ -416,9 +549,46 @@ func encodeFailureRelinks(t *testing.T, split waggle.Split) {
 			}
 		}
 	})
+	// Node 1 counts node 0's JOINs and GRAFTs, and the GRAFTs after node 0's second JOIN, which
+	// share a topic with it. Node 0 counts node 1's JOINs, and notes the first message its driver
+	// gets from node 1 once the link is down.
+	id0, id1 := nt.hosts[0].ID(), nt.hosts[1].ID()
+	var joins0, grafts0, rejoinedGrafts0, joins1 atomic.Int32
+	waggle.OnRead(nt.bs[1], func(p peer.ID, m wire.Message) {
+		if p != id0 {
+			return
+		}
+		switch m.(type) {
+		case wire.Join:
+			joins0.Add(1)
+		case wire.Graft:
+			grafts0.Add(1)
+			if joins0.Load() > 1 {
+				rejoinedGrafts0.Add(1)
+			}
+		}
+	})
+	waggle.OnRead(nt.bs[0], func(p peer.ID, m wire.Message) {
+		if _, ok := m.(wire.Join); ok && p == id1 {
+			joins1.Add(1)
+		}
+	})
+	var unlinked atomic.Bool
+	first := make(chan wire.Message, 1)
+	waggle.OnHand(nt.bs[0], func(p peer.ID, m wire.Message) {
+		if p == id1 && unlinked.Load() {
+			select {
+			case first <- m:
+			default:
+			}
+		}
+	})
 	nt.connect(0, 1)
 	nt.settle(1, 1)
 	nt.await(nt.publish(0, 1), 10*time.Second)
+	if grafts0.Load() == 0 {
+		t.Fatal("node 1 read no GRAFT from node 0 on the first link")
+	}
 
 	bad := seacasttest.Payload(2, chunks)
 	for i := range bad {
@@ -433,13 +603,50 @@ func encodeFailureRelinks(t *testing.T, split waggle.Split) {
 	}
 	down := false
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !down; {
-		down = len(nt.bs[0].Peers()) == 0
+		down = !waggle.Linked(nt.bs[0], id1)
 		time.Sleep(5 * time.Millisecond)
 	}
 	if !down {
 		t.Fatal("node 0's link did not go down after its batch failed to encode")
 	}
+	unlinked.Store(true)
+	meanwhile := nt.publish(1, 9)
+	ofMeanwhile := func(m wire.Message) bool {
+		switch m := m.(type) {
+		case wire.Chunk:
+			return m.Group == meanwhile
+		case wire.Have:
+			return m.Group == meanwhile
+		}
+		return false
+	}
+	kept := false
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !kept && !waggle.Linked(nt.bs[0], id1); {
+		kept = slices.ContainsFunc(waggle.Kept(nt.bs[0], id1), ofMeanwhile)
+		time.Sleep(2 * time.Millisecond)
+	}
+	if !kept {
+		t.Error("node 0 kept nothing of the group node 1 published before the link came back")
+	}
 	nt.settle(1, 1)
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && rejoinedGrafts0.Load() == 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if rejoinedGrafts0.Load() == 0 {
+		t.Error("node 1 read no GRAFT from node 0 after node 0's second JOIN: node 0's node lacks node 1's JOIN")
+	}
+	if n := joins1.Load(); n != 1 {
+		t.Errorf("node 0 read %d JOINs from node 1, want 1: node 1 kept its link", n)
+	}
+	select {
+	case m := <-first:
+		if _, ok := m.(wire.Join); !ok {
+			t.Errorf("node 0's driver got a %T from node 1 first on the new link, want node 1's JOIN", m)
+		}
+	default:
+		t.Error("node 0's driver got nothing from node 1 on the new link")
+	}
+	nt.await(meanwhile, 10*time.Second)
 	for _, src := range []int{0, 1} {
 		g := nt.publish(src, byte(3+src))
 		for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && nt.rec.Completed(1-src, g) == 0; {

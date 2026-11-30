@@ -27,9 +27,8 @@ func newGate() *gate {
 // read hands deliver m, which p sent on the type's topic (onTopic) or on its control topic, or holds
 // it. A JOIN is never held, and p's held messages follow it, in the order read. A message held
 // beyond driver.EarlyFrames-1 for p, or for a peer beyond driver.EarlyPeers, is dropped, so that the
-// JOIN and the held messages fit in what the driver keeps for a link not yet up, unless messages read
-// on the control topic before the JOIN take some of it. read stops at deliver's first error and
-// returns it.
+// held messages fit in what the binding keeps for a link not yet up, unless messages read on the
+// control topic before the JOIN take some of it. read stops at deliver's first error and returns it.
 func (g *gate) read(p peer.ID, onTopic bool, m wire.Message, deliver func(wire.Message) error) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
