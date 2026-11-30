@@ -67,8 +67,11 @@ type silverPeer struct {
 	frames   []silverFrame
 	released bool                      // control-topic messages go out (holdControl)
 	kept     []keptFrame               // the control-topic messages held back, in order
-	wrote    map[string]map[uint32]int // the chunks it wrote on its chunk topic, by group and index
+	wrote    map[string]map[uint32]int // the chunks it began to write on its chunk topic, by group and index
+	cut      map[string]bool           // groups whose chunks it should no longer write (cutoff)
+	late     map[string]int            // the chunks of a cut group it began to write all the same
 	readers  int                       // its readers of our node's streams still running
+	cleanups int                       // the disconnects it has cleaned up after
 }
 
 // keptFrame is a control-topic message the stand-in holds back (holdControl).
@@ -86,7 +89,7 @@ func newSilverPeer(t *testing.T, ctx context.Context, rec *seacasttest.Record, c
 	t.Cleanup(func() { h.Close() })
 	sp := &silverPeer{t: t, h: h, chunkTopic: chunkTopic, controlTopic: controlTopic, reads: map[string]bool{},
 		released: true, out: map[string]network.Stream{}, in: map[string]network.Stream{},
-		wrote: map[string]map[uint32]int{}}
+		wrote: map[string]map[uint32]int{}, cut: map[string]bool{}, late: map[string]int{}}
 	for _, r := range reads {
 		sp.reads[r] = true
 	}
@@ -105,6 +108,7 @@ func newSilverPeer(t *testing.T, ctx context.Context, rec *seacasttest.Record, c
 			clear(sp.out) // its streams, and what it queued for them, went with the connection
 			clear(sp.in)
 			sp.kept = nil
+			sp.cleanups++
 			sp.mu.Unlock()
 		}
 	}})
@@ -129,6 +133,16 @@ func (s silverSender) Send(ctx context.Context, msgs []wire.Message) error {
 			}
 			continue
 		}
+		s.sp.mu.Lock()
+		g := string(c.Group)
+		if s.sp.wrote[g] == nil {
+			s.sp.wrote[g] = map[uint32]int{}
+		}
+		s.sp.wrote[g][c.Index]++
+		if s.sp.cut[g] {
+			s.sp.late[g]++
+		}
+		s.sp.mu.Unlock()
 		st, err := s.sp.stream(ctx, s.p, s.sp.chunkTopic)
 		if err != nil {
 			return err
@@ -136,12 +150,6 @@ func (s silverSender) Send(ctx context.Context, msgs []wire.Message) error {
 		if err := writeFrame(st, op); err != nil {
 			return err
 		}
-		s.sp.mu.Lock()
-		if s.sp.wrote[string(c.Group)] == nil {
-			s.sp.wrote[string(c.Group)] = map[uint32]int{}
-		}
-		s.sp.wrote[string(c.Group)][c.Index]++
-		s.sp.mu.Unlock()
 	}
 	return nil
 }
@@ -212,20 +220,30 @@ func (sp *silverPeer) stream(ctx context.Context, p peer.ID, topic string) (netw
 	return st, nil
 }
 
-// chunksOf is the chunks of group g the stand-in wrote: how many indices, and how many writes.
-func (sp *silverPeer) chunksOf(g string) (indices, writes int) {
+// chunksOf is how many of group g's chunks the stand-in began to write.
+func (sp *silverPeer) chunksOf(g string) int {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	for _, n := range sp.wrote[g] {
-		indices, writes = indices+1, writes+n
-	}
-	return indices, writes
+	return len(sp.wrote[g])
 }
 
-func (sp *silverPeer) running() int {
+// cutoff marks group g's chunks as not to be written from now on; late counts those begun after it.
+func (sp *silverPeer) cutoff(g string) (late func() int) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.readers
+	sp.cut[g] = true
+	return func() int {
+		sp.mu.Lock()
+		defer sp.mu.Unlock()
+		return sp.late[g]
+	}
+}
+
+// state is the stand-in's readers still running and the disconnects it has cleaned up after.
+func (sp *silverPeer) state() (readers, cleanups int) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.readers, sp.cleanups
 }
 
 func (sp *silverPeer) handle(st network.Stream) {
@@ -515,8 +533,8 @@ func TestSilverLinkDown(t *testing.T) {
 }
 
 // heldGroup publishes a group from the stand-in, whose control topic is held. Our binding holds the
-// group's chunks, our node completes the group only after release, and once, from those chunks: the
-// stand-in writes none of them after release.
+// group's chunks, and our node completes the group only after release, once, from those chunks: the
+// stand-in begins to write none of them after release.
 func (sn *silverNet) heldGroup(seed byte, release func()) {
 	t := sn.t
 	t.Helper()
@@ -525,25 +543,17 @@ func (sn *silverNet) heldGroup(seed byte, release func()) {
 		t.Fatalf("publish from the stand-in: %+v, %v", res, err)
 	}
 	g := shards[0].Group
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if n, _ := sn.sp.chunksOf(string(g)); n == chunks {
-			break
-		}
-	}
-	if n, _ := sn.sp.chunksOf(string(g)); n != chunks {
-		t.Fatalf("the stand-in wrote %d of the group's %d chunks before its JOIN", n, chunks)
-	}
-	held := func() int { n, _ := waggle.Held(sn.b, sn.sp.h.ID()); return n }
+	held := func() int { return waggle.HeldChunks(sn.b, sn.sp.h.ID(), string(g)) }
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && held() < chunks; {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if n := held(); n < chunks {
-		t.Fatalf("our binding holds %d of the stand-in's messages, want its %d chunks", n, chunks)
+	if n, h := sn.sp.chunksOf(string(g)), held(); h < chunks {
+		t.Fatalf("our binding holds %d of the group's %d chunks, of %d the stand-in wrote", h, chunks, n)
 	}
 	if k := sn.rec.Completed(0, g); k != 0 {
 		t.Fatalf("our node completed the group %d times before the stand-in's JOIN", k)
 	}
-	_, before := sn.sp.chunksOf(string(g))
+	late := sn.sp.cutoff(string(g))
 	release()
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && sn.rec.Completed(0, g) == 0; {
 		time.Sleep(20 * time.Millisecond)
@@ -552,8 +562,8 @@ func (sn *silverNet) heldGroup(seed byte, release func()) {
 	if k := sn.rec.Completed(0, g); k != 1 {
 		t.Errorf("our node completed the group %d times after the JOIN, want 1", k)
 	}
-	if _, after := sn.sp.chunksOf(string(g)); after != before {
-		t.Errorf("the stand-in wrote %d more of the group's chunks after its JOIN, want none", after-before)
+	if n := late(); n != 0 {
+		t.Errorf("the stand-in began to write %d of the group's chunks after its JOIN, want none", n)
 	}
 	if f := sn.rec.Faults(); len(f) > 0 {
 		t.Errorf("faults: %v", f)
@@ -579,22 +589,32 @@ func TestSilverGateReconnect(t *testing.T) {
 	if err := sn.sp.h.Network().ClosePeer(sn.h.ID()); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && (len(sn.b.Peers()) != 0 || sn.sp.running() != 0); {
+	gone := func() bool { r, c := sn.sp.state(); return len(sn.b.Peers()) == 0 && r == 0 && c == 1 }
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !gone(); {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if n, r := len(sn.b.Peers()), sn.sp.running(); n != 0 || r != 0 {
-		t.Fatalf("after the connection closed: our node has %d links, the stand-in %d readers", n, r)
+	if r, c := sn.sp.state(); !gone() {
+		t.Fatalf("after the connection closed: our node has %d links, the stand-in %d readers and %d cleanups",
+			len(sn.b.Peers()), r, c)
 	}
 	release := sn.sp.holdControl(t.Context())
+	n0 := len(sn.sp.read())
 	if err := sn.sp.h.Connect(t.Context(), peer.AddrInfo{ID: sn.h.ID(), Addrs: sn.h.Addrs()}); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && len(sn.b.Peers()) != 1; {
+	joined := func() bool {
+		for _, f := range sn.sp.read()[n0:] {
+			if _, ok := f.msg.(wire.Join); ok {
+				return true
+			}
+		}
+		return false
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !joined(); {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(sn.b.Peers()) != 1 {
-		t.Fatal("our node's link did not come back with the connection")
+	if !joined() {
+		t.Fatal("the stand-in read no JOIN from our node on the new connection")
 	}
-	time.Sleep(time.Second) // our node's JOIN to the stand-in
 	sn.heldGroup(3, release)
 }

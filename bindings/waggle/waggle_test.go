@@ -480,7 +480,7 @@ func TestGateNeedsRelations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, gated := waggle.Held(b, ""); gated != c.gated {
+		if gated := waggle.Gated(b); gated != c.gated {
 			t.Errorf("split %d, relations %v: gated %v, want %v", c.split, c.relations, gated, c.gated)
 		}
 	}

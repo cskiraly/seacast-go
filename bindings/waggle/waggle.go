@@ -16,10 +16,12 @@
 // node's JOIN, the first message on a new link, goes on the control topic, if there is one, and is
 // the first the peer reads there. A type's two topics are separate streams, so what a peer sends on
 // the type's topic is held until its JOIN has been read, where the node keeps its relations (within
-// driver.EarlyFrames and driver.EarlyPeers). It is held again once the peer's connection goes: a
-// link the binding takes down while the connection stays may come back without a new JOIN from the
-// peer (below). What Waggle had read from a connection before it closed can still follow the next
-// connection's JOIN, since Waggle reports a message by peer, not by connection.
+// driver.EarlyFrames and driver.EarlyPeers). It is held again once the peer's connection goes, not
+// when the binding takes a link down while the connection stays, since such a link may come back
+// without a new JOIN from the peer (below). libp2p reports a disconnect late, and Waggle reports a
+// message by peer, not by connection: a peer that is connected again by the time the binding hears
+// of the disconnect keeps its old JOIN, and what Waggle read from a connection before it closed can
+// still follow the next connection's JOIN.
 //
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
@@ -121,8 +123,9 @@ const (
 	SplitControl
 	// SplitUrgent puts the node's urgent lane on the control topic: JOINs and holdings (HAVEs without
 	// the offer flag, seacast.md §4.11). Every other message, an offer among them, goes on the type's
-	// topic with the chunks. It regroups the messages and writes them in the same order as the other
-	// splits: the driver writes one batch per link at a time.
+	// topic with the chunks. It only regroups the messages: the driver hands the binding one batch per
+	// link at a time and each is written before the next begins, so a holding still waits for the
+	// chunk being written.
 	SplitUrgent
 )
 
@@ -299,14 +302,19 @@ func (b *Binding) Run(ctx context.Context) error {
 		}
 		b.topics = append(b.topics, topic)
 	}
+	var wg sync.WaitGroup
 	if b.gate != nil {
-		nb := &network.NotifyBundle{DisconnectedF: func(n network.Network, _ network.Conn) {
-			b.gate.prune(func(p peer.ID) bool { return n.Connectedness(p) == network.Connected })
+		gone := make(chan struct{}, 1)
+		nb := &network.NotifyBundle{DisconnectedF: func(network.Network, network.Conn) {
+			select {
+			case gone <- struct{}{}:
+			default: // a prune is due already
+			}
 		}}
 		b.h.Network().Notify(nb)
 		defer b.h.Network().StopNotify(nb)
+		wg.Go(func() { b.pruneGate(ctx, gone) })
 	}
-	var wg sync.WaitGroup
 	for i, t := range b.topics {
 		t.Subscribe()
 		wg.Go(func() { b.read(i, t) })
@@ -318,6 +326,21 @@ func (b *Binding) Run(ctx context.Context) error {
 	}
 	wg.Wait()
 	return err
+}
+
+// pruneGate prunes the gate after each disconnect that gone reports. It runs apart from libp2p's
+// notifications, which it would hold up: a prune waits for the gate, and a reader holds the gate
+// while the driver takes a message.
+func (b *Binding) pruneGate(ctx context.Context, gone <-chan struct{}) {
+	connected := func(p peer.ID) bool { return b.h.Network().Connectedness(p) == network.Connected }
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-gone:
+			b.gate.prune(connected)
+		}
+	}
 }
 
 // watch brings a peer's link up once Waggle can send to the peer on every topic, and takes it down
