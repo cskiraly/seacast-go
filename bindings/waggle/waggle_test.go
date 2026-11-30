@@ -487,6 +487,7 @@ func TestNewRefuses(t *testing.T) {
 		{"both, the column attached", both, twoTypes{}, map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: nil}, true},
 		{"an attached type not run", nil, reg, map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: nil}, false},
 		{"no type", []seacast.TypeID{}, nil, nil, false},
+		{"both, without a Registry", both, nil, nil, false},
 		{"the column alone, with a Registry of it", []seacast.TypeID{seacast.TypeColumn}, columnOnly{}, nil, false},
 	} {
 		_, err := waggle.New(nil, nil, waggle.Config{Types: c.types, Attached: c.attached,
@@ -535,6 +536,33 @@ func TestNewRefuses(t *testing.T) {
 type noTypes struct{}
 
 func (noTypes) Type(seacast.TypeID) (seacast.ObjectType, bool) { return nil, false }
+
+// lateRegistry runs the payload once registered is set, as a Registry filled in after New.
+type lateRegistry struct{ registered *atomic.Bool }
+
+func (r lateRegistry) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	if t != seacast.TypePayload || !r.registered.Load() {
+		return nil, false
+	}
+	return seacasttest.PayloadType{N: chunks}, true
+}
+
+// TestPayloadRegisteredAfterNew: a node whose Registry runs no type at New, and the payload once the
+// node runs, takes a link and completes a group of the payload, as before the binding ran several
+// types.
+func TestPayloadRegisteredAfterNew(t *testing.T) {
+	var registered atomic.Bool
+	nt := newNetWith(t, 2, func(i int, c *waggle.Config) {
+		if i == 1 {
+			c.Driver.Registry = lateRegistry{&registered}
+		}
+	})
+	registered.Store(true)
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.noFaults()
+}
 
 // columnOnly runs the column alone.
 type columnOnly struct{}

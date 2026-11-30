@@ -190,8 +190,8 @@ type Binding struct {
 }
 
 // ErrTypes is a Config whose types the binding can't run: none, one other than the payload, several on
-// a node without relations, a type twice, an attached type not among them, or a Registry that runs a
-// type outside them (or, with several, lacks one of them).
+// a node without relations or without a Registry, a type twice, an attached type not among them, or a
+// Registry that runs a type outside them (or, with several, lacks one of them).
 var ErrTypes = errors.New("waggle: inconsistent types")
 
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
@@ -217,6 +217,8 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		return nil, fmt.Errorf("%w: type %d alone", ErrTypes, cfg.Types[0])
 	case several && !cfg.Driver.Node.Relations:
 		return nil, fmt.Errorf("%w: several types without relations", ErrTypes)
+	case several && cfg.Driver.Registry == nil:
+		return nil, fmt.Errorf("%w: several types without a Registry", ErrTypes)
 	case several && cfg.Split != SplitNone:
 		return nil, fmt.Errorf("%w: a control topic with several types", ErrSplit)
 	}
