@@ -1,17 +1,23 @@
 // Package waggle is SEACAST's Waggle binding (seacast-bindings.md §3): SEACAST's message encoding
-// carried in Waggle's ObjectPieces, a topic per object type, with every rule of the libp2p stream
-// binding.
+// carried in Waggle's ObjectPieces, on topics per object type.
 //
 // A [Binding] runs one node through package driver on a [gw.Waggle] that the application has set
 // up on its libp2p host (go-waggle's libp2p.ConfigureHost). For each object type it runs, it makes
-// two topics and subscribes to them: the type's chunks go on one, and the messages without pieces
-// (JOIN, GRAFT, PRUNE, HAVE, WANT) on the other, its control topic, so that they don't wait behind
-// chunks. With Config.SingleStream it makes one topic per type, as §3 has it. A peer's link comes
-// up once Waggle can send to the peer on every topic, and goes down when it no longer can or the
-// connection goes. When that is depends on the Waggle's stream direction: by default a peer's
-// subscription opens the stream Waggle sends on, and with WithOutboundSendStreams (an option
-// proposed to go-waggle) the node's own subscription does, when the peer connects. Either way the node's JOIN, the first
-// message on a new link, is the first the peer reads on the control topic.
+// the type's topic and, if Config.Split asks for one, its control topic, and subscribes to them.
+// Config.Split says which messages go on the control topic: by default there is none, as §3 has it
+// (SplitNone); with SplitControl every message but a chunk, as gattaca-com/pq-silver does; with
+// SplitUrgent the node's urgent lane, its JOINs and holdings. The two ends of a link must run the
+// same topics: SplitControl and SplitUrgent meet, SplitNone meets only itself.
+//
+// A peer's link comes up once Waggle can send to the peer on every topic, and goes down when it no
+// longer can or the connection goes. When that is depends on the Waggle's stream direction: by
+// default a peer's subscription opens the stream Waggle sends on, and with WithOutboundSendStreams
+// (an option proposed to go-waggle) the node's own subscription does, when the peer connects. The
+// node's JOIN, the first message on a new link, goes on the control topic, if there is one, and is
+// the first the peer reads there. A type's two topics are separate streams, so what a peer sends on
+// the type's topic is held until its JOIN has been read (within driver.EarlyFrames and
+// driver.EarlyPeers). It is held again once the peer's connection goes: a link the binding takes
+// down while the connection stays may come back without a new JOIN from the peer (below).
 //
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
@@ -74,16 +80,16 @@ const MinWriteTimeout = 11 * time.Second
 type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
-	// Types is the object types the node runs, a topic each. Nil: the payload alone.
+	// Types is the object types the node runs. Nil: the payload alone.
 	Types []seacast.TypeID
 	// TopicName is a type's topic, which carries its chunks. seacast-bindings.md §3 fixes a topic per
 	// type but not its name. Nil: DefaultTopicName.
 	TopicName func(seacast.TypeID) string
-	// ControlTopicName is a type's control topic, which carries its messages without pieces. Nil:
+	// ControlTopicName is a type's control topic, which carries the messages Split puts there. Nil:
 	// the type's TopicName and "/control".
 	ControlTopicName func(seacast.TypeID) string
-	// SingleStream puts all of a type's messages on its topic, as §3 has it, with no control topic.
-	SingleStream bool
+	// Split says which of a type's messages go on its control topic. Zero: SplitNone.
+	Split Split
 	// SendQueue is the messages in Waggle's queue to one peer on one topic. Zero: DefaultSendQueue.
 	SendQueue int
 	// WriteTimeout bounds the wait for a batch's messages to be written once queued: past it the
@@ -101,6 +107,25 @@ type Config struct {
 	Violation func(p peer.ID, err error)
 }
 
+// Split is how a type's messages are spread over its topics.
+type Split uint8
+
+const (
+	// SplitNone puts all of a type's messages on its topic, as seacast-bindings.md §3 has it, with no
+	// control topic.
+	SplitNone Split = iota
+	// SplitControl puts a type's chunks on its topic and every other message on its control topic,
+	// as gattaca-com/pq-silver does.
+	SplitControl
+	// SplitUrgent puts the node's urgent lane on the control topic: JOINs and holdings (HAVEs without
+	// the offer flag, seacast.md §4.11). Every other message, an offer among them, goes on the type's
+	// topic with the chunks.
+	SplitUrgent
+)
+
+// ErrSplit is a Config whose Split is none of the three.
+var ErrSplit = errors.New("waggle: unknown Split")
+
 // DefaultTopicName is the topic of type t: "/seacast/2.0.0/type/" and t's number.
 func DefaultTopicName(t seacast.TypeID) string { return fmt.Sprintf("/seacast/2.0.0/type/%d", t) }
 
@@ -115,10 +140,13 @@ type Binding struct {
 	d      *driver.Driver[peer.ID]
 	topics []*gw.Topic // Run's; topicTypes[i] is topic i's type
 
-	// topicTypes and topicNames list the topics in cfg.Types' order: per type its topic and then,
-	// unless cfg.SingleStream, its control topic.
+	// topicTypes, topicNames and controls list the topics in cfg.Types' order: per type its topic
+	// and then, unless cfg.Split is SplitNone, its control topic, the one controls marks.
 	topicTypes []seacast.TypeID
 	topicNames []string
+	controls   []bool
+
+	gate *gate // nil with SplitNone
 
 	// lmu orders a peer's link changes, the driver's LinkUp and LinkDown, as the binding decides
 	// them; it is held across those calls. mu guards the maps and is never held across a driver
@@ -136,6 +164,9 @@ var ErrTypes = errors.New("waggle: the binding runs the payload type alone")
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
 // for a Config that runs a type other than the payload, in Types or in the driver's Registry.
 func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
+	if cfg.Split > SplitUrgent {
+		return nil, ErrSplit
+	}
 	if cfg.Types == nil {
 		cfg.Types = []seacast.TypeID{seacast.TypePayload}
 	}
@@ -158,11 +189,16 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	}
 	var types []seacast.TypeID
 	var names []string
+	var controls []bool
 	for _, t := range cfg.Types {
-		types, names = append(types, t), append(names, cfg.TopicName(t))
-		if !cfg.SingleStream {
-			types, names = append(types, t), append(names, cfg.ControlTopicName(t))
+		types, names, controls = append(types, t), append(names, cfg.TopicName(t)), append(controls, false)
+		if cfg.Split != SplitNone {
+			types, names, controls = append(types, t), append(names, cfg.ControlTopicName(t)), append(controls, true)
 		}
+	}
+	var g *gate
+	if cfg.Split != SplitNone {
+		g = newGate()
 	}
 	if cfg.SendQueue == 0 {
 		cfg.SendQueue = DefaultSendQueue
@@ -184,6 +220,8 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		d:          driver.New[peer.ID](cfg.Driver),
 		topicTypes: types,
 		topicNames: names,
+		controls:   controls,
+		gate:       g,
 		senders:    map[peer.ID]*sender{},
 		resting:    map[peer.ID]time.Time{},
 	}, nil
@@ -195,12 +233,36 @@ func (b *Binding) topicOf(m wire.Message, t seacast.TypeID) int {
 		if tt != t {
 			continue
 		}
-		if _, chunk := m.(wire.Chunk); chunk || b.cfg.SingleStream {
-			return i
+		if b.onControl(m) {
+			return i + 1
 		}
-		return i + 1
+		return i
 	}
 	return -1
+}
+
+// onControl reports whether cfg.Split puts m on its type's control topic.
+func (b *Binding) onControl(m wire.Message) bool {
+	switch b.cfg.Split {
+	case SplitControl:
+		_, chunk := m.(wire.Chunk)
+		return !chunk
+	case SplitUrgent:
+		return urgent(m)
+	}
+	return false
+}
+
+// urgent reports whether the node puts m on its urgent lane (seacast.md §4.11): a JOIN, or a HAVE
+// without the offer flag.
+func urgent(m wire.Message) bool {
+	switch m := m.(type) {
+	case wire.Join:
+		return true
+	case wire.Have:
+		return !m.Offer
+	}
+	return false
 }
 
 // Driver is the binding's driver, for what the application asks of the node: Publish, and Do for
@@ -287,6 +349,9 @@ func (b *Binding) watch(ctx context.Context) {
 			}
 		}
 		b.mu.Unlock()
+		if b.gate != nil {
+			b.gate.prune(func(p peer.ID) bool { return b.h.Network().Connectedness(p) == network.Connected })
+		}
 		for _, p := range gone {
 			b.mu.Lock()
 			s := b.senders[p]
@@ -371,7 +436,7 @@ func (b *Binding) written(i int, ctx context.Context, p peer.ID) {
 	}
 }
 
-// read hands the node each message read on topic i, a frame of its own (§3).
+// read hands the node each message read on topic i, a frame of its own (§3), through the gate.
 func (b *Binding) read(i int, t *gw.Topic) {
 	for {
 		p, op := t.ReceiveMessage()
@@ -385,7 +450,13 @@ func (b *Binding) read(i int, t *gw.Topic) {
 			}
 			continue
 		}
-		if b.d.Receive(p, seacast.Frame{m}) != nil {
+		deliver := func(m wire.Message) error { return b.d.Receive(p, seacast.Frame{m}) }
+		if b.gate != nil {
+			err = b.gate.read(p, !b.controls[i], m, deliver)
+		} else {
+			err = deliver(m)
+		}
+		if err != nil {
 			return
 		}
 	}

@@ -458,7 +458,7 @@ func TestControlTopicFollowsTopicName(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tp.Close()
-		b, err := waggle.New(h, w, waggle.Config{TopicName: name, Driver: driver.Config{
+		b, err := waggle.New(h, w, waggle.Config{TopicName: name, Split: waggle.SplitControl, Driver: driver.Config{
 			Node: seacasttest.NodeConfig(), Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}}})
 		if err != nil {
 			t.Fatal(err)
