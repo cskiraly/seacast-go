@@ -53,7 +53,8 @@ func NewMux(claim func(topic string) bool) *Mux {
 // the mux, d waits and is attached with it. After, Add attaches d on the loop and tells it what the
 // router already holds: the peers whose stream is up, their subscriptions to d's topics, and those
 // topics' meshes. It returns once d runs. Each of d's topics must be one the mux claims and no
-// other driver's.
+// other driver's. If ctx ends first, Add returns its error and d doesn't run: the loop removes it
+// once it has added it.
 func (m *Mux) Add(ctx context.Context, d *Driver) error {
 	for topic := range d.types {
 		if !m.claim(topic) {
@@ -76,6 +77,8 @@ func (m *Mux) Add(ctx context.Context, d *Driver) error {
 	case <-m.h.Done():
 		return ErrStopped
 	case <-ctx.Done():
+		// The loop may still add d: a removal queued after the add undoes it.
+		m.h.Do(func() { m.remove(d) })
 		return ctx.Err()
 	}
 }

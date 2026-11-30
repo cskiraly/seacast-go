@@ -171,3 +171,26 @@ func TestMuxAddRefuses(t *testing.T) {
 		t.Errorf("a second driver on the same topic: %v, want ErrTopicTaken", err)
 	}
 }
+
+// An Add whose context ends while the router's loop is busy leaves nothing behind once the loop
+// takes it: the driver's topic is free for the next driver.
+func TestMuxAddCanceled(t *testing.T) {
+	nt := newMuxNet(t, 1)
+	m, a := nt.muxes[0], nt.a[0]
+	held, release := make(chan struct{}), make(chan struct{})
+	go a.Do(context.Background(), func(*seacast.Node[peer.ID], time.Time) { close(held); <-release })
+	<-held
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errc := make(chan error, 1)
+	go func() { errc <- m.Add(ctx, driverOn(topicB, nt.recB, 0)) }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Fatalf("an Add canceled while the loop is busy: %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := m.Add(t.Context(), driverOn(topicB, nt.recB, 0)); err != nil {
+		t.Fatalf("a driver on the canceled driver's topic: %v", err)
+	}
+}
