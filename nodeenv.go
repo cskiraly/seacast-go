@@ -575,11 +575,10 @@ func (e nodeRetryEnv[P]) countBeyond(p P, g GroupID, i uint32) {
 }
 
 // nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible
-// links are those outside the node's relations: with them, those that push the payload's one family
-// neither to it nor from it; without them, every link of a node that doesn't forward and none of one
-// that does, which pushes to each; on a host mesh, those the host's Eligible names. Every group is
-// gossiped (the payload's ANNOUNCE_EXTRA is SAMPLE), every link's interest is ALL, and every offer is
-// sent.
+// links are those eligible on one of the node's types (gossipEligible), and with more than one type a
+// link is offered only the groups of the types it is eligible on; on a host mesh, those the host's
+// Eligible names. Every group is gossiped (the payload's ANNOUNCE_EXTRA is SAMPLE), every link's
+// interest is ALL, and every offer is sent.
 type nodeGossipEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeGossipEnv[P]) Eligible() []P {
@@ -587,16 +586,9 @@ func (e nodeGossipEnv[P]) Eligible() []P {
 	if n.mesh != nil {
 		return n.mesh.Eligible(TypePayload)
 	}
-	var related []P
-	switch {
-	case n.cfg.Relations: // the payload's one family and, at M = 1, its one colour
-		related = slices.Concat(n.rel.OutPushees(TypePayload, 0, 0), n.rel.InPushers(TypePayload, 0, 0))
-	case n.dutyFor(TypePayload) == DutyForward:
-		related = n.links
-	}
 	var out []P
 	for _, p := range n.links {
-		if n.joined(p, TypePayload) && !slices.Contains(related, p) {
+		if slices.ContainsFunc(n.relTypes(), func(t TypeID) bool { return n.gossipEligible(p, t) }) {
 			out = append(out, p)
 		}
 	}
@@ -610,9 +602,16 @@ func (e nodeGossipEnv[P]) Announce(p P, g GroupID, b Bits) {
 	e.n.count(nrGossip)
 	e.n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 }
-func (e nodeGossipEnv[P]) targeted() bool               { return e.n.gossipTo != nil }
-func (e nodeGossipEnv[P]) GossipTo(p P, g GroupID) bool { return e.n.gossipTo.GossipTo(p, g) }
-func (e nodeGossipEnv[P]) batched() bool                { return e.n.cfg.GossipOneEntry }
+func (e nodeGossipEnv[P]) targeted() bool {
+	return e.n.gossipTo != nil || e.n.mesh == nil && len(e.n.relTypes()) > 1
+}
+func (e nodeGossipEnv[P]) GossipTo(p P, g GroupID) bool {
+	if e.n.gossipTo != nil {
+		return e.n.gossipTo.GossipTo(p, g)
+	}
+	return e.n.gossipEligible(p, g.Type())
+}
+func (e nodeGossipEnv[P]) batched() bool { return e.n.cfg.GossipOneEntry }
 
 // AnnounceAll sends p the offers as one entry, each owed if the queue refuses it (GossipOneEntry).
 func (e nodeGossipEnv[P]) AnnounceAll(p P, offers []Have) {

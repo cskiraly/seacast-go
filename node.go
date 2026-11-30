@@ -73,6 +73,8 @@ type Node[P cmp.Ordered] struct {
 	cfg  Config
 	host Host
 	reg  Registry
+	// types is the types reg runs, in their numbers' order (relTypes).
+	types []TypeID
 	// seen and store are the host's authorities, nil where the node keeps its own: ids is the
 	// node's record by chunk id, kept beside a host's seen cache too, and chunks its store.
 	seen   SeenCache
@@ -268,6 +270,13 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.gossipTo, _ = host.(GossipTargets[P])
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)
+	if reg != nil {
+		for t := range 256 {
+			if _, ok := reg.Type(TypeID(t)); ok {
+				n.types = append(n.types, TypeID(t)) // lint:ignore uintcast -- below 256.
+			}
+		}
+	}
 	return n
 }
 
