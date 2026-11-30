@@ -94,9 +94,9 @@ const MinWriteTimeout = 11 * time.Second
 type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
-	// Types is the object types the node runs. Nil: the payload alone. With relations, the payload
-	// alone or several types, and a control topic (Split) takes the payload alone. The node sends its
-	// JOINs in the types' numbers' order; a new link is handed the peer's kept JOINs in Types' order.
+	// Types is the object types the node runs: the payload alone, or several types on a node with
+	// relations and no control topic (Split). Nil: the payload alone. The node sends its JOINs in the
+	// types' numbers' order; a new link is handed the peer's kept JOINs in Types' order.
 	Types []seacast.TypeID
 	// Attached is the types of Types whose chunks the binding leaves to the type (Attached).
 	Attached map[seacast.TypeID]Attached
@@ -144,7 +144,7 @@ const (
 )
 
 // ErrSplit is a Config whose Split the binding can't run: none of the three, or a control topic on a
-// node that runs several types and keeps relations.
+// node that runs several types.
 var ErrSplit = errors.New("waggle: a Split the binding can't run")
 
 // DefaultTopicName is the topic of type t: "/seacast/2.0.0/type/" and t's number.
@@ -189,9 +189,9 @@ type Binding struct {
 	onRead, onHand atomic.Pointer[func(peer.ID, wire.Message)]
 }
 
-// ErrTypes is a Config whose types are not consistent: none, one other than the payload on a node that
-// keeps relations (it keeps them per type only when it runs several), a type twice, an attached type
-// not among them, or a Registry that runs other types than they name.
+// ErrTypes is a Config whose types the binding can't run: none, one other than the payload, several on
+// a node without relations, a type twice, an attached type not among them, or a Registry that runs a
+// type outside them (or, with several, lacks one of them).
 var ErrTypes = errors.New("waggle: inconsistent types")
 
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
@@ -205,16 +205,20 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	}
 	// The binding keeps its own copies: its readers and senders read both while it runs.
 	cfg.Types, cfg.Attached = slices.Clone(cfg.Types), maps.Clone(cfg.Attached)
-	// With relations, the node sends a JOIN per type only when it runs several (a lone type's would
-	// name the payload), and the gate waits for one JOIN per peer. Without, it sends none.
-	relations := cfg.Driver.Node.Relations
+	// A node runs the payload alone, as before it ran several types, or several types with its own
+	// relations: it then sends a JOIN per type and counts a link joined per type, which a node without
+	// relations doesn't (it takes a link as joined on the payload alone). A control topic's gate waits
+	// for one JOIN per peer, so it takes the payload alone.
+	several := len(cfg.Types) > 1
 	switch {
 	case len(cfg.Types) == 0:
 		return nil, fmt.Errorf("%w: no type", ErrTypes)
-	case relations && len(cfg.Types) == 1 && cfg.Types[0] != seacast.TypePayload:
-		return nil, fmt.Errorf("%w: type %d alone, with relations", ErrTypes, cfg.Types[0])
-	case relations && len(cfg.Types) > 1 && cfg.Split != SplitNone:
-		return nil, fmt.Errorf("%w: a control topic with several types and relations", ErrSplit)
+	case !several && cfg.Types[0] != seacast.TypePayload:
+		return nil, fmt.Errorf("%w: type %d alone", ErrTypes, cfg.Types[0])
+	case several && !cfg.Driver.Node.Relations:
+		return nil, fmt.Errorf("%w: several types without relations", ErrTypes)
+	case several && cfg.Split != SplitNone:
+		return nil, fmt.Errorf("%w: a control topic with several types", ErrSplit)
 	}
 	for i, t := range cfg.Types {
 		if slices.Contains(cfg.Types[:i], t) {
@@ -229,10 +233,12 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if len(cfg.Attached) > 0 {
 		cfg.Driver.ChunkID = chunkIDs(cfg.Attached, cfg.Driver.ChunkID)
 	}
+	// The Registry runs no type outside Types, and with several types each of them: the payload alone
+	// may still be registered later, as before.
 	if r := cfg.Driver.Registry; r != nil {
 		for t := range 256 {
 			_, ok := r.Type(seacast.TypeID(t))
-			if ok != slices.Contains(cfg.Types, seacast.TypeID(t)) {
+			if run := slices.Contains(cfg.Types, seacast.TypeID(t)); ok && !run || !ok && run && several {
 				return nil, fmt.Errorf("%w: the Registry and the types differ on type %d", ErrTypes, t)
 			}
 		}

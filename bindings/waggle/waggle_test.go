@@ -500,22 +500,41 @@ func TestNewRefuses(t *testing.T) {
 	if !errors.Is(err, waggle.ErrSplit) {
 		t.Errorf("a control topic with both types: %v, want ErrSplit", err)
 	}
-	// Without relations no JOIN goes out and no gate waits: a lone column, and a control topic with
-	// both types, run.
+	// Without relations, the payload alone runs under each Split and builds no gate, as before several
+	// types ran; a lone column, and both types, are refused, the node taking a link as joined on the
+	// payload alone. A Registry without the payload, which registers it later, still runs it.
 	push := seacasttest.NodeConfig()
 	push.Relations = false
 	for _, split := range []waggle.Split{waggle.SplitNone, waggle.SplitControl, waggle.SplitUrgent} {
+		b, err := waggle.New(nil, nil, waggle.Config{Split: split, Driver: driver.Config{Node: push, Registry: reg}})
+		if err != nil || waggle.Gated(b) {
+			t.Errorf("the payload without relations, Split %d: %v, gated %v", split, err, err == nil && waggle.Gated(b))
+		}
 		for name, c := range map[string]waggle.Config{
 			"the column alone": {Types: []seacast.TypeID{seacast.TypeColumn}, Driver: driver.Config{Node: push, Registry: columnOnly{}}},
 			"both":             {Types: both, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
 		} {
 			c.Split = split
-			if _, err := waggle.New(nil, nil, c); err != nil {
-				t.Errorf("%s without relations, Split %d: %v", name, split, err)
+			if _, err := waggle.New(nil, nil, c); !errors.Is(err, waggle.ErrTypes) {
+				t.Errorf("%s without relations, Split %d: %v, want ErrTypes", name, split, err)
 			}
 		}
 	}
+	if _, err := waggle.New(nil, nil, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: columnOnly{}}}); !errors.Is(err, waggle.ErrTypes) {
+		t.Errorf("the payload with a Registry of the column: %v, want ErrTypes", err)
+	}
+	if _, err := waggle.New(nil, nil, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: noTypes{}}}); err != nil {
+		t.Errorf("the payload with a Registry that has no type yet: %v", err)
+	}
+	if _, err := waggle.New(nil, nil, waggle.Config{Types: both, Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: columnOnly{}}}); !errors.Is(err, waggle.ErrTypes) {
+		t.Errorf("both with a Registry of the column alone: %v, want ErrTypes", err)
+	}
 }
+
+// noTypes runs no type yet.
+type noTypes struct{}
+
+func (noTypes) Type(seacast.TypeID) (seacast.ObjectType, bool) { return nil, false }
 
 // columnOnly runs the column alone.
 type columnOnly struct{}
