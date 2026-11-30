@@ -59,6 +59,13 @@ type Config struct {
 	// Events, when set, is told of each of the node's events, on the router's loop. It must not
 	// block or call the driver.
 	Events func(seacast.NodeEvent)
+	// Validators is how many level 1 checks run at once off the router's loop, and ValidateQueue
+	// how many more wait for one of them, as the router's own validation workers and queue do. A
+	// check beyond both runs on the loop, at once, so that the router reads no more until it ends.
+	// With Validators zero, every check runs on the loop. With Validators, the types' Verify runs
+	// off the loop, alongside the node's own calls on it (seacast.Validator).
+	Validators    int
+	ValidateQueue int
 }
 
 // The driver's limits.
@@ -113,6 +120,10 @@ type Driver struct {
 	// verdicts; verdicts is level 1's verdicts the node waits for (Validate).
 	arrivals map[chunkRef]arrival
 	verdicts []verdict
+
+	// With Validators, vadmit holds a place for each check off the loop, running or waiting, and
+	// vwork one for each running.
+	vadmit, vwork chan struct{}
 }
 
 // verdict is level 1's verdict v on the job of tok, and the copy's arrival where the RPC that brought
@@ -182,6 +193,10 @@ func New(cfg Config) *Driver {
 	}
 	for t, topic := range cfg.Topics {
 		d.types[topic] = t
+	}
+	if cfg.Validators > 0 {
+		d.vwork = make(chan struct{}, cfg.Validators)
+		d.vadmit = make(chan struct{}, cfg.Validators+max(cfg.ValidateQueue, 0))
 	}
 	// Every call into the writer runs on the loop and is followed by after, which arms the timer:
 	// the room's deadline needs no signal of its own.
@@ -854,12 +869,36 @@ func (h host) ChunkID(c seacast.Chunk) string {
 	return MessageID{Key: c.Group.Key(), Index: c.Index, Content: content}.Encode()
 }
 
-// Validate runs level 1 of the job's chunk at once, on the router's loop, where the type's Verify ran
-// without a Validator, and hands the verdict back once the node's call returns (settle), so that the
-// router's score hears of it with the copy's sender.
+// Validate runs level 1 of the job's chunk. With Validators, it runs off the router's loop when a
+// place is free (Config.Validators), and the verdict comes back to the loop once the check ends;
+// otherwise it runs at once, on the loop, where the type's Verify ran without a Validator, and the
+// verdict comes back once the node's call returns. Either way settle hands it to the node, and the
+// router's score hears of it with the copy's sender, taken here: the RPC's arrivals go at its end.
 func (h host) Validate(tok seacast.Token, job seacast.ValidateJob) {
 	d := h.d
-	d.verdicts = append(d.verdicts, verdict{tok: tok, v: job.Work(), a: d.arrivals[refOf(job.Chunk)]})
+	a := d.arrivals[refOf(job.Chunk)]
+	if d.vadmit != nil {
+		select {
+		case d.vadmit <- struct{}{}:
+			go d.validate(tok, job, a)
+			return
+		default: // every place taken: the check runs on the loop
+		}
+	}
+	d.verdicts = append(d.verdicts, verdict{tok: tok, v: job.Work(), a: a})
+}
+
+// validate runs job off the loop once a worker's place is free, and hands its verdict to the loop,
+// which settles it. A verdict that comes after the router stopped is dropped with the loop's work.
+func (d *Driver) validate(tok seacast.Token, job seacast.ValidateJob, a arrival) {
+	d.vwork <- struct{}{}
+	v := job.Work()
+	<-d.vwork
+	<-d.vadmit
+	d.h.Do(func() {
+		d.verdicts = append(d.verdicts, verdict{tok: tok, v: v, a: a})
+		d.after()
+	})
 }
 
 // Unwanted reports whether end's peer sent id in an IDONTWANT as an opaque id, one that is not a
