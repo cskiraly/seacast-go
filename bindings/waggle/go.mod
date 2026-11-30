@@ -3,7 +3,7 @@ module github.com/cskiraly/seacast-go/bindings/waggle
 go 1.26.6
 
 require (
-	github.com/cskiraly/seacast-go v0.3.0
+	github.com/cskiraly/seacast-go v0.3.1-0.20261130162321-95d8fb3f6762
 	github.com/libp2p/go-libp2p v0.51.0
 )
 
@@ -96,6 +96,6 @@ require (
 	golang.org/x/exp v0.0.0-20260718201538-764159d718ef // indirect
 	golang.org/x/net v0.57.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
-	google.golang.org/protobuf v1.36.11 // indirect
+	google.golang.org/protobuf v1.36.11
 	lukechampine.com/blake3 v1.4.1 // indirect
 )

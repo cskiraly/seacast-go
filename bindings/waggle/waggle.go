@@ -25,22 +25,26 @@
 //
 // While the node has no link to a peer, or the link's sender has failed, the binding keeps what the
 // peer sends (within driver.EarlyFrames and driver.EarlyPeers), and apart from it the peer's last
-// JOIN that the node would take, until it sees the peer disconnect. When a link comes up, the node
-// gets that JOIN first, then what was kept, in order. The peer's own link may have gone on, so that it sends no new JOIN, and
-// the JOIN that started the peer's new link may have reached the link the binding was taking down.
+// JOIN of each type that the node would take, until it sees the peer disconnect. When a link comes
+// up, the node gets those JOINs first, in Config.Types' order, then what was kept, in order. The
+// peer's own link may have gone on, so that it sends no new JOIN, and the JOIN that started the
+// peer's new link may have reached the link the binding was taking down.
 // As with the gate, a peer that is connected again by the time the binding looks keeps its JOIN.
 //
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
 // or for a chunk its kind byte alone; pieces is a chunk's compressed body. A message that breaks
-// these rules, or whose type is not its topic's, is dropped, and Config.Violation is told.
+// these rules, or whose type is not its topic's, is dropped, and Config.Violation is told. The chunks
+// of a type in Config.Attached are the type's to write and read (Attached): its piecesMetadata is
+// the kind byte and the attachment the type writes, as pq-silver writes its aggregates.
 //
 // The binding has no mesh of its own: the node keeps its own relations, so the Node settings in its
-// driver.Config set Relations.
+// driver.Config set Relations. With more than one type the node sends a JOIN per type on each new
+// link, each on its type's topic, and keeps each type's relations.
 //
 // What go-waggle's API leaves out limits the binding, which is experimental:
-//   - It runs the payload type alone. §3 brings a link up per type, each with its own JOIN, and the
-//     node sends one JOIN per link; New refuses other types until the node joins per type.
+//   - A link comes up only once Waggle can send to the peer on every topic of every type, so a peer
+//     that runs fewer types than the node gets no link. §3 brings a link up per type.
 //   - Waggle reports a message written by peer and topic, with the context of the stream it went
 //     on, not by message, and queues by peer, not by stream. A report from a stream Waggle has
 //     replaced or stopped counts for no link, and a report from a new stream ends the link, whose
@@ -90,8 +94,11 @@ const MinWriteTimeout = 11 * time.Second
 type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
-	// Types is the object types the node runs. Nil: the payload alone.
+	// Types is the object types the node runs, in the order their JOINs go out. Nil: the payload
+	// alone.
 	Types []seacast.TypeID
+	// Attached is the types of Types whose chunks the binding leaves to the type (Attached).
+	Attached map[seacast.TypeID]Attached
 	// TopicName is a type's topic, which carries its chunks. seacast-bindings.md §3 fixes a topic per
 	// type but not its name. Nil: DefaultTopicName.
 	TopicName func(seacast.TypeID) string
@@ -173,19 +180,19 @@ type Binding struct {
 	// both, in that order.
 	jmu    sync.Mutex
 	linked map[peer.ID]*sender
-	joins  map[peer.ID]wire.Join
+	joins  map[peer.ID]map[seacast.TypeID]wire.Join
 	early  map[peer.ID][]wire.Message
 
 	// A test's view of each message the readers take, and of each one the driver gets.
 	onRead, onHand atomic.Pointer[func(peer.ID, wire.Message)]
 }
 
-// ErrTypes is a Config whose types, or whose node's, are not the payload alone (see the package's
-// limits).
-var ErrTypes = errors.New("waggle: the binding runs the payload type alone")
+// ErrTypes is a Config whose types are not consistent: a type twice, an attached type not among
+// them, or a Registry that runs other types than they name.
+var ErrTypes = errors.New("waggle: inconsistent types")
 
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
-// for a Config that runs a type other than the payload, in Types or in the driver's Registry.
+// for a Config whose Types, Attached and driver Registry disagree.
 func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Split > SplitUrgent {
 		return nil, ErrSplit
@@ -193,13 +200,24 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Types == nil {
 		cfg.Types = []seacast.TypeID{seacast.TypePayload}
 	}
-	if !slices.Equal(cfg.Types, []seacast.TypeID{seacast.TypePayload}) {
-		return nil, ErrTypes
+	for i, t := range cfg.Types {
+		if slices.Contains(cfg.Types[:i], t) {
+			return nil, fmt.Errorf("%w: type %d twice", ErrTypes, t)
+		}
+	}
+	for t := range cfg.Attached {
+		if !slices.Contains(cfg.Types, t) {
+			return nil, fmt.Errorf("%w: attached type %d not among the types", ErrTypes, t)
+		}
+	}
+	if len(cfg.Attached) > 0 {
+		cfg.Driver.ChunkID = chunkIDs(maps.Clone(cfg.Attached), cfg.Driver.ChunkID)
 	}
 	if r := cfg.Driver.Registry; r != nil {
 		for t := range 256 {
-			if _, ok := r.Type(seacast.TypeID(t)); ok && seacast.TypeID(t) != seacast.TypePayload {
-				return nil, fmt.Errorf("%w: the Registry runs type %d", ErrTypes, t)
+			_, ok := r.Type(seacast.TypeID(t))
+			if ok != slices.Contains(cfg.Types, seacast.TypeID(t)) {
+				return nil, fmt.Errorf("%w: the Registry and the types differ on type %d", ErrTypes, t)
 			}
 		}
 	}
@@ -248,7 +266,7 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		senders:    map[peer.ID]*sender{},
 		resting:    map[peer.ID]time.Time{},
 		linked:     map[peer.ID]*sender{},
-		joins:      map[peer.ID]wire.Join{},
+		joins:      map[peer.ID]map[seacast.TypeID]wire.Join{},
 		early:      map[peer.ID][]wire.Message{},
 	}, nil
 }
@@ -476,11 +494,14 @@ func (b *Binding) linkUp(p peer.ID) {
 		return
 	}
 	b.linked[p] = s
-	kept := b.early[p]
-	delete(b.early, p)
-	if j, ok := b.joins[p]; ok {
-		kept = append([]wire.Message{j}, kept...)
+	var kept []wire.Message
+	for _, t := range b.cfg.Types {
+		if j, ok := b.joins[p][t]; ok {
+			kept = append(kept, j)
+		}
 	}
+	kept = append(kept, b.early[p]...)
+	delete(b.early, p)
 	for _, m := range kept {
 		if b.hand(p, m) != nil {
 			return // the driver stopped
@@ -523,7 +544,10 @@ func (b *Binding) deliver(p peer.ID, m wire.Message) error {
 	j, join := m.(wire.Join)
 	join = join && b.takes(j)
 	if join {
-		b.joins[p] = j
+		if b.joins[p] == nil {
+			b.joins[p] = map[seacast.TypeID]wire.Join{}
+		}
+		b.joins[p][j.ObjectType] = j
 	}
 	if s := b.linked[p]; s != nil && s.alive() {
 		return b.hand(p, m)
@@ -546,11 +570,11 @@ func (b *Binding) hand(p peer.ID, m wire.Message) error {
 	return b.d.Receive(p, seacast.Frame{m})
 }
 
-// takes reports whether the node would take j, as the node's Relations.OnJoin checks: the payload's
-// JOIN, with the node's colours and fork digest.
+// takes reports whether the node would take j, as the node's Relations.OnJoin checks: a JOIN for one
+// of its types, with the node's colours and fork digest.
 func (b *Binding) takes(j wire.Join) bool {
 	n := b.cfg.Driver.Node
-	return j.ObjectType == seacast.TypePayload && j.Colours == n.RelationParams.M && j.ForkDigest == n.ForkDigest
+	return slices.Contains(b.cfg.Types, j.ObjectType) && j.Colours == n.RelationParams.M && j.ForkDigest == n.ForkDigest
 }
 
 // failed drops s, p's outgoing side, after a batch of it failed or its stream changed; its Send
@@ -587,11 +611,14 @@ func (b *Binding) read(i int, t *gw.Topic) {
 		if op == nil {
 			return // the topic closed
 		}
-		m, err := Decode(b.topicTypes[i], op)
+		m, skip, err := b.decode(p, b.topicTypes[i], op)
 		if err != nil {
 			if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
 				b.cfg.Violation(p, err)
 			}
+			continue
+		}
+		if skip {
 			continue
 		}
 		deliver := func(m wire.Message) error { return b.deliver(p, m) }
@@ -685,9 +712,12 @@ func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
 
 func (s *sender) send(ctx context.Context, msgs []wire.Message) error {
 	for _, m := range msgs {
-		op, t, err := Encode(m)
+		op, t, err := s.b.encode(s.p, m)
 		if err != nil {
 			return err
+		}
+		if op == nil {
+			continue // its type does not write it to the peer now
 		}
 		i := s.b.topicOf(m, t)
 		if i < 0 {

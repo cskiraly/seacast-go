@@ -459,23 +459,29 @@ func (twoTypes) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 	return seacasttest.PayloadType{N: chunks}, t == seacast.TypePayload || t == seacast.TypeColumn
 }
 
-// TestNewRefuses checks that New refuses a type other than the payload, in Types or in the
-// Registry.
+// TestNewRefuses checks that New refuses types that disagree: Types and the Registry on a type, a type
+// twice, or an attached type not among the types.
 func TestNewRefuses(t *testing.T) {
 	reg := seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}
+	both := []seacast.TypeID{seacast.TypePayload, seacast.TypeColumn}
 	for _, c := range []struct {
-		name  string
-		types []seacast.TypeID
-		reg   seacast.Registry
-		ok    bool
+		name     string
+		types    []seacast.TypeID
+		reg      seacast.Registry
+		attached map[seacast.TypeID]waggle.Attached
+		ok       bool
 	}{
-		{"the payload", nil, reg, true},
-		{"the payload, named", []seacast.TypeID{seacast.TypePayload}, reg, true},
-		{"the column", []seacast.TypeID{seacast.TypeColumn}, reg, false},
-		{"both", []seacast.TypeID{seacast.TypePayload, seacast.TypeColumn}, reg, false},
-		{"a Registry of both", nil, twoTypes{}, false},
+		{"the payload", nil, reg, nil, true},
+		{"the payload, named", []seacast.TypeID{seacast.TypePayload}, reg, nil, true},
+		{"the column", []seacast.TypeID{seacast.TypeColumn}, reg, nil, false},
+		{"both", both, reg, nil, false},
+		{"a Registry of both", nil, twoTypes{}, nil, false},
+		{"both, with a Registry of both", both, twoTypes{}, nil, true},
+		{"a type twice", []seacast.TypeID{seacast.TypePayload, seacast.TypePayload}, reg, nil, false},
+		{"both, the column attached", both, twoTypes{}, map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: nil}, true},
+		{"an attached type not run", nil, reg, map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: nil}, false},
 	} {
-		_, err := waggle.New(nil, nil, waggle.Config{Types: c.types,
+		_, err := waggle.New(nil, nil, waggle.Config{Types: c.types, Attached: c.attached,
 			Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: c.reg}})
 		if c.ok && err != nil || !c.ok && !errors.Is(err, waggle.ErrTypes) {
 			t.Errorf("%s: %v", c.name, err)

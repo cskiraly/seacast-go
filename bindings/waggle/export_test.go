@@ -4,7 +4,9 @@ import (
 	"slices"
 
 	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/sukunrt/go-waggle/pb"
 
+	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/wire"
 )
 
@@ -36,11 +38,14 @@ func OnHand(b *Binding, f func(peer.ID, wire.Message)) { b.onHand.Store(&f) }
 // Deliver has b take m from p, as its readers do.
 func Deliver(b *Binding, p peer.ID, m wire.Message) error { return b.deliver(p, m) }
 
-// KeptJoin is the JOIN of p that b keeps for p's next link, if any.
-func KeptJoin(b *Binding, p peer.ID) (wire.Join, bool) {
+// KeptJoin is the payload's JOIN of p that b keeps for p's next link, if any.
+func KeptJoin(b *Binding, p peer.ID) (wire.Join, bool) { return KeptJoinOf(b, p, seacast.TypePayload) }
+
+// KeptJoinOf is type t's JOIN of p that b keeps for p's next link, if any.
+func KeptJoinOf(b *Binding, p peer.ID, t seacast.TypeID) (wire.Join, bool) {
 	b.jmu.Lock()
 	defer b.jmu.Unlock()
-	j, ok := b.joins[p]
+	j, ok := b.joins[p][t]
 	return j, ok
 }
 
@@ -65,4 +70,14 @@ func Linked(b *Binding, p peer.ID) bool {
 	b.jmu.Lock()
 	defer b.jmu.Unlock()
 	return b.linked[p] != nil
+}
+
+// DecodeFrom is what b's reader makes of op, read from p on a topic of type t.
+func DecodeFrom(b *Binding, p peer.ID, t seacast.TypeID, op *pb.ObjectPieces) (wire.Message, bool, error) {
+	return b.decode(p, t, op)
+}
+
+// EncodeTo is how b's sender writes m to p.
+func EncodeTo(b *Binding, p peer.ID, m wire.Message) (*pb.ObjectPieces, seacast.TypeID, error) {
+	return b.encode(p, m)
 }
