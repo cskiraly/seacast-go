@@ -69,7 +69,7 @@ func newMuxNet(t *testing.T, n int) *muxNet {
 		if err := m.Add(ctx, a); err != nil {
 			t.Fatal(err)
 		}
-		ps, err := pubsub.NewGossipSub(ctx, h, pubsub.WithRouterHooks(m))
+		ps, err := pubsub.NewGossipSub(ctx, h, append(unsigned(), pubsub.WithRouterHooks(m))...)
 		if err != nil {
 			t.Fatal(err)
 		}

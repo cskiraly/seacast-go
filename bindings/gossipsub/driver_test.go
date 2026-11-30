@@ -86,7 +86,7 @@ func newNetOpts(t *testing.T, n int, o netOpts) *net {
 			d = gossipsub.New(cfg)
 			opts = []pubsub.Option{pubsub.WithRouterHooks(d)}
 		}
-		ps, err := pubsub.NewGossipSub(ctx, h, opts...)
+		ps, err := pubsub.NewGossipSub(ctx, h, append(unsigned(), opts...)...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -229,4 +229,10 @@ func TestStockRelay(t *testing.T) {
 	if f := nt.rec.Faults(); len(f) > 0 {
 		t.Errorf("faults: %v", f)
 	}
+}
+
+// unsigned is the routers' signing policy, as on Ethereum's networks: a chunk carries no signature,
+// sequence number or source, and the router refuses one that does before the driver sees it.
+func unsigned() []pubsub.Option {
+	return []pubsub.Option{pubsub.WithMessageSignaturePolicy(pubsub.StrictNoSign), pubsub.WithNoAuthor()}
 }

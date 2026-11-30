@@ -22,9 +22,10 @@ import (
 
 // Config is a driver's settings.
 type Config struct {
-	// Node is the node's settings (seacast.NewNode). Relations and HostHeartbeat are off on this
-	// binding: the relations are gossipsub's mesh, and the node keeps its own heartbeat. JoinedByLink
-	// and KeepAsked are on (seacast-bindings.md §6): where the node subscribes to a type's topic, a
+	// Node is the node's settings (seacast.NewNode). Relations are off on this binding: the
+	// relations are gossipsub's mesh. With HostHeartbeat, the application runs the node's heartbeat
+	// a phase at a time through Do; without it, the node keeps its own. JoinedByLink and KeepAsked
+	// are on (seacast-bindings.md §6): where the node subscribes to a type's topic, a
 	// peer that doesn't counts as joined, its WANTs served; a node that doesn't subscribe takes a
 	// chunk on the topic only as the answer to its ask. A WANT from a peer that doesn't subscribe
 	// stands until its chunk comes (seacast.md §4.5); a WantGroupsPerPeer of zero is WantGroups. A
@@ -36,8 +37,14 @@ type Config struct {
 	// Registry is the object types the node runs.
 	Registry seacast.Registry
 	// Topics is each object type's topic. The driver claims these topics in the router: their
-	// messages and their control entries are the node's. New keeps a copy.
+	// messages and their control entries are the node's. New keeps a copy. The router's checks
+	// before its seen cache apply to their messages, the signing policy among them: a node that runs
+	// SEACAST runs the router with StrictNoSign and WithNoAuthor, as Ethereum's clients do, since a
+	// chunk carries no signature.
 	Topics map[seacast.TypeID]string
+	// Attached is the types of Topics whose chunks the driver leaves to the type (Attached). New
+	// keeps a copy.
+	Attached map[seacast.TypeID]Attached
 	// KeyType is the type whose groups the strings' 32-byte keys name: the payload's. §4 leaves how
 	// the strings name other types' groups open.
 	KeyType seacast.TypeID
@@ -83,10 +90,11 @@ var (
 // hook runs, and so do its writers, which take a link's next batch once the router has written the
 // one before. The relations are the topics' meshes.
 type Driver struct {
-	cfg   Config
-	types map[string]seacast.TypeID // each claimed topic's type
-	node  *seacast.Node[peer.ID]
-	w     *seacast.Writer
+	cfg           Config
+	types         map[string]seacast.TypeID // each claimed topic's type
+	attachedTypes []seacast.TypeID          // the attached types, in their numbers' order
+	node          *seacast.Node[peer.ID]
+	w             *seacast.Writer
 
 	attached chan struct{} // closed once h is set
 	h        *pubsub.HookHandle
@@ -101,6 +109,18 @@ type Driver struct {
 	rpc     seacast.Frame // what the RPC the router is handling brought so far, from rpcFrom
 	rpcFrom peer.ID
 	held    bool // the writers wait for the RPC's end: its holdings come after its asks' answers
+	// arrivals is the chunks the RPC brought, as they came, for the router's score at their
+	// verdicts; verdicts is level 1's verdicts the node waits for (Validate).
+	arrivals map[chunkRef]arrival
+	verdicts []verdict
+}
+
+// verdict is level 1's verdict v on the job of tok, and the copy's arrival where the RPC that brought
+// it is the one the router is handling.
+type verdict struct {
+	tok seacast.Token
+	v   seacast.Verdict
+	a   arrival
 }
 
 // earlyFrames is a peer's frames kept for its link, with their messages' count and when the first
@@ -129,6 +149,7 @@ type link struct {
 var (
 	_ pubsub.RouterHooks = (*Driver)(nil)
 	_ seacast.LinkJoins  = host{}
+	_ seacast.Validator  = host{}
 )
 
 // New makes a driver and its node. The node runs once the driver is given to a router.
@@ -143,19 +164,21 @@ func New(cfg Config) *Driver {
 		cfg.RoomTimeout = driver.DefaultRoomTimeout
 	}
 	cfg.Node.Relations = false
-	cfg.Node.HostHeartbeat = false
 	cfg.Node.JoinedByLink = true
 	cfg.Node.KeepAsked = true
 	if cfg.Node.WantGroupsPerPeer == 0 {
 		cfg.Node.WantGroupsPerPeer = WantGroups
 	}
 	cfg.Topics = maps.Clone(cfg.Topics)
+	cfg.Attached = maps.Clone(cfg.Attached)
 	d := &Driver{
-		cfg:      cfg,
-		types:    map[string]seacast.TypeID{},
-		attached: make(chan struct{}),
-		links:    map[peer.ID]*link{},
-		early:    map[peer.ID]*earlyFrames{},
+		cfg:           cfg,
+		types:         map[string]seacast.TypeID{},
+		attachedTypes: sortedTypes(cfg.Attached),
+		attached:      make(chan struct{}),
+		links:         map[peer.ID]*link{},
+		early:         map[peer.ID]*earlyFrames{},
+		arrivals:      map[chunkRef]arrival{},
 	}
 	for t, topic := range cfg.Topics {
 		d.types[topic] = t
@@ -225,6 +248,7 @@ func (d *Driver) post(end seacast.End, r seacast.Report) {
 // starts each idle link's next write, and arms the timer for the next deadline. Between an RPC's
 // EndAsks and its EndRPC it does nothing: EndRPC runs it. The loop's.
 func (d *Driver) after() {
+	d.settle()
 	if d.held {
 		return
 	}
@@ -238,6 +262,7 @@ func (d *Driver) after() {
 			for _, r := range rs {
 				d.node.Written(now, r.end, r.r)
 			}
+			d.settle()
 		}
 		for _, lk := range d.links {
 			d.write(lk)
@@ -250,6 +275,28 @@ func (d *Driver) after() {
 		}
 	}
 	d.arm()
+}
+
+// settle hands the node level 1's verdicts, and the router's score each one of a copy whose
+// arrival the driver knows: an accept is a first delivery, a reject an invalid message. A verdict
+// can start more level 1 checks, whose verdicts follow. The loop's.
+func (d *Driver) settle() {
+	for len(d.verdicts) > 0 {
+		vs := d.verdicts
+		d.verdicts = nil
+		for _, v := range vs {
+			d.node.Verified(time.Now(), v.tok, v.v)
+			if v.a.msg == nil {
+				continue
+			}
+			switch v.v {
+			case seacast.VerdictAccept:
+				d.h.Validated(v.a.from, v.a.msg, pubsub.ValidationAccept)
+			case seacast.VerdictReject:
+				d.h.Validated(v.a.from, v.a.msg, pubsub.ValidationReject)
+			}
+		}
+	}
 }
 
 // arm sets the timer for the earliest of the node's and the writer's deadlines, and of the end of
@@ -302,7 +349,7 @@ func (d *Driver) write(lk *link) {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
 		}
-		rpc := d.encode(b.Entry.Items)
+		rpc := d.encode(lk.p, b.Entry.Items)
 		if rpc == nil {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
@@ -355,20 +402,41 @@ func (d *Driver) Claims(topic string) bool {
 }
 
 // Message is a chunk on one of the node's topics: its data is the chunk's SSZ, compressed
-// (seacast-lite.md §2). A chunk of another type than the topic's is dropped.
+// (seacast-lite.md §2), or for an attached type what the type reads. A message that is no chunk of
+// the topic's type is an invalid message of from's, for the router's score.
 func (d *Driver) Message(from peer.ID, msg *pb.Message) {
 	t := d.types[msg.GetTopic()]
-	m, err := wire.DecodeBody(chunkKind(t), msg.GetData())
-	c, ok := m.(wire.Chunk)
-	if err != nil || !ok || c.Group.Type() != t {
-		return
+	var c seacast.Chunk
+	if a := d.cfg.Attached[t]; a != nil {
+		var admit bool
+		var err error
+		c, admit, err = a.Read(from, msg.GetData())
+		if err == nil && c.Group.Valid() {
+			a.Told(c.Group, from)
+		}
+		switch {
+		case err != nil || (admit && c.Group.Type() != t):
+			d.h.Validated(from, msg, pubsub.ValidationReject)
+			return
+		case !admit:
+			return
+		}
+	} else {
+		m, err := wire.DecodeBody(chunkKind(t), msg.GetData())
+		wc, ok := m.(wire.Chunk)
+		if err != nil || !ok || wc.Group.Type() != t {
+			d.h.Validated(from, msg, pubsub.ValidationReject)
+			return
+		}
+		c = wc
+		c.Ref = msg
 	}
 	// On a topic the node doesn't subscribe to, a chunk is taken only as the answer to an ask of it
 	// to from (seacast.md §6).
 	if !d.h.Subscribed(msg.GetTopic()) && !d.node.Asked(from, c.Group, c.Index) {
 		return
 	}
-	c.Ref = msg
+	d.arrivals[refOf(c)] = arrival{from: from, msg: msg}
 	d.add(from, c)
 }
 
@@ -416,7 +484,7 @@ func (d *Driver) Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant
 			}
 			var bits wire.Bits
 			bits.Set(w.Index)
-			f = append(f, wire.Want{Group: wire.NewGroupID(d.cfg.KeyType, w.Key, 0), Bits: bits,
+			f = append(f, wire.Want{Group: wire.NewGroupID(d.typeOf(w.Key), w.Key, 0), Bits: bits,
 				Standing: w.Standing, Probe: w.Probe, Hops: w.Hops})
 		}
 		e.MessageIDs = ids
@@ -437,8 +505,11 @@ func (d *Driver) Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.
 			case errors.Is(err, ErrNotHaveBitmap):
 				ids = append(ids, id)
 			case err == nil:
-				f = append(f, wire.Have{Group: wire.NewGroupID(d.cfg.KeyType, h.Key, 0), Bits: h.Bits,
-					ClaimAll: h.ClaimAll, Complete: h.Complete})
+				g := wire.NewGroupID(d.typeOf(h.Key), h.Key, 0)
+				if a := d.cfg.Attached[g.Type()]; a != nil {
+					a.Told(g, from)
+				}
+				f = append(f, wire.Have{Group: g, Bits: h.Bits, ClaimAll: h.ClaimAll, Complete: h.Complete})
 			}
 		}
 		e.MessageIDs = ids
@@ -475,15 +546,18 @@ func (d *Driver) EndAsks(from peer.ID) {
 		return
 	}
 	d.held = d.flush()
+	d.settle()
 }
 
-// EndRPC hands the node the RPC's holdings, the rest of its frame, and lets the writers go.
+// EndRPC hands the node the RPC's holdings, the rest of its frame, and lets the writers go. The
+// RPC's arrivals go: a copy the node keeps for later checks it without them.
 func (d *Driver) EndRPC(peer.ID) {
 	held := d.held
 	d.held = false
 	if d.flush() || held {
 		d.after()
 	}
+	clear(d.arrivals)
 }
 
 // flush hands the node what the current RPC brought since the last flush, and says whether the
@@ -627,10 +701,11 @@ func (d *Driver) Pruned(peer.ID, string) {}
 // Heartbeat: the node keeps its own heartbeat.
 func (d *Driver) Heartbeat() {}
 
-// encode is a batch's RPC: its chunks as messages on their types' topics, its holdings in an
+// encode is a batch's RPC to p: its chunks as messages on their types' topics, its holdings in an
 // IDONTWANT, its offers in IHAVEs, its WANTs and asks in an IWANT (§4). It is nil when the batch
-// has nothing this binding carries: a JOIN is the subscription, which the application makes.
-func (d *Driver) encode(items []seacast.EntryItem) *pubsub.RPC {
+// has nothing this binding carries: a JOIN is the subscription, which the application makes. An
+// attached type writes its chunks to p, and may hold back its offers.
+func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) *pubsub.RPC {
 	var msgs []*pb.Message
 	var dontwant, want []string
 	ihave := map[string][]string{}
@@ -652,12 +727,15 @@ func (d *Driver) encode(items []seacast.EntryItem) *pubsub.RPC {
 		}
 		switch m := it.Msg.(type) {
 		case wire.Chunk:
-			if pm := d.message(m); pm != nil {
+			if pm := d.message(p, m); pm != nil {
 				msgs = append(msgs, pm)
 			}
 		case wire.Have:
 			topic, ok := d.cfg.Topics[m.Group.Type()]
 			if !ok {
+				continue
+			}
+			if a := d.cfg.Attached[m.Group.Type()]; a != nil && m.Offer && !a.Offerable(m.Group) {
 				continue
 			}
 			h := HaveBitmap{Version: Version1, Key: m.Group.Key(), Bits: m.Bits}
@@ -701,15 +779,23 @@ func (d *Driver) encode(items []seacast.EntryItem) *pubsub.RPC {
 	return rpc
 }
 
-// message is chunk c as a gossipsub message: the message it arrived in, so that a forward sends
-// the same bytes under the same id, or a new one on its type's topic.
-func (d *Driver) message(c wire.Chunk) *pb.Message {
-	if pm, ok := c.Ref.(*pb.Message); ok {
-		return pm
-	}
+// message is chunk c as a gossipsub message to p, on its type's topic with only its topic and data
+// set: an attached type's as the type writes it to p; another type's with the data it arrived with,
+// so that a forward sends the same bytes under the same id, or with its encoding.
+func (d *Driver) message(p peer.ID, c wire.Chunk) *pb.Message {
 	topic, ok := d.cfg.Topics[c.Group.Type()]
 	if !ok {
 		return nil
+	}
+	if a := d.cfg.Attached[c.Group.Type()]; a != nil {
+		data, ok := a.Write(p, c)
+		if !ok {
+			return nil
+		}
+		return &pb.Message{Topic: &topic, Data: data}
+	}
+	if pm, ok := c.Ref.(*pb.Message); ok {
+		return &pb.Message{Topic: &topic, Data: pm.GetData()}
 	}
 	data, err := chunkData(c)
 	if err != nil {
@@ -745,6 +831,13 @@ func (h host) ChunkID(c seacast.Chunk) string {
 	if !ok {
 		return ""
 	}
+	if a := h.d.cfg.Attached[c.Group.Type()]; a != nil {
+		id, err := a.ChunkID(topic, c)
+		if err != nil {
+			return ""
+		}
+		return id
+	}
 	var data []byte
 	if pm, ok := c.Ref.(*pb.Message); ok {
 		data = pm.GetData()
@@ -759,6 +852,14 @@ func (h host) ChunkID(c seacast.Chunk) string {
 		content = AltairID(topic, ssz, true)
 	}
 	return MessageID{Key: c.Group.Key(), Index: c.Index, Content: content}.Encode()
+}
+
+// Validate runs level 1 of the job's chunk at once, on the router's loop, where the type's Verify ran
+// without a Validator, and hands the verdict back once the node's call returns (settle), so that the
+// router's score hears of it with the copy's sender.
+func (h host) Validate(tok seacast.Token, job seacast.ValidateJob) {
+	d := h.d
+	d.verdicts = append(d.verdicts, verdict{tok: tok, v: job.Work(), a: d.arrivals[refOf(job.Chunk)]})
 }
 
 // Unwanted reports whether end's peer sent id in an IDONTWANT as an opaque id, one that is not a
