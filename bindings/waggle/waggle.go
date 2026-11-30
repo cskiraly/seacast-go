@@ -95,8 +95,9 @@ type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
 	// Types is the object types the node runs: the payload alone, or several types on a node with
-	// relations and no control topic (Split). Nil: the payload alone. The node sends its JOINs in the
-	// types' numbers' order; a new link is handed the peer's kept JOINs in Types' order.
+	// relations, no control topic (Split) and a Driver.Registry that runs exactly them when New is
+	// called. Nil: the payload alone. The node sends its JOINs in the types' numbers' order; a new link
+	// is handed the peer's kept JOINs in Types' order.
 	Types []seacast.TypeID
 	// Attached is the types of Types whose chunks the binding leaves to the type (Attached).
 	Attached map[seacast.TypeID]Attached
@@ -189,6 +190,19 @@ type Binding struct {
 	onRead, onHand atomic.Pointer[func(peer.ID, wire.Message)]
 }
 
+// typesOf is a Registry seen through the types the binding runs.
+type typesOf struct {
+	r     seacast.Registry
+	types []seacast.TypeID
+}
+
+func (o typesOf) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	if !slices.Contains(o.types, t) {
+		return nil, false
+	}
+	return o.r.Type(t)
+}
+
 // ErrTypes is a Config whose types the binding can't run: none, one other than the payload, several on
 // a node without relations or without a Registry, a type twice, an attached type not among them, or a
 // Registry that runs a type outside them (or, with several, lacks one of them).
@@ -244,6 +258,9 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 				return nil, fmt.Errorf("%w: the Registry and the types differ on type %d", ErrTypes, t)
 			}
 		}
+		// The node sees the Registry through Types: a type it gains later, which has no topic here,
+		// stays outside the node, and the payload registered late is found when it is.
+		cfg.Driver.Registry = typesOf{r, cfg.Types}
 	}
 	if cfg.TopicName == nil {
 		cfg.TopicName = DefaultTopicName

@@ -564,6 +564,35 @@ func TestPayloadRegisteredAfterNew(t *testing.T) {
 	nt.noFaults()
 }
 
+// growing runs the payload, and the column too once column is set.
+type growing struct{ column *atomic.Bool }
+
+func (r growing) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	return seacasttest.PayloadType{N: chunks}, t == seacast.TypePayload || t == seacast.TypeColumn && r.column.Load()
+}
+
+// TestRegistryGainsATypeInNew: a payload node whose Registry gains the column during New, after its
+// check (here from TopicName), runs the payload alone: it sends no JOIN of the column, which has no
+// topic, and keeps its link and delivers.
+func TestRegistryGainsATypeInNew(t *testing.T) {
+	var column atomic.Bool
+	nt := newNetWith(t, 2, func(i int, c *waggle.Config) {
+		if i == 0 {
+			c.Driver.Registry = growing{&column}
+			c.TopicName = func(t seacast.TypeID) string {
+				column.Store(true)
+				return waggle.DefaultTopicName(t)
+			}
+		}
+	})
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	nt.await(nt.publish(0, 1), 10*time.Second)
+	nt.await(nt.publish(1, 2), 10*time.Second)
+	nt.linked("after", 1, 1)
+	nt.noFaults()
+}
+
 // columnOnly runs the column alone.
 type columnOnly struct{}
 
