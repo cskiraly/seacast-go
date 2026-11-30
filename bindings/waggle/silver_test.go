@@ -65,9 +65,10 @@ type silverPeer struct {
 	out      map[string]network.Stream // its streams to our node, by topic
 	in       map[string]network.Stream // our node's streams to it, by topic
 	frames   []silverFrame
-	released bool        // control-topic messages go out (holdControl)
-	kept     []keptFrame // the control-topic messages held back, in order
-	chunksTo int         // the chunks it wrote on its chunk topic
+	released bool                      // control-topic messages go out (holdControl)
+	kept     []keptFrame               // the control-topic messages held back, in order
+	wrote    map[string]map[uint32]int // the chunks it wrote on its chunk topic, by group and index
+	readers  int                       // its readers of our node's streams still running
 }
 
 // keptFrame is a control-topic message the stand-in holds back (holdControl).
@@ -84,7 +85,8 @@ func newSilverPeer(t *testing.T, ctx context.Context, rec *seacasttest.Record, c
 	}
 	t.Cleanup(func() { h.Close() })
 	sp := &silverPeer{t: t, h: h, chunkTopic: chunkTopic, controlTopic: controlTopic, reads: map[string]bool{},
-		released: true, out: map[string]network.Stream{}, in: map[string]network.Stream{}}
+		released: true, out: map[string]network.Stream{}, in: map[string]network.Stream{},
+		wrote: map[string]map[uint32]int{}}
 	for _, r := range reads {
 		sp.reads[r] = true
 	}
@@ -100,8 +102,9 @@ func newSilverPeer(t *testing.T, ctx context.Context, rec *seacasttest.Record, c
 	}, DisconnectedF: func(n network.Network, c network.Conn) {
 		if n.Connectedness(c.RemotePeer()) != network.Connected {
 			sp.mu.Lock()
-			clear(sp.out) // its streams went with the connection
+			clear(sp.out) // its streams, and what it queued for them, went with the connection
 			clear(sp.in)
+			sp.kept = nil
 			sp.mu.Unlock()
 		}
 	}})
@@ -119,7 +122,8 @@ func (s silverSender) Send(ctx context.Context, msgs []wire.Message) error {
 		if err != nil {
 			return err
 		}
-		if _, ok := m.(wire.Chunk); !ok {
+		c, ok := m.(wire.Chunk)
+		if !ok {
 			if err := s.sp.writeControl(ctx, s.p, op); err != nil {
 				return err
 			}
@@ -133,7 +137,10 @@ func (s silverSender) Send(ctx context.Context, msgs []wire.Message) error {
 			return err
 		}
 		s.sp.mu.Lock()
-		s.sp.chunksTo++
+		if s.sp.wrote[string(c.Group)] == nil {
+			s.sp.wrote[string(c.Group)] = map[uint32]int{}
+		}
+		s.sp.wrote[string(c.Group)][c.Index]++
 		s.sp.mu.Unlock()
 	}
 	return nil
@@ -205,7 +212,31 @@ func (sp *silverPeer) stream(ctx context.Context, p peer.ID, topic string) (netw
 	return st, nil
 }
 
+// chunksOf is the chunks of group g the stand-in wrote: how many indices, and how many writes.
+func (sp *silverPeer) chunksOf(g string) (indices, writes int) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	for _, n := range sp.wrote[g] {
+		indices, writes = indices+1, writes+n
+	}
+	return indices, writes
+}
+
+func (sp *silverPeer) running() int {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	return sp.readers
+}
+
 func (sp *silverPeer) handle(st network.Stream) {
+	sp.mu.Lock()
+	sp.readers++
+	sp.mu.Unlock()
+	defer func() {
+		sp.mu.Lock()
+		sp.readers--
+		sp.mu.Unlock()
+	}()
 	p := st.Conn().RemotePeer()
 	r := bufio.NewReader(st)
 	sub := &pb.TopicSubscription{}
@@ -483,32 +514,36 @@ func TestSilverLinkDown(t *testing.T) {
 	}
 }
 
-// heldGroup publishes a group from the stand-in, whose control topic is held, and checks that our
-// node completes it only after release, and once.
+// heldGroup publishes a group from the stand-in, whose control topic is held. Our binding holds the
+// group's chunks, our node completes the group only after release, and once, from those chunks: the
+// stand-in writes none of them after release.
 func (sn *silverNet) heldGroup(seed byte, release func()) {
 	t := sn.t
 	t.Helper()
-	written := func() int {
-		sn.sp.mu.Lock()
-		defer sn.sp.mu.Unlock()
-		return sn.sp.chunksTo
-	}
-	before := written()
 	shards := seacasttest.Payload(seed, chunks)
 	if res, err := sn.sp.d.Publish(seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
 		t.Fatalf("publish from the stand-in: %+v, %v", res, err)
 	}
 	g := shards[0].Group
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && written()-before < chunks; {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if n, _ := sn.sp.chunksOf(string(g)); n == chunks {
+			break
+		}
+	}
+	if n, _ := sn.sp.chunksOf(string(g)); n != chunks {
+		t.Fatalf("the stand-in wrote %d of the group's %d chunks before its JOIN", n, chunks)
+	}
+	held := func() int { n, _ := waggle.Held(sn.b, sn.sp.h.ID()); return n }
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && held() < chunks; {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if n := written() - before; n < chunks {
-		t.Fatalf("the stand-in wrote %d chunks, want %d before its JOIN goes", n, chunks)
+	if n := held(); n < chunks {
+		t.Fatalf("our binding holds %d of the stand-in's messages, want its %d chunks", n, chunks)
 	}
-	time.Sleep(time.Second) // what our node would do with the chunks it read
 	if k := sn.rec.Completed(0, g); k != 0 {
 		t.Fatalf("our node completed the group %d times before the stand-in's JOIN", k)
 	}
+	_, before := sn.sp.chunksOf(string(g))
 	release()
 	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && sn.rec.Completed(0, g) == 0; {
 		time.Sleep(20 * time.Millisecond)
@@ -516,6 +551,9 @@ func (sn *silverNet) heldGroup(seed byte, release func()) {
 	time.Sleep(500 * time.Millisecond) // a second completion would come in this
 	if k := sn.rec.Completed(0, g); k != 1 {
 		t.Errorf("our node completed the group %d times after the JOIN, want 1", k)
+	}
+	if _, after := sn.sp.chunksOf(string(g)); after != before {
+		t.Errorf("the stand-in wrote %d more of the group's chunks after its JOIN, want none", after-before)
 	}
 	if f := sn.rec.Faults(); len(f) > 0 {
 		t.Errorf("faults: %v", f)
@@ -532,23 +570,22 @@ func TestSilverGate(t *testing.T) {
 }
 
 // TestSilverGateReconnect: after groups went both ways, the stand-in's connection goes, and comes
-// back with its control topic held. The stand-in's JOIN read on the old connection does not count:
-// our node takes the new group's chunks only after the new JOIN.
+// back at once with its control topic held. The stand-in's JOIN read on the old connection does not
+// count: our node takes the new group's chunks only after the new JOIN.
 func TestSilverGateReconnect(t *testing.T) {
 	c, ctl := waggle.DefaultTopicName(seacast.TypePayload), waggle.DefaultControlTopicName(seacast.TypePayload)
 	sn := newSilverNet(t, waggle.Config{Split: waggle.SplitControl}, c, ctl, c, ctl)
 	sn.deliver()
-	release := sn.sp.holdControl(t.Context())
 	if err := sn.sp.h.Network().ClosePeer(sn.h.ID()); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && len(sn.b.Peers()) != 0; {
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && (len(sn.b.Peers()) != 0 || sn.sp.running() != 0); {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if len(sn.b.Peers()) != 0 {
-		t.Fatal("our node's link stayed up after the connection closed")
+	if n, r := len(sn.b.Peers()), sn.sp.running(); n != 0 || r != 0 {
+		t.Fatalf("after the connection closed: our node has %d links, the stand-in %d readers", n, r)
 	}
-	time.Sleep(3 * waggle.DefaultPoll) // the polls that see the connection gone
+	release := sn.sp.holdControl(t.Context())
 	if err := sn.sp.h.Connect(t.Context(), peer.AddrInfo{ID: sn.h.ID(), Addrs: sn.h.Addrs()}); err != nil {
 		t.Fatal(err)
 	}

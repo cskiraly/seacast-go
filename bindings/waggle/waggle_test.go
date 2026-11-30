@@ -123,8 +123,8 @@ type net struct {
 
 func newNet(t *testing.T, n int) *net { return newNetWith(t, n, nil) }
 
-// newNetWith is newNet with set changing node i's driver.Config first, if set is not nil.
-func newNetWith(t *testing.T, n int, set func(i int, c *driver.Config)) *net {
+// newNetWith is newNet with set changing node i's waggle.Config first, if set is not nil.
+func newNetWith(t *testing.T, n int, set func(i int, c *waggle.Config)) *net {
 	nt := &net{t: t, rec: &seacasttest.Record{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -157,13 +157,13 @@ func newNetWith(t *testing.T, n int, set func(i int, c *driver.Config)) *net {
 			t.Fatal(err)
 		}
 		stops = append(stops, stop)
-		dc := driver.Config{Node: seacasttest.NodeConfig(),
+		cfg := waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
 			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
-			Events:   nt.rec.Events(i)}
+			Events:   nt.rec.Events(i)}}
 		if set != nil {
-			set(i, &dc)
+			set(i, &cfg)
 		}
-		b, err := waggle.New(h, w, waggle.Config{Driver: dc})
+		b, err := waggle.New(h, w, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -398,11 +398,20 @@ func TestDecodeBounds(t *testing.T) {
 
 // TestEncodeFailureRelinks publishes at node 0 a group whose chunks the encoding refuses (a header
 // one byte too long), with a ChunkID that lets the node take them: node 0's batch fails, its link
-// to node 1 goes down and comes back, and a valid group published after it reaches node 1.
+// to node 1 goes down and comes back, and a valid group published after it at either node reaches
+// the other. With a control topic, node 0 keeps node 1's JOIN through the relink: node 1 kept its
+// side of the link and sends no new one.
 func TestEncodeFailureRelinks(t *testing.T) {
-	nt := newNetWith(t, 2, func(i int, c *driver.Config) {
+	for _, split := range []waggle.Split{waggle.SplitNone, waggle.SplitControl} {
+		t.Run(fmt.Sprint("split", split), func(t *testing.T) { encodeFailureRelinks(t, split) })
+	}
+}
+
+func encodeFailureRelinks(t *testing.T, split waggle.Split) {
+	nt := newNetWith(t, 2, func(i int, c *waggle.Config) {
+		c.Split = split
 		if i == 0 {
-			c.ChunkID = func(c seacast.Chunk) (string, error) {
+			c.Driver.ChunkID = func(c seacast.Chunk) (string, error) {
 				return fmt.Sprintf("%x/%d/%d", []byte(c.Group), c.Index, len(c.Header)), nil
 			}
 		}
@@ -431,17 +440,52 @@ func TestEncodeFailureRelinks(t *testing.T) {
 		t.Fatal("node 0's link did not go down after its batch failed to encode")
 	}
 	nt.settle(1, 1)
-	g := nt.publish(0, 3)
-	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && nt.rec.Completed(1, g) == 0; {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if k := nt.rec.Completed(1, g); k != 1 {
-		t.Errorf("node 1 completed the valid group %d times, want 1", k)
+	for _, src := range []int{0, 1} {
+		g := nt.publish(src, byte(3+src))
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && nt.rec.Completed(1-src, g) == 0; {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if k := nt.rec.Completed(1-src, g); k != 1 {
+			t.Errorf("node %d completed node %d's valid group %d times, want 1", 1-src, src, k)
+		}
 	}
 }
 
 // TestControlTopicFollowsTopicName checks that the control topic's default name is the configured
 // topic name and "/control", so that bindings with names of their own don't collide on one Waggle.
+// TestGateNeedsRelations: a binding with a control topic gates where its node keeps relations, and
+// only there, since without them no node sends a JOIN.
+func TestGateNeedsRelations(t *testing.T) {
+	h, err := libp2p.New(libp2p.NoListenAddrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	w := gw.NewWaggle()
+	w.Start()
+	defer w.Close()
+	for _, c := range []struct {
+		split            waggle.Split
+		relations, gated bool
+	}{
+		{waggle.SplitNone, true, false},
+		{waggle.SplitControl, true, true},
+		{waggle.SplitUrgent, true, true},
+		{waggle.SplitControl, false, false},
+	} {
+		nc := seacasttest.NodeConfig()
+		nc.Relations = c.relations
+		b, err := waggle.New(h, w, waggle.Config{Split: c.split, Driver: driver.Config{Node: nc,
+			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, gated := waggle.Held(b, ""); gated != c.gated {
+			t.Errorf("split %d, relations %v: gated %v, want %v", c.split, c.relations, gated, c.gated)
+		}
+	}
+}
+
 func TestControlTopicFollowsTopicName(t *testing.T) {
 	name := func(ty seacast.TypeID) string { return fmt.Sprintf("/custom/%d", ty) }
 	run := func(taken string) error {

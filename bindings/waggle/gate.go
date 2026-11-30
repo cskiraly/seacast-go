@@ -11,8 +11,9 @@ import (
 
 // gate holds what a peer sends on a type's topic until the peer's JOIN has been read, where a type
 // has a control topic too. The two topics are separate streams, with no order between them, and the
-// node's link starts with the peer's JOIN. A peer's JOIN counts until its connection goes: only then
-// is the peer sure to start its link again with a new JOIN, which the gate passes in any case.
+// node's link starts with the peer's JOIN, where the node keeps its relations. A peer's JOIN counts
+// until its connection goes (prune, at each disconnect): only then is the peer sure to start its link
+// again with a new JOIN, which the gate passes in any case.
 type gate struct {
 	mu     sync.Mutex
 	joined map[peer.ID]bool           // peers whose JOIN was read since they last connected
@@ -25,7 +26,8 @@ func newGate() *gate {
 
 // read hands deliver m, which p sent on the type's topic (onTopic) or on its control topic, or holds
 // it. A JOIN is never held, and p's held messages follow it, in the order read. A message held
-// beyond driver.EarlyFrames for p, or for a peer beyond driver.EarlyPeers, is dropped. read stops at
+// beyond driver.EarlyFrames-1 for p, or for a peer beyond driver.EarlyPeers, is dropped, so that the
+// JOIN and what follows it fit in what the driver keeps for a link not yet up. read stops at
 // deliver's first error and returns it.
 func (g *gate) read(p peer.ID, onTopic bool, m wire.Message, deliver func(wire.Message) error) error {
 	g.mu.Lock()
@@ -48,7 +50,7 @@ func (g *gate) read(p peer.ID, onTopic bool, m wire.Message, deliver func(wire.M
 		return deliver(m)
 	}
 	kept, ok := g.held[p]
-	if (!ok && len(g.held) >= driver.EarlyPeers) || len(kept) >= driver.EarlyFrames {
+	if (!ok && len(g.held) >= driver.EarlyPeers) || len(kept) >= driver.EarlyFrames-1 {
 		return nil
 	}
 	g.held[p] = append(kept, m)

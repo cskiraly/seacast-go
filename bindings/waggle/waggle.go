@@ -15,9 +15,11 @@
 // (an option proposed to go-waggle) the node's own subscription does, when the peer connects. The
 // node's JOIN, the first message on a new link, goes on the control topic, if there is one, and is
 // the first the peer reads there. A type's two topics are separate streams, so what a peer sends on
-// the type's topic is held until its JOIN has been read (within driver.EarlyFrames and
-// driver.EarlyPeers). It is held again once the peer's connection goes: a link the binding takes
-// down while the connection stays may come back without a new JOIN from the peer (below).
+// the type's topic is held until its JOIN has been read, where the node keeps its relations (within
+// driver.EarlyFrames and driver.EarlyPeers). It is held again once the peer's connection goes: a
+// link the binding takes down while the connection stays may come back without a new JOIN from the
+// peer (below). What Waggle had read from a connection before it closed can still follow the next
+// connection's JOIN, since Waggle reports a message by peer, not by connection.
 //
 // Each message is one ObjectPieces (§3): objectID is the message's 35-byte group id, or the one
 // byte 0x00 for JOIN, GRAFT and PRUNE, which name no group; piecesMetadata is the encoded message,
@@ -119,7 +121,8 @@ const (
 	SplitControl
 	// SplitUrgent puts the node's urgent lane on the control topic: JOINs and holdings (HAVEs without
 	// the offer flag, seacast.md §4.11). Every other message, an offer among them, goes on the type's
-	// topic with the chunks.
+	// topic with the chunks. It regroups the messages and writes them in the same order as the other
+	// splits: the driver writes one batch per link at a time.
 	SplitUrgent
 )
 
@@ -197,8 +200,8 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		}
 	}
 	var g *gate
-	if cfg.Split != SplitNone {
-		g = newGate()
+	if cfg.Split != SplitNone && cfg.Driver.Node.Relations {
+		g = newGate() // without relations no node sends a JOIN to wait for
 	}
 	if cfg.SendQueue == 0 {
 		cfg.SendQueue = DefaultSendQueue
@@ -296,6 +299,13 @@ func (b *Binding) Run(ctx context.Context) error {
 		}
 		b.topics = append(b.topics, topic)
 	}
+	if b.gate != nil {
+		nb := &network.NotifyBundle{DisconnectedF: func(n network.Network, _ network.Conn) {
+			b.gate.prune(func(p peer.ID) bool { return n.Connectedness(p) == network.Connected })
+		}}
+		b.h.Network().Notify(nb)
+		defer b.h.Network().StopNotify(nb)
+	}
 	var wg sync.WaitGroup
 	for i, t := range b.topics {
 		t.Subscribe()
@@ -349,9 +359,6 @@ func (b *Binding) watch(ctx context.Context) {
 			}
 		}
 		b.mu.Unlock()
-		if b.gate != nil {
-			b.gate.prune(func(p peer.ID) bool { return b.h.Network().Connectedness(p) == network.Connected })
-		}
 		for _, p := range gone {
 			b.mu.Lock()
 			s := b.senders[p]

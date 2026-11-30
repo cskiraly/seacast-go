@@ -59,7 +59,7 @@ func TestGateHoldsUntilJoin(t *testing.T) {
 	}
 }
 
-// TestGateBounds: at most driver.EarlyFrames messages per peer, and driver.EarlyPeers peers, are
+// TestGateBounds: at most driver.EarlyFrames-1 messages per peer, and driver.EarlyPeers peers, are
 // held; the rest are dropped.
 func TestGateBounds(t *testing.T) {
 	r := newGateRun()
@@ -67,8 +67,8 @@ func TestGateBounds(t *testing.T) {
 		r.read("a", true, gateChunk(uint32(i)))
 	}
 	r.read("a", true, wire.Join{})
-	if n := len(r.got["a"]); n != 1+driver.EarlyFrames {
-		t.Errorf("a got %d messages, want its JOIN and %d held", n, driver.EarlyFrames)
+	if n := len(r.got["a"]); n != driver.EarlyFrames {
+		t.Errorf("a got %d messages, want its JOIN and %d held", n, driver.EarlyFrames-1)
 	}
 	for i := range driver.EarlyPeers + 1 {
 		r.read(peer.ID(fmt.Sprint("p", i)), true, gateChunk(0))
