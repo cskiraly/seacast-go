@@ -94,9 +94,9 @@ const MinWriteTimeout = 11 * time.Second
 type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
-	// Types is the object types the node runs: the payload alone, or several types. Nil: the payload
-	// alone. The node sends its JOINs in the types' numbers' order; a new link is handed the peer's
-	// kept JOINs in Types' order. A control topic (Split) takes the payload alone.
+	// Types is the object types the node runs. Nil: the payload alone. With relations, the payload
+	// alone or several types, and a control topic (Split) takes the payload alone. The node sends its
+	// JOINs in the types' numbers' order; a new link is handed the peer's kept JOINs in Types' order.
 	Types []seacast.TypeID
 	// Attached is the types of Types whose chunks the binding leaves to the type (Attached).
 	Attached map[seacast.TypeID]Attached
@@ -143,8 +143,9 @@ const (
 	SplitUrgent
 )
 
-// ErrSplit is a Config whose Split is none of the three.
-var ErrSplit = errors.New("waggle: unknown Split")
+// ErrSplit is a Config whose Split the binding can't run: none of the three, or a control topic on a
+// node that runs several types and keeps relations.
+var ErrSplit = errors.New("waggle: a Split the binding can't run")
 
 // DefaultTopicName is the topic of type t: "/seacast/2.0.0/type/" and t's number.
 func DefaultTopicName(t seacast.TypeID) string { return fmt.Sprintf("/seacast/2.0.0/type/%d", t) }
@@ -188,29 +189,32 @@ type Binding struct {
 	onRead, onHand atomic.Pointer[func(peer.ID, wire.Message)]
 }
 
-// ErrTypes is a Config whose types are not consistent: none, one other than the payload (the node
-// keeps its relations per type only when it runs several), a type twice, an attached type not among
-// them, or a Registry that runs other types than they name.
+// ErrTypes is a Config whose types are not consistent: none, one other than the payload on a node that
+// keeps relations (it keeps them per type only when it runs several), a type twice, an attached type
+// not among them, or a Registry that runs other types than they name.
 var ErrTypes = errors.New("waggle: inconsistent types")
 
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
 // for a Config whose Types, Attached and driver Registry disagree.
 func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Split > SplitUrgent {
-		return nil, ErrSplit
+		return nil, fmt.Errorf("%w: unknown value %d", ErrSplit, cfg.Split)
 	}
 	if cfg.Types == nil {
 		cfg.Types = []seacast.TypeID{seacast.TypePayload}
 	}
 	// The binding keeps its own copies: its readers and senders read both while it runs.
 	cfg.Types, cfg.Attached = slices.Clone(cfg.Types), maps.Clone(cfg.Attached)
+	// With relations, the node sends a JOIN per type only when it runs several (a lone type's would
+	// name the payload), and the gate waits for one JOIN per peer. Without, it sends none.
+	relations := cfg.Driver.Node.Relations
 	switch {
 	case len(cfg.Types) == 0:
 		return nil, fmt.Errorf("%w: no type", ErrTypes)
-	case len(cfg.Types) == 1 && cfg.Types[0] != seacast.TypePayload:
-		return nil, fmt.Errorf("%w: type %d alone", ErrTypes, cfg.Types[0])
-	case len(cfg.Types) > 1 && cfg.Split != SplitNone:
-		return nil, fmt.Errorf("%w with several types", ErrSplit) // its gate waits for one JOIN per peer
+	case relations && len(cfg.Types) == 1 && cfg.Types[0] != seacast.TypePayload:
+		return nil, fmt.Errorf("%w: type %d alone, with relations", ErrTypes, cfg.Types[0])
+	case relations && len(cfg.Types) > 1 && cfg.Split != SplitNone:
+		return nil, fmt.Errorf("%w: a control topic with several types and relations", ErrSplit)
 	}
 	for i, t := range cfg.Types {
 		if slices.Contains(cfg.Types[:i], t) {

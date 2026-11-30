@@ -500,6 +500,21 @@ func TestNewRefuses(t *testing.T) {
 	if !errors.Is(err, waggle.ErrSplit) {
 		t.Errorf("a control topic with both types: %v, want ErrSplit", err)
 	}
+	// Without relations no JOIN goes out and no gate waits: a lone column, and a control topic with
+	// both types, run.
+	push := seacasttest.NodeConfig()
+	push.Relations = false
+	for _, split := range []waggle.Split{waggle.SplitNone, waggle.SplitControl, waggle.SplitUrgent} {
+		for name, c := range map[string]waggle.Config{
+			"the column alone": {Types: []seacast.TypeID{seacast.TypeColumn}, Driver: driver.Config{Node: push, Registry: columnOnly{}}},
+			"both":             {Types: both, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
+		} {
+			c.Split = split
+			if _, err := waggle.New(nil, nil, c); err != nil {
+				t.Errorf("%s without relations, Split %d: %v", name, split, err)
+			}
+		}
+	}
 }
 
 // columnOnly runs the column alone.
