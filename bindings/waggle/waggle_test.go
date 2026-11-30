@@ -121,6 +121,8 @@ type net struct {
 	hosts []host.Host
 	bs    []*waggle.Binding
 	rec   *seacasttest.Record
+
+	violations atomic.Int32 // what the bindings reported to Config.Violation
 }
 
 func newNet(t *testing.T, n int) *net { return newNetWith(t, n, nil) }
@@ -161,7 +163,8 @@ func newNetWith(t *testing.T, n int, set func(i int, c *waggle.Config)) *net {
 		stops = append(stops, stop)
 		cfg := waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(),
 			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
-			Events:   nt.rec.Events(i)}}
+			Events:   nt.rec.Events(i)},
+			Violation: func(peer.ID, error) { nt.violations.Add(1) }}
 		if set != nil {
 			set(i, &cfg)
 		}
@@ -211,6 +214,9 @@ func (nt *net) noFaults() {
 	nt.t.Helper()
 	if f := nt.rec.Faults(); len(f) > 0 {
 		nt.t.Errorf("faults: %v", f)
+	}
+	if v := nt.violations.Load(); v > 0 {
+		nt.t.Errorf("%d violations", v)
 	}
 }
 
@@ -480,6 +486,8 @@ func TestNewRefuses(t *testing.T) {
 		{"a type twice", []seacast.TypeID{seacast.TypePayload, seacast.TypePayload}, reg, nil, false},
 		{"both, the column attached", both, twoTypes{}, map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: nil}, true},
 		{"an attached type not run", nil, reg, map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: nil}, false},
+		{"no type", []seacast.TypeID{}, nil, nil, false},
+		{"the column alone, with a Registry of it", []seacast.TypeID{seacast.TypeColumn}, columnOnly{}, nil, false},
 	} {
 		_, err := waggle.New(nil, nil, waggle.Config{Types: c.types, Attached: c.attached,
 			Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: c.reg}})
@@ -487,6 +495,18 @@ func TestNewRefuses(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 	}
+	_, err := waggle.New(nil, nil, waggle.Config{Types: both, Split: waggle.SplitUrgent,
+		Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: twoTypes{}}})
+	if !errors.Is(err, waggle.ErrSplit) {
+		t.Errorf("a control topic with both types: %v, want ErrSplit", err)
+	}
+}
+
+// columnOnly runs the column alone.
+type columnOnly struct{}
+
+func (columnOnly) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	return seacasttest.PayloadType{N: chunks}, t == seacast.TypeColumn
 }
 
 // TestEncodeOwnsObjectID changes one encoded JOIN's objectID, and the next JOIN's is still 0x00.

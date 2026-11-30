@@ -94,8 +94,9 @@ const MinWriteTimeout = 11 * time.Second
 type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
-	// Types is the object types the node runs, in the order their JOINs go out. Nil: the payload
-	// alone.
+	// Types is the object types the node runs: the payload alone, or several types. Nil: the payload
+	// alone. The node sends its JOINs in the types' numbers' order; a new link is handed the peer's
+	// kept JOINs in Types' order. A control topic (Split) takes the payload alone.
 	Types []seacast.TypeID
 	// Attached is the types of Types whose chunks the binding leaves to the type (Attached).
 	Attached map[seacast.TypeID]Attached
@@ -187,7 +188,8 @@ type Binding struct {
 	onRead, onHand atomic.Pointer[func(peer.ID, wire.Message)]
 }
 
-// ErrTypes is a Config whose types are not consistent: a type twice, an attached type not among
+// ErrTypes is a Config whose types are not consistent: none, one other than the payload (the node
+// keeps its relations per type only when it runs several), a type twice, an attached type not among
 // them, or a Registry that runs other types than they name.
 var ErrTypes = errors.New("waggle: inconsistent types")
 
@@ -200,6 +202,16 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Types == nil {
 		cfg.Types = []seacast.TypeID{seacast.TypePayload}
 	}
+	// The binding keeps its own copies: its readers and senders read both while it runs.
+	cfg.Types, cfg.Attached = slices.Clone(cfg.Types), maps.Clone(cfg.Attached)
+	switch {
+	case len(cfg.Types) == 0:
+		return nil, fmt.Errorf("%w: no type", ErrTypes)
+	case len(cfg.Types) == 1 && cfg.Types[0] != seacast.TypePayload:
+		return nil, fmt.Errorf("%w: type %d alone", ErrTypes, cfg.Types[0])
+	case len(cfg.Types) > 1 && cfg.Split != SplitNone:
+		return nil, fmt.Errorf("%w with several types", ErrSplit) // its gate waits for one JOIN per peer
+	}
 	for i, t := range cfg.Types {
 		if slices.Contains(cfg.Types[:i], t) {
 			return nil, fmt.Errorf("%w: type %d twice", ErrTypes, t)
@@ -211,7 +223,7 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		}
 	}
 	if len(cfg.Attached) > 0 {
-		cfg.Driver.ChunkID = chunkIDs(maps.Clone(cfg.Attached), cfg.Driver.ChunkID)
+		cfg.Driver.ChunkID = chunkIDs(cfg.Attached, cfg.Driver.ChunkID)
 	}
 	if r := cfg.Driver.Registry; r != nil {
 		for t := range 256 {

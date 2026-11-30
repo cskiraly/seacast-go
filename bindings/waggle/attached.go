@@ -79,16 +79,25 @@ func (b *Binding) encode(p peer.ID, m wire.Message) (*pb.ObjectPieces, seacast.T
 
 // decode is the message op carries, read from p on a topic of type t: Decode's, or for a chunk of an
 // attached type its Read's. skip is a chunk its type did not admit, dropped without a fault. An
-// attached type is told of each chunk of it p sends, before Read, and of each holding.
+// attached type's chunks come in its own kind only: a chunk of another kind on its topic is a
+// violation. An attached type is told of each chunk of it p sends, before Read, and of each holding.
 func (b *Binding) decode(p peer.ID, t seacast.TypeID, op *pb.ObjectPieces) (m wire.Message, skip bool, err error) {
 	a := b.cfg.Attached[t]
 	md := op.GetPiecesMetadata()
 	if a == nil || len(md) == 0 || wire.Kind(md[0]) != wire.KindPayloadChunk {
 		m, err := Decode(t, op)
-		if h, ok := m.(wire.Have); ok && err == nil && a != nil && !h.Offer {
-			a.Told(h.Group, p)
+		if err != nil || a == nil {
+			return m, false, err
 		}
-		return m, false, err
+		switch m := m.(type) {
+		case wire.Chunk: // a chunk of another kind would pass the type by
+			return nil, false, wire.ErrViolation
+		case wire.Have:
+			if !m.Offer {
+				a.Told(m.Group, p)
+			}
+		}
+		return m, false, nil
 	}
 	if len(md)+len(op.GetPieces()) > wire.MaxFrameLen || len(op.GetPieces()) == 0 {
 		return nil, false, wire.ErrViolation

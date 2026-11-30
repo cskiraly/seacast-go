@@ -215,6 +215,33 @@ func TestAttachedWireForm(t *testing.T) {
 	}
 }
 
+// TestAttachedTakesItsKindOnly: a chunk of another kind on an attached type's topic, which would pass
+// the type's Read by, is a violation; here a cell (kind 0x07) on an attached column's topic.
+func TestAttachedTakesItsKindOnly(t *testing.T) {
+	a := newTagged()
+	b, err := waggle.New(nil, nil, waggle.Config{Types: []seacast.TypeID{seacast.TypePayload, seacast.TypeColumn},
+		Attached: map[seacast.TypeID]waggle.Attached{seacast.TypeColumn: a},
+		Driver:   driver.Config{Node: seacasttest.NodeConfig(), Registry: twoTypes{}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cell := wire.Chunk{Group: seacast.NewGroupID(seacast.TypeColumn, [32]byte{0xc0}, 2), Index: 1,
+		Data: make([]byte, wire.BytesPerCell), Proof: make([]byte, wire.KZGProofLen)}
+	op, _, err := waggle.Encode(cell)
+	if err != nil || op.GetPiecesMetadata()[0] != byte(wire.KindCellChunk) {
+		t.Fatalf("encode a cell: %v, %v", op, err)
+	}
+	if m, err := waggle.Decode(seacast.TypeColumn, op); err != nil {
+		t.Fatalf("the cell is not one Decode takes: %v, %v", m, err)
+	}
+	if m, _, err := waggle.DecodeFrom(b, "from", seacast.TypeColumn, op); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("a cell on the attached column's topic: a %T, %v, want a violation", m, err)
+	}
+	if a.read.Load() != 0 {
+		t.Errorf("the type read %d chunks", a.read.Load())
+	}
+}
+
 // TestKeptJoinsPerType: a peer with no link that JOINs on each of the node's types has each JOIN
 // kept for its next link, apart from its messages; a JOIN of a type the node doesn't run is kept
 // among them.
