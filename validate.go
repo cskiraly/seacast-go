@@ -53,7 +53,7 @@ func (n *Node[P]) validate(p P, end End, c Chunk, mid string, gate uint64) {
 		panic("seacast: a chunk of a type the node doesn't run, handed to the validator")
 	}
 	n.op++
-	tok := Token{Group: n.groupToken(c.Group), Op: n.op}
+	tok := Token{Group: n.takeToken(c.Group), Op: n.op}
 	if n.validating == nil {
 		n.validating, n.validatingIDs = map[uint64]validation[P]{}, map[string]uint64{}
 	}

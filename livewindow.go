@@ -127,14 +127,13 @@ func (n *Node[P]) AdvanceSlot(now time.Time, slot uint64) bool {
 	return true
 }
 
-// forgetTombstone drops g's tombstone, which the window has passed: the window keeps g out. A group
-// its type places keeps out for good, and its lifetimes go too; a group its type cannot place may
-// come back, and its lifetimes stay, so that an attempt of an earlier one stays stale.
+// forgetTombstone drops g's tombstone, which the window has passed: the window keeps g out, and its
+// lifetime's number goes. A group its type places keeps out for good; a group its type cannot place
+// may come back, and its new lifetime takes a new number, so that an attempt of an earlier one stays
+// stale.
 func (n *Node[P]) forgetTombstone(g GroupID) {
 	delete(n.expired, g)
-	if _, placed := n.slotOf(g); placed {
-		delete(n.lives, g)
-	}
+	delete(n.lives, g)
 	n.w.forgetExpired(g)
 }
 

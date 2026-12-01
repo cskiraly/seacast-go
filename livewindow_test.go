@@ -101,12 +101,13 @@ func TestLiveWindowTombstone(t *testing.T) {
 }
 
 // TestLiveWindowUnplaced: a group its type cannot place keeps the slot the node met it at; when the
-// window passes that slot it expires and its tombstone goes, but its lifetimes stay, and it may come
-// back.
+// window passes that slot it expires, and its tombstone and its lifetime's number go. It may come
+// back, under a new number: a token of its first lifetime matches neither.
 func TestLiveWindowUnplaced(t *testing.T) {
 	r, _, _ := windowRig(t)
 	h := rigGroup(2)             // not placed
 	r.frame("B", rigChunk(h, 0)) // met before the node had a slot
+	first := r.n.takeToken(h)    // as a retry armed in its first lifetime
 	r.n.AdvanceSlot(r.now, 10)
 	if s := r.n.regSlot[h]; s != 10 {
 		t.Fatalf("a group met before the first slot has slot %d, want 10", s)
@@ -115,12 +116,15 @@ func TestLiveWindowUnplaced(t *testing.T) {
 	if r.n.expired[h] || r.n.mine[h] != nil {
 		t.Fatalf("after the window: tombstone %v, holding %+v", r.n.expired[h], r.n.mine[h])
 	}
-	if r.n.lives[h] == 0 {
-		t.Fatal("an unplaced group's lifetimes went")
+	if _, ok := r.n.lives[h]; ok {
+		t.Fatal("an unplaced group's lifetime number stayed after its tombstone went")
 	}
 	r.frame("C", rigChunk(h, 1))
 	if !r.n.mine.Held(h, 1) {
 		t.Fatal("an unplaced group did not come back")
+	}
+	if again := r.n.takeToken(h); again == first || r.n.groupToken(h) == first {
+		t.Fatalf("the group came back under its first lifetime's token %v", first)
 	}
 }
 

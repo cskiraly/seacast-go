@@ -75,3 +75,43 @@ func TestOwnHeartbeatAges(t *testing.T) {
 	}
 	t.Logf("states: %q", states[false])
 }
+
+// TestWindowForgetsGroups: a node with a live window and HAVE_TTL, on its own heartbeat, takes groups
+// through their slots, placed and not, each with a chunk stored, a peer's holding and an answer
+// counted. Once the window has passed them, and the peer's holdings their HAVE_TTL, the node keeps no
+// entry of any: no tombstone, no lifetime's number, no slot met, no answer count, and nothing of their
+// chunks, ids or holdings.
+func TestWindowForgetsGroups(t *testing.T) {
+	cfg := Config{Duty: DutyForward, RNode: 2, LiveWindow: 2, HaveTTL: 2, Heartbeat: time.Second, Retransmissions: 3}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B", "C")
+	r.slots = map[GroupID]uint64{}
+	r.n.AdvanceSlot(r.now, 1)
+	for k := range byte(12) {
+		g := rigGroup(k + 1)
+		if k%2 == 0 {
+			r.slots[g] = uint64(k) + 1 // placed at its slot; the others take the slot the node met them at
+		}
+		r.n.AdvanceSlot(r.now, uint64(k)+1)
+		r.frame("B", rigChunk(g, 0), Have{Group: g, Bits: bitsOf(0, 1)})
+		r.frame("C", Want{Group: g, Bits: bitsOf(0)})
+		r.drain("B", nil)
+		r.drain("C", nil)
+		if !r.n.mine.Held(g, 0) || len(r.n.serveTx[g]) == 0 {
+			t.Fatalf("group %d: held %v, answer counts %v", k+1, r.n.mine.Held(g, 0), r.n.serveTx[g])
+		}
+		r.takeTokenOf(g)
+	}
+	r.n.AdvanceSlot(r.now, 30)
+	r.advance(3 * time.Second)
+	left := map[string]int{"expired": len(r.n.expired), "lives": len(r.n.lives), "regSlot": len(r.n.regSlot),
+		"serveTx": len(r.n.serveTx), "mine": len(r.n.mine), "chunks": len(r.n.chunks), "ids": len(r.n.ids),
+		"open": len(r.n.open), "met": len(r.n.met), "peers": len(r.n.peers)}
+	for name, k := range left {
+		if k != 0 {
+			t.Errorf("%s keeps %d entries once the window has passed every group", name, k)
+		}
+	}
+}
+
+// takeTokenOf takes a token of g's lifetime, as an arrival or a retry timer does.
+func (r *nodeRig) takeTokenOf(g GroupID) { r.n.takeToken(g) }

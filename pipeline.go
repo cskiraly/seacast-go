@@ -96,10 +96,11 @@ func (n *Node[P]) Admit(now time.Time, end End, c Chunk, id string) (Admission, 
 	n.now = now
 	n.op++
 	p, ok := n.endPeer[end]
-	a := Attempt[P]{End: end, Peer: p, ID: id, Op: n.op, Group: n.groupToken(c.Group)}
+	a := Attempt[P]{End: end, Peer: p, ID: id, Op: n.op}
 	if !ok {
 		return AdmitDrop, a
 	}
+	a.Group = n.takeToken(c.Group)
 	return n.admit(a, c, false), a
 }
 
@@ -402,10 +403,10 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 		return
 	}
 	if n.expired == nil {
-		n.expired, n.lives = map[GroupID]bool{}, map[GroupID]uint64{}
+		n.expired = map[GroupID]bool{}
 	}
 	n.expired[g] = true
-	n.lives[g]++
+	n.numberLife(g)
 	n.dropStaleWaits()
 	n.w.noteExpired(g)
 	n.forgetQueued(g)
@@ -468,9 +469,27 @@ func (n *Node[P]) forgetIDs(g GroupID) {
 	}
 }
 
-// groupToken is g's lifetime as it stands.
+// groupToken is g's lifetime as it stands, to check a token against: zero, which no token taken
+// has, where g's lifetime has no number.
 func (n *Node[P]) groupToken(g GroupID) GroupToken {
 	return GroupToken{Group: g, life: n.lives[g]}
+}
+
+// takeToken is g's lifetime as it stands, numbered now if it has no number yet.
+func (n *Node[P]) takeToken(g GroupID) GroupToken {
+	if n.lives[g] == 0 {
+		n.numberLife(g)
+	}
+	return n.groupToken(g)
+}
+
+// numberLife gives g's lifetime from now a number no lifetime of any group has had.
+func (n *Node[P]) numberLife(g GroupID) {
+	if n.lives == nil {
+		n.lives = map[GroupID]uint64{}
+	}
+	n.lifeSeq++
+	n.lives[g] = n.lifeSeq
 }
 
 // nodeAdmitEnv is Admit's DeferEnv: the gate, not level 1, which is the host's. A chunk whose gate

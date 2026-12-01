@@ -538,7 +538,7 @@ func (n *Node[P]) stopPull(g GroupID) bool {
 }
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
 	e.n.count(nrRetryDeferred)
-	n, tok := e.n, e.n.groupToken(g)
+	n, tok := e.n, e.n.takeToken(g)
 	n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retryIn(tok, i) })
 }
 func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {

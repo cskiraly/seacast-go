@@ -124,10 +124,13 @@ type Node[P cmp.Ordered] struct {
 	released bool
 	// open is the groups known: open from the start (Known).
 	open map[GroupID]bool
-	// expired is the groups past their active lifetime (their tombstones), and lives the lifetimes
-	// each group has ended: an Attempt's GroupToken. op numbers the host's arrivals (Admit).
+	// expired is the groups past their active lifetime (their tombstones), and lives the number of
+	// each group's current lifetime, from lifeSeq: an Attempt's GroupToken. A lifetime is numbered
+	// when a token is first taken of it, and at an expiry; the number goes with the tombstone, and no
+	// later lifetime has it. op numbers the host's arrivals (Admit).
 	expired map[GroupID]bool
 	lives   map[GroupID]uint64
+	lifeSeq uint64
 	op      uint64
 	// slot is the node's current slot, once slotKnown (AdvanceSlot), and regSlot the slot the node
 	// met each group at, for the live window (LiveWindow).
@@ -572,7 +575,7 @@ func (n *Node[P]) armRetries(asks []AskItem) {
 		if a.Ask.Stock {
 			continue
 		}
-		tok, i := n.groupToken(a.Ask.Cell.Group), a.Ask.Cell.Index
+		tok, i := n.takeToken(a.Ask.Cell.Group), a.Ask.Cell.Index
 		n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retryIn(tok, i) })
 	}
 }

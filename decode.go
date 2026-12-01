@@ -95,7 +95,7 @@ func (n *Node[P]) startDecode(g GroupID, op uint64) (int, bool) {
 			held = append(held, k)
 		}
 	}
-	n.worker.Decode(Token{Group: n.groupToken(g), Op: op}, DecodeJob{Group: g, Held: held, Work: d.Decode(g, held)})
+	n.worker.Decode(Token{Group: n.takeToken(g), Op: op}, DecodeJob{Group: g, Held: held, Work: d.Decode(g, held)})
 	return len(held), true
 }
 
