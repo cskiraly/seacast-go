@@ -773,25 +773,12 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped []int, 
 			skipped = append(skipped, k) // its type does not write it to the peer now
 			continue
 		}
-		i := s.b.topicOf(m, t)
-		if i < 0 {
-			return skipped, errNoTopic
-		}
-		if err := s.await(ctx, func() bool { return s.queued(i) < s.b.cfg.SendQueue }); err != nil {
+		if err := s.queue(ctx, m, t, op); err != nil {
+			// Its type took op as written to the peer, which never gets it, on this link or on one
+			// that came up meanwhile: a claim it carried must go with the type's next write.
+			s.b.tellLinked(s.p)
 			return skipped, err
 		}
-		if err := ctx.Err(); err != nil {
-			return skipped, err // the link went down: Waggle would queue to the peer's next stream
-		}
-		select {
-		case <-s.dead:
-			return skipped, errFailed
-		default:
-		}
-		s.mu.Lock()
-		s.sent[i]++
-		s.mu.Unlock()
-		s.b.topics[i].SendMessage(s.p, op)
 	}
 	return skipped, s.await(ctx, func() bool {
 		for i := range s.sent {
@@ -801,6 +788,31 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped []int, 
 		}
 		return true
 	})
+}
+
+// queue hands op, message m's form on type t's topic, to Waggle once the topic's queue to the peer
+// has room.
+func (s *sender) queue(ctx context.Context, m wire.Message, t seacast.TypeID, op *pb.ObjectPieces) error {
+	i := s.b.topicOf(m, t)
+	if i < 0 {
+		return errNoTopic
+	}
+	if err := s.await(ctx, func() bool { return s.queued(i) < s.b.cfg.SendQueue }); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err // the link went down: Waggle would queue to the peer's next stream
+	}
+	select {
+	case <-s.dead:
+		return errFailed
+	default:
+	}
+	s.mu.Lock()
+	s.sent[i]++
+	s.mu.Unlock()
+	s.b.topics[i].SendMessage(s.p, op)
+	return nil
 }
 
 // await waits until ok holds, ctx ends, or WriteTimeout passes with no message written.
