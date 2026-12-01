@@ -37,10 +37,11 @@ type Attached interface {
 }
 
 // LinkAware is an Attached type that is told when a peer may lack what the type wrote to it: at each
-// new link to the peer, before anything is written on it, and when a chunk the type wrote was not
-// handed to Waggle. What was written to the peer on an earlier link may not have reached it: a link
-// fails with its writes queued, or Waggle replaces its stream. A type that writes something to a
-// peer once, such as a claim with the group's first chunk, writes it again after Linked.
+// new link to the peer, before anything is written on it, and when a message to the peer was not
+// handed to Waggle, whichever type it was of. What was written to the peer on an earlier link may
+// not have reached it: a link fails with its writes queued, or Waggle replaces its stream. A type
+// that writes something to a peer once, such as a claim with the group's first chunk, writes it
+// again after Linked; a notice that was not needed costs only that.
 type LinkAware interface {
 	Linked(p peer.ID)
 }

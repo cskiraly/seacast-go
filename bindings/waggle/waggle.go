@@ -774,8 +774,9 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped []int, 
 			continue
 		}
 		if err := s.queue(ctx, m, t, op); err != nil {
-			// Its type took op as written to the peer, which never gets it, on this link or on one
-			// that came up meanwhile: a claim it carried must go with the type's next write.
+			// The peer never gets op, on this link or on one that came up meanwhile. A type that
+			// wrote it takes it as written, so a claim it carried must go with the type's next
+			// write; for any other message the notice costs at most a claim written again.
 			s.b.tellLinked(s.p)
 			return skipped, err
 		}
