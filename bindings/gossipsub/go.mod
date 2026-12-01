@@ -2,10 +2,8 @@ module github.com/cskiraly/seacast-go/bindings/gossipsub
 
 go 1.26.6
 
-// The driver needs a go-libp2p-pubsub with RouterHooks, which no release has yet: until one does,
-// build it in a workspace with that version.
 require (
-	github.com/cskiraly/seacast-go v0.2.0
+	github.com/cskiraly/seacast-go v0.5.0
 	github.com/libp2p/go-libp2p v0.51.0
 	github.com/libp2p/go-libp2p-pubsub v0.19.0
 )
@@ -101,6 +99,7 @@ require (
 	lukechampine.com/blake3 v1.4.1 // indirect
 )
 
-// The core this binding is developed against, until the core's release that has the driver and
-// wire packages: at that release this replace goes, and the require names it.
-replace github.com/cskiraly/seacast-go => ../..
+// The driver needs a go-libp2p-pubsub with the router's hooks (RouterHooks), which no release has
+// yet: this fork adds them to upstream v0.19.0. A replace binds only this module's own builds, so an
+// importer adds the same line to its go.mod.
+replace github.com/libp2p/go-libp2p-pubsub => github.com/cskiraly/go-libp2p-pubsub v0.17.1-0.20261130221020-de8231cf19c3

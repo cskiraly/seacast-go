@@ -43,6 +43,9 @@ type Attached interface {
 // earlier link, or in a write that failed, may not have reached it. A type that writes something to
 // a peer once, such as a claim with the group's first chunk, writes it again after Linked; a notice
 // that was not needed costs only that. Linked runs on the router's loop.
+//
+// Linked covers the sender's side only. A message the peer's router dropped on arrival, as a router
+// does when its peer gater throttles the sender, is not reported.
 type LinkAware interface {
 	Linked(p peer.ID)
 }
