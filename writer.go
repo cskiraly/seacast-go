@@ -382,6 +382,28 @@ func (w *Writer) forgetPeerHas(end End, g GroupID) {
 	}
 }
 
+// forgetGroup drops each end's record of g at g's expiry (seacast-lite.md §8.1): the peer's holding
+// of g, with the room's copy of it, and what the end was sent and offered of g. The node's goroutine
+// calls it.
+func (w *Writer) forgetGroup(g GroupID) {
+	w.mu.Lock()
+	for _, m := range w.peerHas {
+		delete(m, g)
+	}
+	w.mu.Unlock()
+	fr, forgetting := w.room.(ForgettingRoom)
+	for _, we := range w.endList() {
+		we.mu.Lock()
+		delete(we.sentTo, g)
+		delete(we.offeredTo, g)
+		ref, attached := we.ref, we.q != nil
+		we.mu.Unlock()
+		if forgetting && attached {
+			fr.Forget(ref, g)
+		}
+	}
+}
+
 // markProbed records that g has a probe mark at some end.
 func (w *Writer) markProbed(g GroupID) {
 	w.mu.Lock()

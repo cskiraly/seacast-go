@@ -406,7 +406,9 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 // history and paced jobs.
 // The node's chunks and holding of g go too, and its kept copies and ties (drop_stale_waits, which
 // the spec runs at the next heartbeat), its answer counts, and the Validator's jobs of its chunks.
-// An attempt of g's lifetime acts on nothing after.
+// So do the peers' holdings of g, and what each peer was sent and offered of it (§8.1's peer_has,
+// sent_to and offered_to). An attempt of g's lifetime acts on nothing after. A group the node had
+// not met is registered at its expiry, so that the live window forgets its tombstone.
 func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.now = now
 	if n.expired[g] {
@@ -416,6 +418,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 		n.expired = map[GroupID]bool{}
 	}
 	n.expired[g] = true
+	n.register(g)
 	n.numberLife(g)
 	n.dropStaleWaits()
 	n.w.noteExpired(g)
@@ -423,6 +426,13 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	for _, gs := range n.pushed {
 		delete(gs, g) // its pushes queued go unwritten
 	}
+	for p, gs := range n.peers {
+		delete(gs, g)
+		if len(gs) == 0 {
+			delete(n.peers, p)
+		}
+	}
+	n.w.forgetGroup(g)
 	dropGroup(nodeDropEnv{w: n.w, expiry: true, holdings: n.cfg.DiscardHoldings}, &n.history, &n.pace, g)
 	n.offers.ForgetGroup(g)
 	for p, byGroup := range n.lastOffer {

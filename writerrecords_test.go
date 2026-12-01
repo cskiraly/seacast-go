@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // The writer's records of what it pushed and probed, against the pops and discards that change them.
@@ -330,5 +331,49 @@ func TestWriterDropWakes(t *testing.T) {
 	r.w.dropQueuedAsks(g)
 	if len(we.wake) != 1 {
 		t.Error("the node's drop that took an ask left no wake")
+	}
+}
+
+// TestWriterForgetGroup: at g's expiry the writer forgets, at each end, the peer's holding of g,
+// what it sent the peer of g and what it offered it (seacast-lite.md §8.1), and a room that keeps
+// its own copy of the holdings is told; h's records stay.
+func TestWriterForgetGroup(t *testing.T) {
+	const g, h = GroupID("g"), GroupID("h")
+	var room *forgetRoom
+	r := newWriterRig(t, func(now func() time.Time) Room {
+		room = &forgetRoom{Room: wideRoom(now)}
+		return room
+	}, WriterConfig{Project: true, Need: func(GroupID) int { return 4 }})
+	e, q := r.end(1, NewQueue(8, nil))
+	for k, x := range []GroupID{g, h} {
+		id := ItemID(10 * (k + 1))
+		r.w.notePeerHas(e, x, bitsOf(5))
+		r.w.Enqueue(e, Entry{ID: EntryID(id), Items: []EntryItem{pushOf(id+1, x, 1)}})
+		r.w.Enqueue(e, Entry{ID: EntryID(id + 2), Items: []EntryItem{{ID: id + 3, Msg: Have{Group: x, Bits: bitsOf(2), Offer: true}}}})
+	}
+	for {
+		if _, ok := r.poll(q); !ok {
+			break
+		}
+	}
+	we := r.w.ends[e]
+	records := func(x GroupID) string {
+		return fmt.Sprintf("has %v, sent %v, offered %v", r.w.peerHas[e][x].Indices(), we.sentTo[x].Indices(),
+			we.offeredTo[x].Indices())
+	}
+	const kept = "has [5], sent [1], offered [2]"
+	if records(g) != kept || records(h) != kept || len(room.forgot) != 0 {
+		t.Fatalf("before g's expiry: g %s, h %s, room told %v; want %s for each, the room told nothing",
+			records(g), records(h), room.forgot, kept)
+	}
+	r.w.forgetGroup(g)
+	if got := records(g); got != "has [], sent [], offered []" {
+		t.Errorf("g's records after its expiry: %s, want none", got)
+	}
+	if got := records(h); got != kept {
+		t.Errorf("h's records after g's expiry: %s, want %s", got, kept)
+	}
+	if !slices.Equal(room.forgot, []GroupID{g}) {
+		t.Errorf("room told %v, want [g]", room.forgot)
 	}
 }
