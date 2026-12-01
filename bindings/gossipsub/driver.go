@@ -59,6 +59,12 @@ type Config struct {
 	// Events, when set, is told of each of the node's events, on the router's loop. It must not
 	// block or call the driver.
 	Events func(seacast.NodeEvent)
+	// Written, when set, is told of each write that carried chunks once the router reports it
+	// written to the stream, with the peer and those chunks, in their order. The chunks the driver
+	// left out of the RPC are not among them, and a write that failed or was aborted is not told.
+	// It runs on the router's loop, and must not block or call the driver. A measurement reads it:
+	// the node hears of the write whether or not it is set.
+	Written func(to peer.ID, chunks []WrittenChunk)
 	// Validators is how many level 1 checks run at once off the router's loop, and ValidateQueue
 	// how many more wait for one of them, as the router's own validation workers and queue do. A
 	// check beyond both runs on the loop, at once, so that the router reads no more until it ends.
@@ -66,6 +72,12 @@ type Config struct {
 	// off the loop, alongside the node's own calls on it (seacast.Validator).
 	Validators    int
 	ValidateQueue int
+	// Decode gives the node a decode worker (seacast.DecodeWorker), so that a type that decodes
+	// (seacast.Decoder, with seacast.DecodePolicy) is decoded at the node (seacast.md §4.6's
+	// decode_group): the work runs off the router's loop, and its result comes back to the node on
+	// the loop. The result carries no object, so EventDecoded's Payload is nil. Without it the node
+	// decodes nothing, and the application rebuilds the object itself.
+	Decode bool
 }
 
 // The driver's limits.
@@ -175,6 +187,36 @@ type heldWrite struct {
 	rpc     *pubsub.RPC
 	watched []seacast.GroupID
 	skipped []seacast.Projection
+	carried []WrittenChunk // with Config.Written only
+}
+
+// WrittenChunk is one chunk a write carried to a peer (Config.Written): its group and index, the
+// marks of its entry item (seacast.MarkRepair on a push of a chunk the node rebuilt, say), and the
+// length of its message's data.
+type WrittenChunk struct {
+	Group seacast.GroupID
+	Index uint32
+	Marks seacast.ChunkMarks
+	Bytes int
+}
+
+// carried is the chunks rpc carries, from the batch's items it was encoded from: encode puts each
+// chunk it doesn't skip into rpc.Publish, in the items' order.
+func carried(items []seacast.EntryItem, skipped []seacast.Projection, rpc *pubsub.RPC) []WrittenChunk {
+	var out []WrittenChunk
+	k := 0
+	for _, it := range items {
+		c, ok := it.Msg.(wire.Chunk)
+		if !ok || slices.Contains(skipped, seacast.Projection{Group: c.Group, Index: c.Index}) {
+			continue
+		}
+		if k == len(rpc.Publish) {
+			break
+		}
+		out = append(out, WrittenChunk{Group: c.Group, Index: c.Index, Marks: it.Marks, Bytes: len(rpc.Publish[k].GetData())})
+		k++
+	}
+	return out
 }
 
 var (
@@ -223,8 +265,37 @@ func New(cfg Config) *Driver {
 	// the room's deadline needs no signal of its own.
 	room := seacast.NewByteRoom(cfg.RoomBytes, cfg.RoomTimeout, time.Now, func() {})
 	d.w = seacast.NewWriter(room, time.Now, d.post, cfg.Writer)
-	d.node = seacast.NewNode[peer.ID](cfg.Node, host{d}, d.w, cfg.Registry)
+	var nh seacast.Host = host{d}
+	if cfg.Decode {
+		nh = decodingHost{host{d}}
+	}
+	d.node = seacast.NewNode[peer.ID](cfg.Node, nh, d.w, cfg.Registry)
 	return d
+}
+
+// decodingHost is the node's host with a decode worker (Config.Decode).
+type decodingHost struct{ host }
+
+var _ seacast.DecodeWorker = decodingHost{}
+
+// Decode runs the job's work off the router's loop, and hands the node its result on the loop. A
+// result that comes after the router stopped is dropped with the loop's work.
+func (h decodingHost) Decode(tok seacast.Token, job seacast.DecodeJob) {
+	d := h.d
+	go func() {
+		chunks, ok := job.Work()
+		res := seacast.DecodeResult{Status: seacast.DecodeFailed}
+		if ok {
+			res.Status = seacast.DecodeDone
+			for i, c := range chunks {
+				res.Cells = append(res.Cells, seacast.IndexedChunk{Index: i, Chunk: c})
+			}
+		}
+		d.h.Do(func() {
+			d.node.Decoded(time.Now(), tok, res)
+			d.after()
+		})
+	}()
 }
 
 // Do runs f with the node on the router's loop and waits for it. It must not be called from the
@@ -435,9 +506,12 @@ func (d *Driver) write(lk *link) {
 				continue
 			}
 			hw = &heldWrite{b: b, rpc: rpc, watched: watched, skipped: skipped}
+			if d.cfg.Written != nil {
+				hw.carried = carried(b.Entry.Items, skipped, rpc)
+			}
 		}
-		ref, b, skipped := lk.ref, hw.b, hw.skipped
-		err := d.send(lk.p, hw.rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, skipped, err) }) })
+		ref, b, skipped, cw := lk.ref, hw.b, hw.skipped, hw.carried
+		err := d.send(lk.p, hw.rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, skipped, cw, err) }) })
 		if err == nil {
 			lk.busy = true
 			d.noteSent(hw.watched)
@@ -454,15 +528,18 @@ func (d *Driver) write(lk *link) {
 	}
 }
 
-// written is the router's outcome of a batch's write, whose RPC left out the chunks skipped. The
-// loop's.
-func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, skipped []seacast.Projection, err error) {
+// written is the router's outcome of a batch's write, whose RPC left out the chunks skipped and
+// carried cw (with Config.Written). The loop's.
+func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, skipped []seacast.Projection, cw []WrittenChunk, err error) {
 	outcome := seacast.WriteOK
 	switch {
 	case errors.Is(err, pubsub.ErrQueueClosed):
 		outcome = seacast.WriteAborted
 	case err != nil:
 		outcome = seacast.WriteFailed
+	}
+	if outcome == seacast.WriteOK && d.cfg.Written != nil && len(cw) > 0 {
+		d.cfg.Written(lk.p, cw)
 	}
 	now := time.Now()
 	d.w.Done(ref, b, outcome, now)
