@@ -33,9 +33,11 @@ type Sender interface {
 
 // SkippingSender is a Sender that may leave some of a batch's messages unwritten by a rule of its
 // own, as a binding whose object type writes a chunk to a peer only when it may. SendSkipping is
-// Send that also returns the positions in msgs of the messages it left unwritten. The driver times
-// the flights of those chunks out at once (seacast.Writer.Unwritten), rather than at the room's
-// timeout: their room goes back to every link.
+// Send that also returns the positions in msgs of the messages it left unwritten. The driver acts
+// on the chunks among them alone: it times their flights out at once (seacast.Writer.Unwritten),
+// rather than at the room's timeout, so their room goes back to every link. Any other message left
+// unwritten counts as written, so a sender writes every ask: the node holds the peer to answer an
+// ask it takes as written.
 type SkippingSender interface {
 	Sender
 	SendSkipping(ctx context.Context, msgs []wire.Message) (skipped []int, err error)
