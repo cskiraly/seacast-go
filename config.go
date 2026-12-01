@@ -100,8 +100,8 @@ type Config struct {
 	HostHeartbeat bool
 	// HoldTTL is the node's holding's lifetime in heartbeats, renewed by each copy of the group the
 	// node sees; at its end the group expires. PushTTL is a push record's lifetime in heartbeats,
-	// renewed by each push. Zero leaves them unaged. A host that runs the heartbeat ages them, and
-	// the peers' holdings by HaveTTL, at BeatAge.
+	// renewed by each push. Zero leaves them unaged. The heartbeat ages them, and the peers' holdings
+	// by HaveTTL, at BeatAge: the node's own, or the host's with HostHeartbeat.
 	HoldTTL, PushTTL int
 	// Retransmissions is GOSSIP_RETRANSMISSION: a chunk is answered to a peer that many times at
 	// most, counted per ask that finds a copy, in the host's message cache or the store; 0 bounds

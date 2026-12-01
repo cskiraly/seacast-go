@@ -48,7 +48,7 @@ const (
 	ruleForwardRel    memRule = "with the core's relations, the same over its out-pushees"
 	ruleOffer         memRule = "the core's Forward's offers go out as one-index offers, less what OfferBits drops"
 	ruleOffered       memRule = "an offer received is counted; with the net's askOnOffer it goes through the core's OnOffer (nothing expired or deferred, every group admitted, every index wanted, no gate, tie, park or IHAVE limit, its offerers kept in the order they offered, and an ask open only with the net's retry) and the indices it asks go to the sender as one WANT, and otherwise it is checked by ValidHave and ignored: the sender's holding, sent after each chunk it accepts, already names it"
-	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, HAVE_TTL 1 and no window; a chunk it newly names is acknowledged at its source (ruleOriginAcked)"
+	rulePeerHas       memRule = "a holding received goes through the core's OnHolding: expired groups none, every group admitted, no HAVE_TTL (holdings don't age) and no window; a chunk it newly names is acknowledged at its source (ruleOriginAcked)"
 	ruleRetry         memRule = "with the net's retry, one window and RETRY_SLACK after an ask on an offer or by the retry, the core's RetryOffer runs over the chunk's offerers in the order they offered it (nobody tied, the park the core's Promises keeps) and asks the one it names; this counts its runs"
 	rulePromise       memRule = "with the net's retry, an ask written opens a promise through the core's Promises, once per chunk and peer while one is open, closed when the chunk arrives; PROMISE later the core's Due parks the peer for the group for PARK_TTL if it is still open; this counts the promises falling due"
 	ruleLastResort    memRule = "the last resort, when every announcer of a chunk is parked or tied: with the net's lastResort the core's LastResorts.Arm, which arms AskParked PROMISE × 2ⁿ later, and otherwise nothing; this counts its calls"
@@ -115,7 +115,7 @@ func (net *memNet) config(n *memNode) Config {
 		AskOnOffer: net.askOnOffer, Retry: net.retry, LastResort: net.lastResort, IHaveLimits: net.limits,
 		MaxIHaveMessages: net.maxIHaveMessages, MaxIHaveLength: net.maxIHaveLength, Gossip: net.gossip,
 		DLazy: net.dLazy, GossipFactor: net.gossipFactor, GossipWindows: memGossipWindows,
-		PacedGossip: net.pacedGossip, PendingPerPeer: net.pendingPerPeer, HaveTTL: 1, Window: memWindow,
+		PacedGossip: net.pacedGossip, PendingPerPeer: net.pendingPerPeer, Window: memWindow,
 		RetrySlack: memRetrySlack, Promise: memPromise, ParkTTL: memParkTTL, Heartbeat: memHeartbeat}
 }
 

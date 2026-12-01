@@ -307,6 +307,9 @@ func (n *Node[P]) LinkUp(now time.Time, p P, _ ConnDirection, _ *OpenRequest) Li
 		n.joinLink(p)
 		n.armBeat() // the relations are kept at each heartbeat (§4.8)
 	}
+	if n.ages() {
+		n.armBeat() // what the peer says and is sent ages at each heartbeat
+	}
 	return Link{end: e}
 }
 
@@ -1197,6 +1200,9 @@ func (n *Node[P]) claim(g GroupID, i uint32) bool {
 	if e == nil {
 		e = &Holding{}
 		n.mine[g] = e
+		if n.ages() {
+			n.armBeat() // the holding ages at each heartbeat
+		}
 	}
 	e.TTL = n.cfg.HoldTTL
 	if e.Bits.Has(i) {
@@ -1430,6 +1436,12 @@ func (n *Node[P]) remember(c Chunk) {
 	n.armBeat()
 }
 
+// ages says whether the node's heartbeat ages anything: a lifetime in heartbeats (HoldTTL, PushTTL,
+// HaveTTL) or the offers' (OfferTTL) is set.
+func (n *Node[P]) ages() bool {
+	return n.cfg.HoldTTL > 0 || n.cfg.PushTTL > 0 || n.cfg.HaveTTL > 0 || n.cfg.OfferTTL > 0
+}
+
 // armBeat arms the node's next heartbeat if it isn't armed, at the next whole multiple of Heartbeat.
 // Without a Heartbeat the node has none.
 func (n *Node[P]) armBeat() {
@@ -1440,14 +1452,20 @@ func (n *Node[P]) armBeat() {
 	}
 }
 
-// heartbeat is the node's heartbeat (§4.8's on_heartbeat): heartbeatLimits, whose retry is the
-// node's; with Relations the relations' upkeep; and, with Gossip, heartbeatGossip, or with
-// PacedGossip paceHeartbeat. The next heartbeat is armed while the history holds a chunk, and with
-// Relations while the node has a link.
+// heartbeat is the node's own heartbeat (§4.8's on_heartbeat), without HostHeartbeat: the parts a
+// host's heartbeat runs, in its order. First heartbeatLimits, whose retry is the node's, and
+// drop_stale_waits (BeatLimits); the ageing (BeatAge) and the sweep (BeatSweep); with Relations the
+// relations' upkeep; and, with Gossip, heartbeatGossip, or with PacedGossip paceHeartbeat. The next
+// heartbeat is armed while the history holds a chunk, with Relations while the node has a link,
+// and with a lifetime set (ages) while the node has a link or holds a group.
 func (n *Node[P]) heartbeat() {
-	n.count(nrHeartbeat)
 	n.beat = false
-	heartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
+	n.Heartbeat(n.now, BeatLimits)
+	n.age()
+	n.sweep()
+	if n.ages() && (len(n.links) > 0 || len(n.mine) > 0) {
+		n.armBeat()
+	}
 	if n.cfg.Relations {
 		n.upkeep(n.now)
 		if len(n.links) > 0 {
