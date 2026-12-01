@@ -124,6 +124,11 @@ type Driver struct {
 	// With Validators, vadmit holds a place for each check off the loop, running or waiting, and
 	// vwork one for each running.
 	vadmit, vwork chan struct{}
+
+	// sent is the watches of the groups whose first write to the router a caller waits for
+	// (WatchSent), each closed once some peer's queue takes a write that carries one of the group's
+	// chunks. The loop's.
+	sent map[seacast.GroupID][]chan struct{}
 }
 
 // verdict is level 1's verdict v on the job of tok, and the copy's arrival where the RPC that brought
@@ -190,6 +195,7 @@ func New(cfg Config) *Driver {
 		links:         map[peer.ID]*link{},
 		early:         map[peer.ID]*earlyFrames{},
 		arrivals:      map[chunkRef]arrival{},
+		sent:          map[seacast.GroupID][]chan struct{}{},
 	}
 	for t, topic := range cfg.Topics {
 		d.types[topic] = t
@@ -242,6 +248,37 @@ func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now ti
 	}
 	<-ran // the loop took f before the caller gave up: it runs to the end
 	return nil
+}
+
+// WatchSent watches g's chunks on their way to the router: the channel it returns is closed once
+// some peer's queue has taken a write that carries one of them. The node's publish reports the peers
+// whose writer queue admitted the group (PublishResult.PeersAdmitted); the router may still refuse
+// every write of it, a full queue's or an RPC over its size limits, and then the channel stays open.
+// WatchSent is called on the router's loop, within Do, before the group's publish. stop ends the
+// watch, from any goroutine; a caller calls it once it waits no more.
+func (d *Driver) WatchSent(g seacast.GroupID) (sent <-chan struct{}, stop func()) {
+	ch := make(chan struct{})
+	d.sent[g] = append(d.sent[g], ch)
+	return ch, func() {
+		d.h.Do(func() {
+			if i := slices.Index(d.sent[g], ch); i >= 0 {
+				d.sent[g] = slices.Delete(d.sent[g], i, i+1)
+				if len(d.sent[g]) == 0 {
+					delete(d.sent, g)
+				}
+			}
+		})
+	}
+}
+
+// noteSent closes the watches of groups, whose chunks a write the router took carries. The loop's.
+func (d *Driver) noteSent(groups []seacast.GroupID) {
+	for _, g := range groups {
+		for _, ch := range d.sent[g] {
+			close(ch)
+		}
+		delete(d.sent, g)
+	}
 }
 
 // Publish publishes one group's chunks (seacast.md §4.7).
@@ -364,7 +401,7 @@ func (d *Driver) write(lk *link) {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
 		}
-		rpc := d.encode(lk.p, b.Entry.Items)
+		rpc, watched := d.encode(lk.p, b.Entry.Items)
 		if rpc == nil {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
@@ -373,6 +410,7 @@ func (d *Driver) write(lk *link) {
 		err = d.h.Send(lk.p, rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
 		if err == nil {
 			lk.busy = true
+			d.noteSent(watched)
 			continue
 		}
 		if errors.Is(err, pubsub.ErrQueueFull) {
@@ -719,8 +757,9 @@ func (d *Driver) Heartbeat() {}
 // encode is a batch's RPC to p: its chunks as messages on their types' topics, its holdings in an
 // IDONTWANT, its offers in IHAVEs, its WANTs and asks in an IWANT (§4). It is nil when the batch
 // has nothing this binding carries: a JOIN is the subscription, which the application makes. An
-// attached type writes its chunks to p, and may hold back its offers.
-func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) *pubsub.RPC {
+// attached type writes its chunks to p, and may hold back its offers. watched is the groups of the
+// chunks it carries that a caller watches (WatchSent).
+func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) (rpc *pubsub.RPC, watched []seacast.GroupID) {
 	var msgs []*pb.Message
 	var dontwant, want []string
 	ihave := map[string][]string{}
@@ -744,6 +783,9 @@ func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) *pubsub.RPC {
 		case wire.Chunk:
 			if pm := d.message(p, m); pm != nil {
 				msgs = append(msgs, pm)
+				if d.sent[m.Group] != nil {
+					watched = append(watched, m.Group)
+				}
 			}
 		case wire.Have:
 			topic, ok := d.cfg.Topics[m.Group.Type()]
@@ -774,9 +816,9 @@ func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) *pubsub.RPC {
 		}
 	}
 	if len(msgs) == 0 && len(dontwant) == 0 && len(want) == 0 && len(topics) == 0 {
-		return nil
+		return nil, nil
 	}
-	rpc := &pubsub.RPC{}
+	rpc = &pubsub.RPC{}
 	rpc.Publish = msgs
 	if len(dontwant) > 0 || len(want) > 0 || len(topics) > 0 {
 		ctl := &pb.ControlMessage{}
@@ -791,7 +833,7 @@ func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) *pubsub.RPC {
 		}
 		rpc.Control = ctl
 	}
-	return rpc
+	return rpc, watched
 }
 
 // message is chunk c as a gossipsub message to p, on its type's topic with only its topic and data
