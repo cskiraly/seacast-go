@@ -133,6 +133,7 @@ func TestOnChunk(t *testing.T) {
 		{"out of the live window, before level 1", chunkEnv{notLive: true}, nil},
 		{"rejected: seen, the sender's fault", chunkEnv{verdict: VerdictReject}, one("verify", "seen m", "fault a 1")},
 		{"deferred: not seen", chunkEnv{verdict: VerdictDefer}, one("verify", "defer a")},
+		{"ignored: seen, no fault, no fill", chunkEnv{verdict: VerdictIgnore}, one("verify", "seen m")},
 		{"accepted, not forwarding", chunkEnv{}, cat(head, fill("col", 3))},
 		{"accepted and forwarded", chunkEnv{forwards: set(ccol)}, cat(head, fill("col", 3), one("forward a col/3 [col/3]"))},
 		{"the group opens first", chunkEnv{closed: set(ccol)}, cat(head, one("open col"), fill("col", 3))},

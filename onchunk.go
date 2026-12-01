@@ -18,6 +18,10 @@ const (
 	VerdictReject
 	// VerdictDefer: its gate is closed; it waits in the bounded per-peer store.
 	VerdictDefer
+	// VerdictIgnore: it goes without a fault for its sender, as an ignore of gossipsub's validation
+	// does: its id is seen, so a later copy goes no further, and it is neither stored, forwarded nor
+	// claimed. It is the host's verdict, for a chunk its own checks drop; level 1 has none.
+	VerdictIgnore
 )
 
 // Projection is one group and index a chunk fills (T.project(f), R4): the payload's chunk has
@@ -94,6 +98,11 @@ type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
+// ignoreCount is a ChunkEnv that counts the copies it ignored (VerdictIgnore).
+type ignoreCount interface {
+	countIgnored()
+}
+
 // rejectIn is a ChunkEnv that records a rejected id as such, beside its record of it as seen.
 type rejectIn interface {
 	markRejectedIn(g GroupID, mid string)
@@ -143,7 +152,8 @@ func onChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid str
 
 // onValidated is on_validated: level 1's verdict v on c, under id mid, from p. It is ignored if
 // the group expired or the slot left the live window meanwhile. A chunk whose gate is closed is
-// deferred. Otherwise its id is seen, and a rejected chunk is a fault. An accepted one fills
+// deferred. Otherwise its id is seen; an ignored chunk goes no further, and a rejected chunk is a
+// fault. An accepted one fills
 // every group it belongs to, and is forwarded on the axes that had not received its index, are
 // neither expired nor dropped, where the node's duty on one of them is FORWARD.
 func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string, v Verdict) {
@@ -158,6 +168,12 @@ func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 		s.markSeenIn(c.Group, mid)
 	} else {
 		env.MarkSeen(mid)
+	}
+	if v == VerdictIgnore {
+		if k, ok := env.(ignoreCount); ok {
+			k.countIgnored()
+		}
+		return
 	}
 	if v == VerdictReject {
 		if r, ok := env.(rejectIn); ok {

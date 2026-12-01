@@ -171,7 +171,8 @@ type ObjectType interface {
 	// IndexCount is g's number of indices, and Threshold K, the count a decode needs.
 	IndexCount(g GroupID) int
 	Threshold(g GroupID) int
-	// Verify is level 1, T.verify(c, T.header_of(c)): VerdictDefer while c's gate is closed.
+	// Verify is level 1, T.verify(c, T.header_of(c)): VerdictDefer while c's gate is closed. A host
+	// whose own checks drop a chunk without a fault for its sender answers VerdictIgnore.
 	Verify(c Chunk) Verdict
 	// Authenticable says whether g's chunks can be checked now: its gate is open.
 	Authenticable(g GroupID) bool

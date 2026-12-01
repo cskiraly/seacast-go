@@ -40,8 +40,10 @@ type nodeRig struct {
 	cells bool
 	// decode, when set, is the cell types' level 2 (rigDecodeType): they decode at K.
 	decode func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool)
-	// reject, when set, is the chunks level 1 rejects; it accepts every other.
+	// reject, when set, is the chunks level 1 rejects; it accepts every other. ignore, when set, is
+	// the chunks the host's checks drop without a fault (VerdictIgnore), asked after reject.
 	reject func(c Chunk) bool
+	ignore func(c Chunk) bool
 	// later, when set, gives the payload level 2 and a later duty (rigLaterType): no decode at K,
 	// and a decode later after its completion if still short then.
 	later time.Duration
@@ -204,6 +206,9 @@ func (t rigType) Verify(c Chunk) Verdict {
 	}
 	if t.r.reject != nil && t.r.reject(c) {
 		return VerdictReject
+	}
+	if t.r.ignore != nil && t.r.ignore(c) {
+		return VerdictIgnore
 	}
 	return VerdictAccept
 }
