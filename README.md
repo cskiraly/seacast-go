@@ -14,7 +14,8 @@ The protocol is specified in [seacast-spec](https://github.com/cskiraly/seacast-
 `seacast.md` at v0.12.0. It also follows one rule added after that release, in commit `764031b`: a connection's
 close counts as the window's timeout of each copy still in flight on it (§4.7). The package `seacast` holds the protocol's messages, its object types' parameters and the
 node that runs its rules. It names no transport. A binding carries the messages on a wire and calls the core. The
-gossipsub binding lives in a fork of go-libp2p-pubsub that imports this package.
+gossipsub binding runs the node inside go-libp2p-pubsub's router, through hooks that no go-libp2p-pubsub release has
+yet, so it builds against a fork that has them.
 
 ## Read more
 
@@ -38,11 +39,19 @@ import "github.com/cskiraly/seacast-go"
 The package needs Go 1.26. Outside the standard library it imports only `github.com/golang/snappy`, and its tests
 also import `github.com/multiformats/go-varint`.
 
-The two bindings over libp2p are modules of their own:
+The three bindings over libp2p are modules of their own:
 
 ```
 go get github.com/cskiraly/seacast-go/bindings/stream
 go get github.com/cskiraly/seacast-go/bindings/waggle
+go get github.com/cskiraly/seacast-go/bindings/gossipsub
+```
+
+The gossipsub binding needs a go-libp2p-pubsub with the router's hooks (`RouterHooks`), which no release has yet. Its
+importer adds this line to its go.mod, for the fork at upstream v0.19.0 with the hooks:
+
+```
+replace github.com/libp2p/go-libp2p-pubsub => github.com/cskiraly/go-libp2p-pubsub v0.17.1-0.20261130221020-de8231cf19c3
 ```
 
 ## Packages
@@ -54,9 +63,10 @@ go get github.com/cskiraly/seacast-go/bindings/waggle
 | `driver` | Runs a node and its writer on goroutines, for a binding whose frames carry SEACAST's messages: the node's goroutine and timers, and a writer goroutine per link. A binding gives it links and the messages it reads. |
 | `bindings/stream` | The libp2p stream binding (§2): the protocol on a stream of its own, `/seacast/2.0.0`, on a libp2p host. A module of its own. |
 | `bindings/waggle` | The Waggle binding (§3): SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). A module of its own, experimental: it runs the payload, or several types on a node with relations, and go-waggle's API limits its recovery from a failed write (see its package documentation). |
+| `bindings/gossipsub` | The gossipsub binding (§4): a `Driver` runs the node inside go-libp2p-pubsub's gossipsub router, as the router's hooks. Chunks travel as gossipsub messages, and holdings, offers and asks as message-id strings in gossipsub's control fields. An attached type writes each chunk's message per peer. A module of its own, experimental: it needs a go-libp2p-pubsub with the router's hooks (see Use). |
 
 The bindings are modules of their own so that go-libp2p's requirements enter the builds of only the importers that use
-one. The gossipsub binding (§4) lives in a fork of go-libp2p-pubsub, since it needs the router's own state.
+one. The gossipsub binding (§4) needs the router's own state, which the hooks give it.
 
 v0.3.0 moves the byte encoding from `seacast` to `wire`, with no forwards left in `seacast`: `Encode`, `Decode`,
 `ReadFrame`, `ChunkID`, the message kinds, the encoding's errors and the chunks' sizes are now `wire`'s alone, so
@@ -70,6 +80,13 @@ it knows only from a peer's holding or filled only through another group's chunk
 `VerdictIgnore`, which drops a chunk without a fault for its sender and takes it as the sender's answer; a later copy
 is checked again. A binding's sender can say which chunks of a batch it left unwritten (`driver.SkippingSender`), and
 their room goes back at once.
+
+v0.5.0 adds the gossipsub binding, and what its node needs from the core, all as additions. A node keeps a standing
+request, a WANT marked standing or one from a peer that declared the type, and answers it when the chunk is stored,
+on every binding. `Config.KeepAsked` and `Node.Asked` let a binding take a chunk only as the answer to its own ask,
+and `Config.WantGroupsPerPeer` bounds the groups not yet open that one peer's WANTs may name. A host may say whether a
+linked peer that sent no JOIN counts as joined (`LinkJoins`), and which ids a peer said it doesn't want
+(`UnwantedIDs`).
 
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
@@ -129,13 +146,13 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.4.0, 2026-12-01. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.5.0, 2026-12-01. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,
   author  = {Csaba Kiraly},
   title   = {seacast-go: the core of {SEACAST} in Go},
-  version = {0.4.0},
+  version = {0.5.0},
   year    = {2026},
   month   = dec,
   url     = {https://github.com/cskiraly/seacast-go}
