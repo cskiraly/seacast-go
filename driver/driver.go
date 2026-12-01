@@ -31,6 +31,16 @@ type Sender interface {
 	Send(ctx context.Context, msgs []wire.Message) error
 }
 
+// SkippingSender is a Sender that may leave some of a batch's messages unwritten by a rule of its
+// own, as a binding whose object type writes a chunk to a peer only when it may. SendSkipping is
+// Send that also returns the positions in msgs of the messages it left unwritten. The driver times
+// the flights of those chunks out at once (seacast.Writer.Unwritten), rather than at the room's
+// timeout: their room goes back to every link.
+type SkippingSender interface {
+	Sender
+	SendSkipping(ctx context.Context, msgs []wire.Message) (skipped []int, err error)
+}
+
 // Config is a driver's settings.
 type Config struct {
 	// Node is the node's settings (seacast.NewNode).
@@ -353,6 +363,7 @@ func (d *Driver[P]) Publish(ctx context.Context, in seacast.PublishInput) (seaca
 func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 	defer d.writers.Done()
 	var msgs []wire.Message
+	var unwritten []seacast.Projection
 	for {
 		b, err := d.w.Dispatch(ctx, lk.ref)
 		if err != nil {
@@ -371,7 +382,13 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
 		}
-		if err := lk.sender.Send(ctx, msgs); err != nil {
+		var skipped []int
+		if s, ok := lk.sender.(SkippingSender); ok {
+			skipped, err = s.SendSkipping(ctx, msgs)
+		} else {
+			err = lk.sender.Send(ctx, msgs)
+		}
+		if err != nil {
 			// Not reported as written: the batch's asks open no promise. A send that failed while
 			// the link stayed up breaks it: the binding's stream or topic is gone.
 			if ctx.Err() != nil {
@@ -382,8 +399,25 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 			d.linkFailed(lk)
 			return
 		}
-		d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+		now := time.Now()
+		d.w.Done(lk.ref, b, seacast.WriteOK, now)
+		if unwritten = skippedChunks(unwritten[:0], msgs, skipped); len(unwritten) > 0 {
+			d.w.Unwritten(lk.ref, b, unwritten, now)
+		}
 	}
+}
+
+// skippedChunks appends to dst the chunks among msgs at the positions skipped.
+func skippedChunks(dst []seacast.Projection, msgs []wire.Message, skipped []int) []seacast.Projection {
+	for _, k := range skipped {
+		if k < 0 || k >= len(msgs) {
+			continue
+		}
+		if c, ok := msgs[k].(wire.Chunk); ok {
+			dst = append(dst, seacast.Projection{Group: c.Group, Index: c.Index})
+		}
+	}
+	return dst
 }
 
 // host is the node's host: its events go to Config.Events, and a chunk's id is Config.ChunkID's.

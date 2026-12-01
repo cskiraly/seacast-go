@@ -743,36 +743,45 @@ var (
 // batch that fails while the link is up fails the sender, so the link comes up again after
 // RelinkDelay.
 func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
-	err := s.send(ctx, msgs)
+	_, err := s.SendSkipping(ctx, msgs)
+	return err
+}
+
+// SendSkipping is Send that also returns the positions in msgs of the messages their attached type
+// did not write to the peer (driver.SkippingSender): the driver gives those chunks' room back at
+// once.
+func (s *sender) SendSkipping(ctx context.Context, msgs []wire.Message) ([]int, error) {
+	skipped, err := s.send(ctx, msgs)
 	if err != nil && ctx.Err() == nil {
 		s.b.failed(s.p, s)
 		s.b.unlink(s.p, s) // the driver takes the link down once Send returns
 	}
-	return err
+	return skipped, err
 }
 
-func (s *sender) send(ctx context.Context, msgs []wire.Message) error {
-	for _, m := range msgs {
+func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped []int, err error) {
+	for k, m := range msgs {
 		op, t, err := s.b.encode(s.p, m)
 		if err != nil {
-			return err
+			return skipped, err
 		}
 		if op == nil {
-			continue // its type does not write it to the peer now
+			skipped = append(skipped, k) // its type does not write it to the peer now
+			continue
 		}
 		i := s.b.topicOf(m, t)
 		if i < 0 {
-			return errNoTopic
+			return skipped, errNoTopic
 		}
 		if err := s.await(ctx, func() bool { return s.queued(i) < s.b.cfg.SendQueue }); err != nil {
-			return err
+			return skipped, err
 		}
 		if err := ctx.Err(); err != nil {
-			return err // the link went down: Waggle would queue to the peer's next stream
+			return skipped, err // the link went down: Waggle would queue to the peer's next stream
 		}
 		select {
 		case <-s.dead:
-			return errFailed
+			return skipped, errFailed
 		default:
 		}
 		s.mu.Lock()
@@ -780,7 +789,7 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) error {
 		s.mu.Unlock()
 		s.b.topics[i].SendMessage(s.p, op)
 	}
-	return s.await(ctx, func() bool {
+	return skipped, s.await(ctx, func() bool {
 		for i := range s.sent {
 			if s.queued(i) > 0 {
 				return false

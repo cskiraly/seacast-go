@@ -563,6 +563,62 @@ func TestWriterDispatchWaits(t *testing.T) {
 	}
 }
 
+// TestWriterUnwritten: a chunk the binding left unwritten gives its room back at once, and the node
+// is told of its flight as of a timeout, and a room that keeps its own copy of the peer's holdings
+// forgets the chunk's group. Naming a chunk the batch didn't carry frees nothing, and a batch whose
+// queue was replaced, which timed its flights out at the close, tells nothing more.
+func TestWriterUnwritten(t *testing.T) {
+	const g = GroupID("g")
+	var room *forgetRoom
+	r := newWriterRig(t, func(now func() time.Time) Room {
+		room = &forgetRoom{Room: NewByteRoom(600, time.Hour, now, nil)}
+		return room
+	}, WriterConfig{})
+	price := func(End, Entry) int { return 500 }
+	e1, q1 := r.end(1, NewQueue(4, price))
+	e2, q2 := r.end(2, NewQueue(4, price))
+	timedOut := func() []string {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		var out []string
+		for _, rep := range r.reports {
+			if rep.Kind == ReportTimedOut {
+				for _, f := range rep.Chunks {
+					out = append(out, fmt.Sprintf("%d:%s/%d", rep.Queue.End.number, f.Group, f.Index))
+				}
+			}
+		}
+		return out
+	}
+	r.w.Enqueue(e1, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 0)}})
+	b1, ok := r.poll(q1)
+	if !ok {
+		t.Fatal("the first push")
+	}
+	r.w.Enqueue(e2, Entry{ID: 2, Items: []EntryItem{pushOf(2, g, 1)}})
+	if b, ok := r.poll(q2); ok {
+		t.Fatalf("written with no room: %q", describe(b.Entry))
+	}
+	r.w.Unwritten(q1, b1, []Projection{{g, 5}}, r.now)
+	if b, ok := r.poll(q2); ok || len(timedOut()) > 0 || len(room.forgot) > 0 {
+		t.Fatalf("after a chunk the batch didn't carry: written %q, timed out %v, room told %v",
+			describe(b.Entry), timedOut(), room.forgot)
+	}
+	r.w.Unwritten(q1, b1, []Projection{{g, 0}}, r.now)
+	b2, ok := r.poll(q2)
+	if !ok || describe(b2.Entry) != "g/1" {
+		t.Fatalf("after g/0 went unwritten: %q %v", describe(b2.Entry), ok)
+	}
+	if got := timedOut(); !slices.Equal(got, []string{"1:g/0"}) || !slices.Equal(room.forgot, []GroupID{g}) {
+		t.Fatalf("timed out %v, room told %v; want [1:g/0], [g]", got, room.forgot)
+	}
+	r.end(2, NewQueue(4, price)) // q2's close times its flight of g/1 out
+	r.w.Unwritten(q2, b2, []Projection{{g, 1}}, r.now)
+	if got := timedOut(); !slices.Equal(got, []string{"1:g/0", "2:g/1"}) {
+		t.Fatalf("timed out %v, want [1:g/0 2:g/1]", got)
+	}
+}
+
 // TestWriterDetachClose: a detached queue answers Dispatch with ErrStaleQueue and the end discards
 // what comes for it, keeping its owed work for the next queue; a closed end forgets everything.
 func TestWriterDetachClose(t *testing.T) {

@@ -19,7 +19,8 @@ import (
 // methods run on the binding's readers and senders at once.
 type Attached interface {
 	// Write is chunk c, from the node's store, as written to p now: the attachment after the kind
-	// byte, and the pieces. ok false, or no pieces: c is not written to p, and the node is not told.
+	// byte, and the pieces. ok false, or no pieces: c is not written to p, and its room in the
+	// node's window goes back at once, as at its timeout (driver.SkippingSender).
 	Write(p peer.ID, c seacast.Chunk) (attachment, pieces []byte, ok bool)
 	// Read is the chunk of group g that p sent with attachment and pieces, for the node; it must not
 	// keep either slice. admit false with a nil error drops the chunk without a fault. An error drops

@@ -2040,6 +2040,41 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	w.post(q.End, r)
 }
 
+// Unwritten is the binding's word, after Done, that it left b's chunks named in chunks unwritten,
+// by a rule of its own (an object type that writes a chunk to a peer only when it may): each one's
+// flight times out at once. Its room goes back, and the node is told as of a timeout, which at the
+// chunk's source acknowledges it (seacast.md's window_timeout), as the timeout would have later. A
+// chunk priced at nothing was never in flight, and nothing is told of it. The room keeps one
+// flight per peer and chunk, so a copy that followed another of the chunk still in flight to the
+// peer ends that one's. A room that keeps its own copy of the peer's holdings forgets the chunks'
+// groups, since the peer was never sent these copies.
+func (w *Writer) Unwritten(q QueueRef, b Batch, chunks []Projection, at time.Time) {
+	var out []Flight
+	for _, f := range b.flights {
+		if f.Bytes > 0 && slices.Contains(chunks, Projection{f.Group, f.Index}) {
+			out = append(out, f)
+		}
+	}
+	we := w.endOf(q)
+	if len(out) == 0 || we == nil {
+		return
+	}
+	we.mu.Lock()
+	current := we.ref == q && we.q != nil
+	we.mu.Unlock()
+	if !current {
+		return // the queue's close timed its flights out
+	}
+	fr, forgetting := w.room.(ForgettingRoom)
+	for _, f := range out {
+		w.room.Release(q, f.Group, []uint32{f.Index}, at)
+		if forgetting {
+			fr.Forget(q, f.Group)
+		}
+	}
+	w.post(q.End, Report{Kind: ReportTimedOut, At: at, Queue: q, Chunks: out})
+}
+
 // settledProbes is the item ids of our probes among items, written at at, that settled by now,
 // after Finalize. The others' write time is kept for the node (probeWrittenAt).
 func (w *Writer) settledProbes(q QueueRef, items []EntryItem, at time.Time) []ItemID {
