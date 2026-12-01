@@ -3,7 +3,7 @@ module github.com/cskiraly/seacast-go/bindings/waggle
 go 1.26.6
 
 require (
-	github.com/cskiraly/seacast-go v0.3.1-0.20261130162321-95d8fb3f6762
+	github.com/cskiraly/seacast-go v0.4.0
 	github.com/libp2p/go-libp2p v0.51.0
 )
 

@@ -2,6 +2,7 @@ package waggle_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"slices"
@@ -33,17 +34,21 @@ func (bothTypes) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 // tagged is an attached type that writes each peer an attachment naming the peer and pieces of the
 // chunk's index and data, and counts what it reads.
 type tagged struct {
-	mu   sync.Mutex
-	self peer.ID
-	told map[seacast.GroupID]int
+	mu    sync.Mutex
+	self  peer.ID
+	told  map[seacast.GroupID]int
+	links map[peer.ID]int // the new links the binding told of, per peer
 
 	wrong   atomic.Int32 // attachments read that were not written for this node
+	writes  atomic.Int32 // chunks written
 	read    atomic.Int32 // chunks read
 	refused atomic.Bool  // Offerable refuses every offer
 	drop    atomic.Bool  // Read admits nothing, without a fault
+
+	onWrite atomic.Pointer[func(seacast.Chunk)] // called with each chunk written, if set
 }
 
-func newTagged() *tagged { return &tagged{told: map[seacast.GroupID]int{}} }
+func newTagged() *tagged { return &tagged{told: map[seacast.GroupID]int{}, links: map[peer.ID]int{}} }
 
 func (a *tagged) setSelf(p peer.ID) {
 	a.mu.Lock()
@@ -52,6 +57,10 @@ func (a *tagged) setSelf(p peer.ID) {
 }
 
 func (a *tagged) Write(p peer.ID, c seacast.Chunk) (attachment, pieces []byte, ok bool) {
+	a.writes.Add(1)
+	if f := a.onWrite.Load(); f != nil {
+		(*f)(c)
+	}
 	return []byte("to " + p.String()), append(binary.BigEndian.AppendUint32(nil, c.Index), c.Data...), true
 }
 
@@ -82,6 +91,18 @@ func (a *tagged) Told(g seacast.GroupID, _ peer.ID) {
 
 func (a *tagged) ChunkID(c seacast.Chunk) (string, error) {
 	return string(c.Group) + string(binary.BigEndian.AppendUint32(nil, c.Index)) + string(c.Data), nil
+}
+
+func (a *tagged) Linked(p peer.ID) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.links[p]++
+}
+
+func (a *tagged) linksTo(p peer.ID) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.links[p]
 }
 
 func (a *tagged) toldOf(g seacast.GroupID) int {
@@ -120,7 +141,7 @@ func TestBindingTwoTypes(t *testing.T) {
 	nt.settle(1, 2, 1)
 	payload := nt.publish(0, 1)
 	shards := aggregate(2)
-	if res, err := nt.bs[0].Driver().Publish(seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+	if res, err := nt.bs[0].Driver().Publish(context.Background(), seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
 		t.Fatalf("publish the aggregate: %+v, %v", res, err)
 	}
 	nt.await(payload, 10*time.Second)
@@ -134,6 +155,113 @@ func TestBindingTwoTypes(t *testing.T) {
 			t.Errorf("node %d read %d chunks of the attached type and was told of the group %d times", i,
 				a.read.Load(), a.toldOf(shards[0].Group))
 		}
+	}
+}
+
+// TestAttachedToldOfLinks: an attached type that is LinkAware is told of each new link to a peer, so
+// a link that closes and comes up again is told of twice at each end. A link's send whose context
+// has ended asks the type to write nothing, so nothing of a link that went down is marked written.
+// A send whose context ends after the type wrote a chunk, before Waggle took it, tells the type
+// again that the peer may lack what it wrote.
+func TestAttachedToldOfLinks(t *testing.T) {
+	tags := []*tagged{newTagged(), newTagged()}
+	nt := newNetWith(t, 2, func(i int, c *waggle.Config) {
+		c.Types = []seacast.TypeID{seacast.TypePayload, typeAggregate}
+		c.Attached = map[seacast.TypeID]waggle.Attached{typeAggregate: tags[i]}
+		c.Driver.Registry = bothTypes{}
+	})
+	links := func() [2]int {
+		return [2]int{tags[0].linksTo(nt.hosts[1].ID()), tags[1].linksTo(nt.hosts[0].ID())}
+	}
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	if got := links(); got != [2]int{1, 1} {
+		t.Fatalf("after the first link: told of %v links, want [1 1]", got)
+	}
+	if err := nt.hosts[0].Network().ClosePeer(nt.hosts[1].ID()); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && !nt.hasLinked([]int{0, 0}); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	nt.linked("after the close", 0, 0)
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	if got := links(); got != [2]int{2, 2} {
+		t.Errorf("after the link came up again: told of %v links, want [2 2]", got)
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := tags[0].writes.Load()
+	_, err, ok := waggle.SendOn(ended, nt.bs[0], nt.hosts[1].ID(), []wire.Message{aggregate(4)[0]})
+	if !ok || !errors.Is(err, context.Canceled) || tags[0].writes.Load() != before {
+		t.Errorf("a send with its context ended: link %v, %v, the type wrote %d chunks", ok, err,
+			tags[0].writes.Load()-before)
+	}
+	ending, end := context.WithCancel(context.Background())
+	defer end()
+	c := aggregate(5)[0]
+	hook := func(w seacast.Chunk) {
+		if w.Group == c.Group {
+			end() // the link goes down between the type's write and Waggle's queue
+		}
+	}
+	tags[0].onWrite.Store(&hook)
+	before = tags[0].writes.Load()
+	_, err, ok = waggle.SendOn(ending, nt.bs[0], nt.hosts[1].ID(), []wire.Message{c})
+	if !ok || !errors.Is(err, context.Canceled) || tags[0].writes.Load() != before+1 {
+		t.Errorf("a send whose context ended after the write: link %v, %v, the type wrote %d chunks", ok,
+			err, tags[0].writes.Load()-before)
+	}
+	if got := links(); got[0] != 3 {
+		t.Errorf("after a written chunk was not queued: node 0 told of %d links to node 1, want 3", got[0])
+	}
+}
+
+// refusing is a tagged type that writes no chunk to the peer to.
+type refusing struct {
+	*tagged
+	to atomic.Value // peer.ID
+}
+
+func (a *refusing) Write(p peer.ID, c seacast.Chunk) (attachment, pieces []byte, ok bool) {
+	if to, _ := a.to.Load().(peer.ID); p == to {
+		return nil, nil, false
+	}
+	return a.tagged.Write(p, c)
+}
+
+// TestRefusedWriteFreesRoom: node 0's attached type writes no chunk to node 1, and node 0's room
+// holds two chunks, with a room timeout of an hour. A group of the type published at node 0 still
+// completes at node 2 within seconds, since each chunk the type refused gives its room back at
+// once; node 1 never completes it.
+func TestRefusedWriteFreesRoom(t *testing.T) {
+	shards := aggregate(3)
+	g := shards[0].Group
+	one := driver.EstimateSize(seacast.End{}, seacast.Entry{Items: []seacast.EntryItem{{Msg: shards[0]}}})
+	src := &refusing{tagged: newTagged()}
+	types := []waggle.Attached{src, newTagged(), newTagged()}
+	nt := newNetWith(t, 3, func(i int, c *waggle.Config) {
+		c.Types = []seacast.TypeID{seacast.TypePayload, typeAggregate}
+		c.Attached = map[seacast.TypeID]waggle.Attached{typeAggregate: types[i]}
+		c.Driver.Registry = bothTypes{}
+		c.Driver.RoomBytes, c.Driver.RoomTimeout = 2*one, time.Hour
+	})
+	src.to.Store(nt.hosts[1].ID())
+	nt.connect(0, 1)
+	nt.connect(0, 2)
+	nt.settle(2, 1, 1)
+	if res, err := nt.bs[0].Driver().Publish(context.Background(), seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+		t.Fatalf("publish: %+v, %v", res, err)
+	}
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end) && nt.rec.Completed(2, g) == 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if k := nt.rec.Completed(2, g); k != 1 {
+		t.Errorf("node 2 completed the group %d times, want 1", k)
+	}
+	if k := nt.rec.Completed(1, g); k != 0 {
+		t.Errorf("node 1 completed the group %d times with every chunk to it refused", k)
 	}
 }
 

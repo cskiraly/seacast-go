@@ -1,6 +1,7 @@
 package waggle
 
 import (
+	"context"
 	"slices"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -80,4 +81,16 @@ func DecodeFrom(b *Binding, p peer.ID, t seacast.TypeID, op *pb.ObjectPieces) (w
 // EncodeTo is how b's sender writes m to p.
 func EncodeTo(b *Binding, p peer.ID, m wire.Message) (*pb.ObjectPieces, seacast.TypeID, error) {
 	return b.encode(p, m)
+}
+
+// SendOn sends msgs on p's link as the driver's writer does, with ctx; false if p has no link.
+func SendOn(ctx context.Context, b *Binding, p peer.ID, msgs []wire.Message) (skipped []int, err error, ok bool) {
+	b.mu.Lock()
+	s := b.senders[p]
+	b.mu.Unlock()
+	if s == nil {
+		return nil, nil, false
+	}
+	skipped, err = s.SendSkipping(ctx, msgs)
+	return skipped, err, true
 }

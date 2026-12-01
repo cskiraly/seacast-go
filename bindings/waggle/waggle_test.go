@@ -189,7 +189,7 @@ func (nt *net) connect(a, b int) {
 func (nt *net) publish(src int, k byte) seacast.GroupID {
 	nt.t.Helper()
 	shards := seacasttest.Payload(k, chunks)
-	res, err := nt.bs[src].Driver().Publish(seacast.PublishInput{Shards: shards})
+	res, err := nt.bs[src].Driver().Publish(context.Background(), seacast.PublishInput{Shards: shards})
 	if err != nil || res.Refused {
 		nt.t.Fatalf("publish: %+v, %v", res, err)
 	}
@@ -423,7 +423,7 @@ func TestDoCallsPeers(t *testing.T) {
 	nt.connect(0, 2)
 	nt.settle(1, 0, 1)
 	started, done := make(chan struct{}), make(chan bool, 1)
-	go nt.bs[0].Driver().Do(func(*seacast.Node[peer.ID], time.Time) {
+	go nt.bs[0].Driver().Do(context.Background(), func(*seacast.Node[peer.ID], time.Time) {
 		close(started)
 		end := time.Now().Add(5 * time.Second)
 		for len(nt.bs[0].Peers()) < 2 && time.Now().Before(end) {
@@ -714,7 +714,7 @@ func encodeFailureRelinks(t *testing.T, split waggle.Split) {
 	if _, _, err := waggle.Encode(bad[0]); err == nil {
 		t.Fatal("the bad chunk encodes")
 	}
-	res, err := nt.bs[0].Driver().Publish(seacast.PublishInput{Shards: bad})
+	res, err := nt.bs[0].Driver().Publish(context.Background(), seacast.PublishInput{Shards: bad})
 	if err != nil || res.Refused {
 		t.Fatalf("publish of the bad group: %+v, %v", res, err)
 	}

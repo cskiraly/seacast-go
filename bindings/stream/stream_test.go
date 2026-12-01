@@ -81,7 +81,7 @@ func (nt *net) connect(a, b int) {
 func (nt *net) publish(src int, k byte) seacast.GroupID {
 	nt.t.Helper()
 	shards := seacasttest.Payload(k, chunks)
-	res, err := nt.bs[src].Driver().Publish(seacast.PublishInput{Shards: shards})
+	res, err := nt.bs[src].Driver().Publish(context.Background(), seacast.PublishInput{Shards: shards})
 	if err != nil || res.Refused {
 		nt.t.Fatalf("publish: %+v, %v", res, err)
 	}
@@ -243,7 +243,7 @@ func TestBindingOneWayReset(t *testing.T) {
 func TestDoCallsPeers(t *testing.T) {
 	nt := newNet(t, 2)
 	started, done := make(chan struct{}), make(chan bool, 1)
-	go nt.bs[0].Driver().Do(func(*seacast.Node[peer.ID], time.Time) {
+	go nt.bs[0].Driver().Do(context.Background(), func(*seacast.Node[peer.ID], time.Time) {
 		close(started)
 		end := time.Now().Add(5 * time.Second)
 		for len(nt.bs[0].Peers()) == 0 && time.Now().Before(end) {

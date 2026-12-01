@@ -386,7 +386,7 @@ func (sn *silverNet) deliver() {
 	sn.t.Helper()
 	for i, d := range []*driver.Driver[peer.ID]{sn.b.Driver(), sn.sp.d} {
 		shards := seacasttest.Payload(byte(i+1), chunks)
-		if res, err := d.Publish(seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+		if res, err := d.Publish(context.Background(), seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
 			sn.t.Fatalf("publish from node %d: %+v, %v", i, res, err)
 		}
 		g := shards[0].Group
@@ -539,7 +539,7 @@ func (sn *silverNet) heldGroup(seed byte, release func()) {
 	t := sn.t
 	t.Helper()
 	shards := seacasttest.Payload(seed, chunks)
-	if res, err := sn.sp.d.Publish(seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+	if res, err := sn.sp.d.Publish(context.Background(), seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
 		t.Fatalf("publish from the stand-in: %+v, %v", res, err)
 	}
 	g := shards[0].Group
