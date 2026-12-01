@@ -166,13 +166,15 @@ type link struct {
 	held *heldWrite
 }
 
-// heldWrite is a batch the router refused for a full queue, with the RPC encoded for it and the
-// watched groups its chunks carry. The RPC is sent again as it is: encoding wrote the chunks' forms
-// for the peer (Attached's Write), which a second encoding wouldn't write the same.
+// heldWrite is a batch the router refused for a full queue, with the RPC encoded for it, the
+// watched groups its chunks carry, and its chunks the RPC leaves out. The RPC is sent again as it
+// is: encoding wrote the chunks' forms for the peer (Attached's Write), which a second encoding
+// wouldn't write the same.
 type heldWrite struct {
 	b       seacast.Batch
 	rpc     *pubsub.RPC
 	watched []seacast.GroupID
+	skipped []seacast.Projection
 }
 
 var (
@@ -420,15 +422,19 @@ func (d *Driver) write(lk *link) {
 				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 				continue
 			}
-			rpc, watched := d.encode(lk.p, b.Entry.Items)
+			rpc, watched, skipped := d.encode(lk.p, b.Entry.Items)
 			if rpc == nil {
-				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+				now := time.Now()
+				d.w.Done(lk.ref, b, seacast.WriteOK, now)
+				if len(skipped) > 0 {
+					d.w.Unwritten(lk.ref, b, skipped, now)
+				}
 				continue
 			}
-			hw = &heldWrite{b: b, rpc: rpc, watched: watched}
+			hw = &heldWrite{b: b, rpc: rpc, watched: watched, skipped: skipped}
 		}
-		ref, b := lk.ref, hw.b
-		err := d.send(lk.p, hw.rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
+		ref, b, skipped := lk.ref, hw.b, hw.skipped
+		err := d.send(lk.p, hw.rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, skipped, err) }) })
 		if err == nil {
 			lk.busy = true
 			d.noteSent(hw.watched)
@@ -444,8 +450,9 @@ func (d *Driver) write(lk *link) {
 	}
 }
 
-// written is the router's outcome of a batch's write. The loop's.
-func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, err error) {
+// written is the router's outcome of a batch's write, whose RPC left out the chunks skipped. The
+// loop's.
+func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, skipped []seacast.Projection, err error) {
 	outcome := seacast.WriteOK
 	switch {
 	case errors.Is(err, pubsub.ErrQueueClosed):
@@ -453,7 +460,11 @@ func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, err er
 	case err != nil:
 		outcome = seacast.WriteFailed
 	}
-	d.w.Done(ref, b, outcome, time.Now())
+	now := time.Now()
+	d.w.Done(ref, b, outcome, now)
+	if outcome == seacast.WriteOK && len(skipped) > 0 {
+		d.w.Unwritten(ref, b, skipped, now)
+	}
 	if d.links[lk.p] == lk {
 		lk.busy = false
 	}
@@ -788,8 +799,10 @@ func (d *Driver) Heartbeat() {}
 // IDONTWANT, its offers in IHAVEs, its WANTs and asks in an IWANT (§4). It is nil when the batch
 // has nothing this binding carries: a JOIN is the subscription, which the application makes. An
 // attached type writes its chunks to p, and may hold back its offers. watched is the groups of the
-// chunks it carries that a caller watches (WatchSent).
-func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) (rpc *pubsub.RPC, watched []seacast.GroupID) {
+// chunks it carries that a caller watches (WatchSent), and skipped the batch's chunks it leaves out:
+// an attached type's that the type doesn't write to p, and any this binding can't carry. Their
+// room goes back once the write is done (Writer.Unwritten), as with a driver.SkippingSender.
+func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) (rpc *pubsub.RPC, watched []seacast.GroupID, skipped []seacast.Projection) {
 	var msgs []*pb.Message
 	var dontwant, want []string
 	ihave := map[string][]string{}
@@ -811,11 +824,14 @@ func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) (rpc *pubsub.RPC, 
 		}
 		switch m := it.Msg.(type) {
 		case wire.Chunk:
-			if pm := d.message(p, m); pm != nil {
-				msgs = append(msgs, pm)
-				if d.sent[m.Group] != nil {
-					watched = append(watched, m.Group)
-				}
+			pm := d.message(p, m)
+			if pm == nil {
+				skipped = append(skipped, seacast.Projection{Group: m.Group, Index: m.Index})
+				continue
+			}
+			msgs = append(msgs, pm)
+			if d.sent[m.Group] != nil {
+				watched = append(watched, m.Group)
 			}
 		case wire.Have:
 			topic, ok := d.cfg.Topics[m.Group.Type()]
@@ -846,7 +862,7 @@ func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) (rpc *pubsub.RPC, 
 		}
 	}
 	if len(msgs) == 0 && len(dontwant) == 0 && len(want) == 0 && len(topics) == 0 {
-		return nil, nil
+		return nil, nil, skipped
 	}
 	rpc = &pubsub.RPC{}
 	rpc.Publish = msgs
@@ -863,7 +879,7 @@ func (d *Driver) encode(p peer.ID, items []seacast.EntryItem) (rpc *pubsub.RPC, 
 		}
 		rpc.Control = ctl
 	}
-	return rpc, watched
+	return rpc, watched, skipped
 }
 
 // message is chunk c as a gossipsub message to p, on its type's topic with only its topic and data

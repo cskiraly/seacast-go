@@ -20,6 +20,7 @@ import (
 
 	seacast "github.com/cskiraly/seacast-go"
 	"github.com/cskiraly/seacast-go/bindings/gossipsub"
+	"github.com/cskiraly/seacast-go/driver"
 	"github.com/cskiraly/seacast-go/internal/seacasttest"
 	"github.com/cskiraly/seacast-go/wire"
 )
@@ -56,9 +57,10 @@ type tagged struct {
 	self peer.ID
 	told map[seacast.GroupID]map[peer.ID]int
 
-	wrong   atomic.Int32 // attachments read that were not written for this node
-	read    atomic.Int32 // chunks read
-	refused atomic.Bool  // Offerable refuses every offer
+	wrong   atomic.Int32            // attachments read that were not written for this node
+	read    atomic.Int32            // chunks read
+	refused atomic.Bool             // Offerable refuses every offer
+	skipTo  atomic.Pointer[peer.ID] // Write writes no chunk to this peer
 }
 
 var _ gossipsub.Attached = (*tagged)(nil)
@@ -79,7 +81,12 @@ func taggedData(p peer.ID, c seacast.Chunk) []byte {
 	return append(out, c.Data...)
 }
 
-func (a *tagged) Write(p peer.ID, c seacast.Chunk) ([]byte, bool) { return taggedData(p, c), true }
+func (a *tagged) Write(p peer.ID, c seacast.Chunk) ([]byte, bool) {
+	if s := a.skipTo.Load(); s != nil && *s == p {
+		return nil, false
+	}
+	return taggedData(p, c), true
+}
 
 func (a *tagged) Read(_ peer.ID, data []byte) (seacast.Chunk, bool, error) {
 	i := bytes.IndexByte(data, 0)
@@ -403,6 +410,33 @@ func TestAttachedOfferHeldBack(t *testing.T) {
 	}
 	if n := rec.offersOn(aggTopic); n != 0 {
 		t.Fatalf("node 1 offered the new peer %d ids on the attached type's topic, which its type refuses", n)
+	}
+}
+
+// A source whose room holds two chunks, with a room timeout of an hour, publishes an attached group
+// to two peers, and its type writes no chunk to peer 1. Those chunks' room goes back once each write
+// is done, so peer 2 completes the group within seconds; peer 1 never gets a chunk, and no node
+// reports a fault.
+func TestAttachedUnwrittenFreesRoom(t *testing.T) {
+	agg := aggregate(9)
+	one := driver.EstimateSize(seacast.End{}, seacast.Entry{Items: []seacast.EntryItem{{Msg: agg[0]}}})
+	nt := newTwoNet(t, 3, twoOpts{set: func(c *gossipsub.Config) {
+		c.RoomBytes, c.RoomTimeout = 2*one, time.Hour
+	}})
+	skip := nt.hosts[1].ID()
+	nt.tags[0].skipTo.Store(&skip)
+	nt.connect(0, 1)
+	nt.connect(0, 2)
+	time.Sleep(2 * time.Second)
+	nt.publish(0, agg)
+	if k := awaitRec(nt.rec, 2, agg[0].Group, 10*time.Second); k != 1 {
+		t.Errorf("peer 2 completed the group %d times, want 1", k)
+	}
+	if n := nt.tags[1].read.Load(); n != 0 {
+		t.Errorf("peer 1 read %d chunks its source's type never wrote to it", n)
+	}
+	if f := nt.rec.Faults(); len(f) > 0 {
+		t.Errorf("faults: %v", f)
 	}
 }
 
