@@ -93,7 +93,7 @@ func TestDriverDelivers(t *testing.T) {
 				ds, rec := newNet(t, c.n, chunks, c.links)
 				time.Sleep(time.Second) // the JOINs and the relations settle
 				shards := seacasttest.Payload(0, chunks)
-				res, err := ds[c.src].Publish(seacast.PublishInput{Shards: shards})
+				res, err := ds[c.src].Publish(context.Background(), seacast.PublishInput{Shards: shards})
 				if err != nil || res.Refused {
 					t.Fatalf("publish: %+v, %v", res, err)
 				}
@@ -123,7 +123,7 @@ func TestRunStoppedRefuses(t *testing.T) {
 			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: 4}}})
 		done := make(chan error, 1)
 		go func() {
-			done <- d.Do(func(*seacast.Node[int], time.Time) { ran++ })
+			done <- d.Do(context.Background(), func(*seacast.Node[int], time.Time) { ran++ })
 		}()
 		time.Sleep(time.Millisecond)
 		d.Run(cancelled)
@@ -134,4 +134,69 @@ func TestRunStoppedRefuses(t *testing.T) {
 	if ran > 0 {
 		t.Errorf("the Do's function ran in %d of 200 rounds on a stopped driver", ran)
 	}
+}
+
+// TestCallsGiveUp holds node 0's goroutine: a Do and a Publish whose contexts end meanwhile return
+// their contexts' errors, and neither runs once the goroutine is free, so the peer never completes
+// the group, while it completes one published after. A Do the goroutine has taken runs to its end,
+// though its context ends while it runs.
+func TestCallsGiveUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chunks = 4
+		ds, rec := newNet(t, 2, chunks, [][2]int{{0, 1}})
+		time.Sleep(time.Second) // the JOINs and the relations settle
+
+		hold, held := make(chan struct{}), make(chan struct{})
+		go d0Hold(ds[0], held, hold)
+		<-held
+
+		ran := false
+		doCtx, stopDo := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer stopDo()
+		if err := ds[0].Do(doCtx, func(*seacast.Node[int], time.Time) { ran = true }); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Do: %v, want the deadline", err)
+		}
+		shards := seacasttest.Payload(1, chunks)
+		pubCtx, stopPub := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer stopPub()
+		if _, err := ds[0].Publish(pubCtx, seacast.PublishInput{Shards: shards}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Publish: %v, want the deadline", err)
+		}
+		close(hold)
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if ran {
+			t.Error("the given-up Do's function ran")
+		}
+		if k := rec.Completed(1, shards[0].Group); k != 0 {
+			t.Errorf("the peer completed the given-up group %d times, want 0", k)
+		}
+		next := seacasttest.Payload(2, chunks)
+		if _, err := ds[0].Publish(context.Background(), seacast.PublishInput{Shards: next}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if k := rec.Completed(1, next[0].Group); k != 1 {
+			t.Errorf("the peer completed a group published after it %d times, want 1", k)
+		}
+
+		taken, cancel := context.WithCancel(context.Background())
+		finished := false
+		err := ds[0].Do(taken, func(*seacast.Node[int], time.Time) {
+			cancel()
+			finished = true
+		})
+		if err != nil || !finished {
+			t.Fatalf("a taken Do: %v, finished %v", err, finished)
+		}
+	})
+}
+
+// d0Hold holds d's goroutine in a Do until hold closes, and closes held once it has it.
+func d0Hold(d *driver.Driver[int], held, hold chan struct{}) {
+	d.Do(context.Background(), func(*seacast.Node[int], time.Time) {
+		close(held)
+		<-hold
+	})
 }

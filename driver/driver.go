@@ -239,13 +239,19 @@ func (d *Driver[P]) drain() {
 	}
 }
 
-// call runs f on the node's goroutine and waits for it.
-func (d *Driver[P]) call(f func(now time.Time)) error {
+// call runs f on the node's goroutine and waits for it. If ctx ends before the node's goroutine
+// takes f, f never runs and call returns ctx's error; once taken, f runs to its end.
+func (d *Driver[P]) call(ctx context.Context, f func(now time.Time)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ran := make(chan struct{})
 	select {
 	case d.calls <- func(now time.Time) { f(now); close(ran) }:
 	case <-d.done:
 		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 	<-ran
 	return nil
@@ -253,15 +259,16 @@ func (d *Driver[P]) call(f func(now time.Time)) error {
 
 // Do runs f with the node on the node's goroutine and waits for it: for what the driver doesn't
 // wrap, such as a block's gate opening (BlockInstalled) or the slot's advance (AdvanceSlot).
-// f must not call the driver.
-func (d *Driver[P]) Do(f func(n *seacast.Node[P], now time.Time)) error {
-	return d.call(func(now time.Time) { f(d.node, now) })
+// f must not call the driver. If ctx ends before the node's goroutine takes f, f never runs and Do
+// returns ctx's error; once taken, f runs to its end and Do waits for it.
+func (d *Driver[P]) Do(ctx context.Context, f func(n *seacast.Node[P], now time.Time)) error {
+	return d.call(ctx, func(now time.Time) { f(d.node, now) })
 }
 
 // LinkUp brings p's link up, with s its outgoing side: the node opens the link and attaches its
 // queue, and a writer starts for it. A link p already has is taken down first.
 func (d *Driver[P]) LinkUp(p P, s Sender) error {
-	return d.call(func(now time.Time) {
+	return d.call(context.Background(), func(now time.Time) {
 		if old := d.links[p]; old != nil {
 			d.down(now, p, old)
 		}
@@ -281,7 +288,7 @@ func (d *Driver[P]) LinkUp(p P, s Sender) error {
 
 // LinkDown takes p's link down: its writer stops, its queue goes, then the link.
 func (d *Driver[P]) LinkDown(p P) error {
-	return d.call(func(now time.Time) {
+	return d.call(context.Background(), func(now time.Time) {
 		if lk := d.links[p]; lk != nil {
 			d.down(now, p, lk)
 		}
@@ -311,7 +318,7 @@ func (d *Driver[P]) down(now time.Time, p P, lk *link[P]) {
 // starts writing once its own side is up: such a frame is kept until LinkUp, within EarlyFrames
 // and EarlyPeers, and LinkDown drops what is kept.
 func (d *Driver[P]) Receive(p P, f seacast.Frame) error {
-	return d.call(func(now time.Time) {
+	return d.call(context.Background(), func(now time.Time) {
 		if lk := d.links[p]; lk != nil {
 			d.node.Frame(now, lk.l.End(), f)
 			return
@@ -324,10 +331,12 @@ func (d *Driver[P]) Receive(p P, f seacast.Frame) error {
 	})
 }
 
-// Publish publishes one group's chunks (seacast.md §4.7).
-func (d *Driver[P]) Publish(in seacast.PublishInput) (seacast.PublishResult, error) {
+// Publish publishes one group's chunks (seacast.md §4.7). If ctx ends before the node's goroutine
+// takes the publish, nothing is published and Publish returns ctx's error; once taken, the publish
+// runs to its end and Publish returns its result.
+func (d *Driver[P]) Publish(ctx context.Context, in seacast.PublishInput) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
-	err := d.call(func(now time.Time) { res = d.node.Publish(now, in) })
+	err := d.call(ctx, func(now time.Time) { res = d.node.Publish(now, in) })
 	return res, err
 }
 
