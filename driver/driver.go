@@ -239,28 +239,36 @@ func (d *Driver[P]) drain() {
 	}
 }
 
-// call runs f on the node's goroutine and waits for it. If ctx ends before the node's goroutine
-// takes f, f never runs and call returns ctx's error; once taken, f runs to its end.
+// call runs f on the node's goroutine and waits for it. If ctx has ended when the node's goroutine
+// comes to f, f never runs and call returns ctx's error; once started, f runs to its end. The node's
+// goroutine looks at ctx again before it starts f, since a select that finds both the hand-over and
+// ctx's end ready may take either.
 func (d *Driver[P]) call(ctx context.Context, f func(now time.Time)) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var late error
 	ran := make(chan struct{})
 	select {
-	case d.calls <- func(now time.Time) { f(now); close(ran) }:
+	case d.calls <- func(now time.Time) {
+		if late = ctx.Err(); late == nil {
+			f(now)
+		}
+		close(ran)
+	}:
 	case <-d.done:
 		return ErrStopped
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	<-ran
-	return nil
+	return late
 }
 
 // Do runs f with the node on the node's goroutine and waits for it: for what the driver doesn't
 // wrap, such as a block's gate opening (BlockInstalled) or the slot's advance (AdvanceSlot).
-// f must not call the driver. If ctx ends before the node's goroutine takes f, f never runs and Do
-// returns ctx's error; once taken, f runs to its end and Do waits for it.
+// f must not call the driver. If ctx has ended when the node's goroutine comes to f, f never runs
+// and Do returns ctx's error; once started, f runs to its end and Do waits for it.
 func (d *Driver[P]) Do(ctx context.Context, f func(n *seacast.Node[P], now time.Time)) error {
 	return d.call(ctx, func(now time.Time) { f(d.node, now) })
 }
@@ -331,9 +339,9 @@ func (d *Driver[P]) Receive(p P, f seacast.Frame) error {
 	})
 }
 
-// Publish publishes one group's chunks (seacast.md §4.7). If ctx ends before the node's goroutine
-// takes the publish, nothing is published and Publish returns ctx's error; once taken, the publish
-// runs to its end and Publish returns its result.
+// Publish publishes one group's chunks (seacast.md §4.7). If ctx has ended when the node's goroutine
+// comes to the publish, nothing is published and Publish returns ctx's error; once started, the
+// publish runs to its end and Publish returns its result.
 func (d *Driver[P]) Publish(ctx context.Context, in seacast.PublishInput) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
 	err := d.call(ctx, func(now time.Time) { res = d.node.Publish(now, in) })

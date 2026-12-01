@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -192,6 +193,53 @@ func TestCallsGiveUp(t *testing.T) {
 		}
 	})
 }
+
+// TestCallEndedAtHandOver: a context that ends after the caller's look but before the node's
+// goroutine comes to the call runs nothing. Here its Err says nil at the first look and its Done
+// never closes, so the hand-over is taken: Do's function doesn't run, the publish puts nothing out,
+// and both return the context's error.
+func TestCallEndedAtHandOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chunks = 4
+		ds, rec := newNet(t, 2, chunks, [][2]int{{0, 1}})
+		time.Sleep(time.Second) // the JOINs and the relations settle
+
+		ran := false
+		err := ds[0].Do(newEndsAtHandOver(), func(*seacast.Node[int], time.Time) { ran = true })
+		if !errors.Is(err, context.DeadlineExceeded) || ran {
+			t.Fatalf("Do: %v, ran %v; want the deadline and no run", err, ran)
+		}
+		shards := seacasttest.Payload(1, chunks)
+		if _, err := ds[0].Publish(newEndsAtHandOver(), seacast.PublishInput{Shards: shards}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Publish: %v, want the deadline", err)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if k := rec.Completed(1, shards[0].Group); k != 0 {
+			t.Errorf("the peer completed the group whose publish ended at its hand-over %d times, want 0", k)
+		}
+	})
+}
+
+// endsAtHandOver is a context whose Err says nil at its first look, the caller's, and that its
+// deadline passed at every later one; its Done never closes.
+type endsAtHandOver struct {
+	context.Context
+	looks atomic.Int32
+}
+
+func newEndsAtHandOver() *endsAtHandOver {
+	return &endsAtHandOver{Context: context.Background()}
+}
+
+func (c *endsAtHandOver) Err() error {
+	if c.looks.Add(1) == 1 {
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+func (c *endsAtHandOver) Done() <-chan struct{} { return nil }
 
 // d0Hold holds d's goroutine in a Do until hold closes, and closes held once it has it.
 func d0Hold(d *driver.Driver[int], held, hold chan struct{}) {
