@@ -116,4 +116,11 @@ var counterNames = [nrRules]string{
 	nrStandingKept:     "StandingKept",
 	nrStandingServed:   "StandingServed",
 	nrWantGroupRefused: "WantGroupRefused",
+	// A decode's results: a chunk it stored as rebuilt (one the node held neither from the network
+	// nor from a decode before), and a decode that ended failed while its group was still decoding.
+	nrCellRebuilt:  "CellRebuilt",
+	nrDecodeFailed: "DecodeFailed",
+	// The writer's: a chunk its Cancel card dropped at the pop, the peer having come to hold it
+	// since it was queued [c8].
+	nrCancelled: "Cancelled",
 }

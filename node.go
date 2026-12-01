@@ -257,6 +257,9 @@ const (
 	nrStandingKept
 	nrStandingServed
 	nrWantGroupRefused
+	nrCellRebuilt
+	nrDecodeFailed
+	nrCancelled
 	nrRules
 )
 

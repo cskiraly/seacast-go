@@ -71,7 +71,7 @@ type AskLoss interface {
 // hold before its write [c8]; Rarest chooses the rarest chunk first [c9]; Project drops a push the
 // peer reaches its threshold without [c12], with FanIn and Need (the group's threshold). Counted,
 // when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed, OwedSent,
-// ExpiredDiscard) once per count; it is called on any goroutine, under the writer's locks, and must
+// ExpiredDiscard, Cancelled) once per count; it is called on any goroutine, under the writer's locks, and must
 // only count. PopStamp, when set, is called at each pop under the writer's lock, and the batch's
 // report carries its value (Report.PopStamp): a host that numbers its asks on the same counter
 // before it queues them tells an ask the batch carried, numbered lower, from one queued after the
@@ -1838,6 +1838,7 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 			solicited := it.Marks&MarkSolicited != 0
 			exempt := solicited && we.exempt.has(c.Group, c.Index) // our answer to the peer's probe
 			if w.cfg.Cancel && !exempt && has.has(c.Group, c.Index) {
+				w.count(nrCancelled, 1)
 				drop(k)
 				continue
 			}

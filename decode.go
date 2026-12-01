@@ -114,6 +114,9 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 	}
 	env := n.env()
 	failed := res.Status != DecodeDone && n.m.Decoding(g, tok.Op) && !env.Expired(g)
+	if failed {
+		n.count(nrDecodeFailed)
+	}
 	if !n.m.Decoded(env, g, tok.Op, res.Status == DecodeDone) {
 		if failed && n.cfg.DropTombstones {
 			n.Expire(now, g)
@@ -130,6 +133,7 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 		}
 		ce.Store(g, x.Index, x.Chunk, false)
 		rebuilt = append(rebuilt, x)
+		n.count(nrCellRebuilt)
 		n.claim(g, x.Index)
 		ce.ServeStanding(g, x.Index)
 		ce.ServeWaitingProbe(g, x.Index)
