@@ -214,49 +214,101 @@ func TestForkTraceValidateThrottle(t *testing.T) {
 // later copy as a duplicate.
 const throttledForgotten = "the host forgets a throttled id"
 
+// hostAnswers is the host's verdicts that keep nothing of a copy and take it as its sender's answer.
+var hostAnswers = []struct {
+	name string
+	v    ObservedVerdict
+}{{"throttled", ObservedThrottled}, {"ignored", ObservedIgnore}}
+
 // TestNodeThrottledAnswerAskedAgain: B answers S's ask of chunk 1, and S's validation throttles the
-// copy. B kept its promise: it is not parked, and the retry asks it again once the ask's window has
-// passed. Its second copy is validated and fills the chunk.
+// copy, or ignores it. B kept its promise: it is not parked, and the retry asks it again once the
+// ask's window has passed. Its second copy is validated and fills the chunk.
 func TestNodeThrottledAnswerAskedAgain(t *testing.T) {
-	g := rigGroup(1)
-	cfg := askRigCfg()
-	cfg.ParkTTL = 10 * time.Second
-	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
-	r.n.Known(r.now, g)
-	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
-	ask := "ask:" + string(g) + "/1"
-	if got := r.drain("B", nil); !slices.Equal(got, []string{ask}) {
-		t.Fatalf("written to B: %q, want the ask", got)
+	for _, hv := range hostAnswers {
+		t.Run(hv.name, func(t *testing.T) {
+			v := hv.v
+			g := rigGroup(1)
+			cfg := askRigCfg()
+			cfg.ParkTTL = 10 * time.Second
+			r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+			r.n.Known(r.now, g)
+			r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+			ask := "ask:" + string(g) + "/1"
+			if got := r.drain("B", nil); !slices.Equal(got, []string{ask}) {
+				t.Fatalf("written to B: %q, want the ask", got)
+			}
+			c := rigChunk(g, 1)
+			copyOf := func() Attempt[string] {
+				t.Helper()
+				adm, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
+				if adm != AdmitContinue {
+					t.Fatalf("B's copy admitted %v, want the host's pipeline to go on", adm)
+				}
+				return a
+			}
+			r.n.Validated(r.now, copyOf(), c, v)
+			r.written()
+			if r.n.promises.Promised("B", g, 1) {
+				t.Fatalf("B's promise of chunk 1 is still open after S's validation %s its copy", hv.name)
+			}
+			r.advance(2 * cfg.Promise)
+			if r.n.promises.Parked("B", g, r.now) {
+				t.Fatalf("B is parked for a copy S's validation %s", hv.name)
+			}
+			if got := r.drain("B", nil); !slices.Equal(got, []string{ask}) {
+				t.Fatalf("written to B past the window: %q, want the ask again", got)
+			}
+			a := copyOf()
+			r.n.Validated(r.now, a, c, ObservedAccept)
+			if !r.n.PreDeliver(r.now, a, c) {
+				t.Fatal("B's second copy failed the second admission")
+			}
+			r.n.Delivered(r.now, a, c)
+			if !r.n.mine.Held(g, 1) {
+				t.Fatal("S does not hold chunk 1 after B's second copy")
+			}
+		})
 	}
-	c := rigChunk(g, 1)
-	copyOf := func() Attempt[string] {
-		t.Helper()
-		adm, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
-		if adm != AdmitContinue {
-			t.Fatalf("B's copy admitted %v, want the host's pipeline to go on", adm)
-		}
-		return a
-	}
-	r.n.Validated(r.now, copyOf(), c, ObservedThrottled)
-	r.written()
-	if r.n.promises.Promised("B", g, 1) {
-		t.Fatal("B's promise of chunk 1 is still open after S's validation throttled its copy")
-	}
-	r.advance(2 * cfg.Promise)
-	if r.n.promises.Parked("B", g, r.now) {
-		t.Fatal("B is parked for a copy S's validation throttled")
-	}
-	if got := r.drain("B", nil); !slices.Equal(got, []string{ask}) {
-		t.Fatalf("written to B past the window: %q, want the ask again", got)
-	}
-	a := copyOf()
-	r.n.Validated(r.now, a, c, ObservedAccept)
-	if !r.n.PreDeliver(r.now, a, c) {
-		t.Fatal("B's second copy failed the second admission")
-	}
-	r.n.Delivered(r.now, a, c)
-	if !r.n.mine.Held(g, 1) {
-		t.Fatal("S does not hold chunk 1 after B's second copy")
+}
+
+// TestNodeVerdictOfEarlierLifetime: B's copy of chunk 1 of h, a group its type can't place, is in
+// S's validation when the window passes h's slot: h expires and its tombstone goes. B offers chunk 1
+// again, h comes back under a new lifetime, and S asks B for it. A throttle or an ignore verdict on
+// the first lifetime's copy then comes: it leaves the new ask's promise open.
+func TestNodeVerdictOfEarlierLifetime(t *testing.T) {
+	for _, hv := range hostAnswers {
+		t.Run(hv.name, func(t *testing.T) {
+			v := hv.v
+			h := rigGroup(2)
+			cfg := askRigCfg()
+			cfg.LiveWindow = 2
+			r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+			r.n.AdvanceSlot(r.now, 10)
+			r.frame("B", Have{Group: h, Bits: bitsOf(1), Offer: true})
+			r.drain("B", nil)
+			c := rigChunk(h, 1)
+			adm, a := r.n.Admit(r.now, r.n.ends["B"], c, r.ChunkID(c))
+			if adm != AdmitContinue {
+				t.Fatalf("B's copy admitted %v, want the host's pipeline to go on", adm)
+			}
+			r.written()
+			r.n.AdvanceSlot(r.now, 12)
+			if r.n.expired[h] || r.n.regSlot[h] != 0 {
+				t.Fatalf("h's tombstone %v, its slot %d: the window has not passed it", r.n.expired[h], r.n.regSlot[h])
+			}
+			r.advance(cfg.Window)
+			r.frame("B", Have{Group: h, Bits: bitsOf(1), Offer: true})
+			if got := r.drain("B", nil); !slices.Equal(got, []string{"ask:" + string(h) + "/1"}) {
+				t.Fatalf("written to B in h's new lifetime: %q, want the ask", got)
+			}
+			if !r.n.promises.Promised("B", h, 1) {
+				t.Fatal("the new ask opened no promise")
+			}
+			r.n.Validated(r.now, a, c, v)
+			if !r.n.promises.Promised("B", h, 1) {
+				t.Fatalf("S's validation %s the first lifetime's copy, and that closed the new lifetime's promise", hv.name)
+			}
+		})
 	}
 }
 

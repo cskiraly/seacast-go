@@ -18,9 +18,10 @@ const (
 	VerdictReject
 	// VerdictDefer: its gate is closed; it waits in the bounded per-peer store.
 	VerdictDefer
-	// VerdictIgnore: it goes without a fault for its sender, as an ignore of gossipsub's validation
-	// does: its id is seen, so a later copy goes no further, and it is neither stored, forwarded nor
-	// claimed. It is the host's verdict, for a chunk its own checks drop; level 1 has none.
+	// VerdictIgnore: it goes without a fault for its sender, and it is neither stored, forwarded nor
+	// claimed. It counts as its sender's answer: the sender's promise of the chunk closes without a
+	// charge. Its id stays unseen, so that a later copy is checked again: the host's reason to ignore
+	// may pass. It is the host's verdict, for a chunk its own checks drop; level 1 has none.
 	VerdictIgnore
 )
 
@@ -98,9 +99,10 @@ type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
-// ignoreCount is a ChunkEnv that counts the copies it ignored (VerdictIgnore).
-type ignoreCount interface {
-	countIgnored()
+// ignoredBy is a ChunkEnv that takes p's copy c, which level 1 ignored (VerdictIgnore), as p's
+// answer: it counts the copy, and p's promise of the chunk closes without a charge.
+type ignoredBy[P comparable] interface {
+	ignored(p P, c Chunk)
 }
 
 // rejectIn is a ChunkEnv that records a rejected id as such, beside its record of it as seen.
@@ -152,10 +154,10 @@ func onChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid str
 
 // onValidated is on_validated: level 1's verdict v on c, under id mid, from p. It is ignored if
 // the group expired or the slot left the live window meanwhile. A chunk whose gate is closed is
-// deferred. Otherwise its id is seen; an ignored chunk goes no further, and a rejected chunk is a
-// fault. An accepted one fills
-// every group it belongs to, and is forwarded on the axes that had not received its index, are
-// neither expired nor dropped, where the node's duty on one of them is FORWARD.
+// deferred. An ignored chunk goes no further, as p's answer, and its id stays unseen, so that a
+// later copy is checked again. Otherwise its id is seen, and a rejected chunk is a fault. An
+// accepted one fills every group it belongs to, and is forwarded on the axes that had not received
+// its index, are neither expired nor dropped, where the node's duty on one of them is FORWARD.
 func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string, v Verdict) {
 	if env.Expired(c.Group) || !env.Live(c) {
 		return
@@ -164,16 +166,16 @@ func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 		env.Defer(p, c)
 		return
 	}
+	if v == VerdictIgnore {
+		if k, ok := env.(ignoredBy[P]); ok {
+			k.ignored(p, c)
+		}
+		return
+	}
 	if s, ok := env.(seenIn); ok {
 		s.markSeenIn(c.Group, mid)
 	} else {
 		env.MarkSeen(mid)
-	}
-	if v == VerdictIgnore {
-		if k, ok := env.(ignoreCount); ok {
-			k.countIgnored()
-		}
-		return
 	}
 	if v == VerdictReject {
 		if r, ok := env.(rejectIn); ok {

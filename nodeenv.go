@@ -141,8 +141,13 @@ func (e nodeChunkEnv[P]) MarkSeen(string)                      { panic("seacast:
 func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string)     { e.n.markSeen(g, mid) }
 func (e nodeChunkEnv[P]) forwardEveryID() bool                 { return e.n.cfg.ForwardPerID }
 func (e nodeChunkEnv[P]) markRejectedIn(g GroupID, mid string) { e.n.markRejected(g, mid) }
-func (e nodeChunkEnv[P]) countIgnored()                        { e.n.count(nrIgnored) }
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty                  { return e.n.dutyFor(g.Type()) }
+
+// ignored is level 1's ignore of p's copy c: it is counted, and it is p's answer (answeredUnkept).
+func (e nodeChunkEnv[P]) ignored(p P, c Chunk) {
+	e.n.count(nrIgnored)
+	e.n.answeredUnkept(p, c)
+}
 
 // ProbeAnswer is probe_answer: p's copy of chunk i of g, accepted or a duplicate (probeAnswer).
 func (e nodeChunkEnv[P]) ProbeAnswer(g GroupID, i uint32, p P) { e.n.probeAnswer(g, i, p) }

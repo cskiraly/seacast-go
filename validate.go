@@ -119,8 +119,9 @@ func (n *Node[P]) drainGate(id uint64) {
 }
 
 // applyVerdict applies v to j's copy if its group is in the job's lifetime still. Where the sender's
-// connection closed or was replaced meanwhile, a deferral keeps nothing, and a reject is reported on
-// the copy's end; an accept goes on as on_validated, addressed to the peer.
+// connection closed or was replaced meanwhile, a deferral keeps nothing, an ignore is counted and
+// closes nothing, since the promises it would close went with the connection, and a reject is
+// reported on the copy's end; an accept goes on as on_validated, addressed to the peer.
 func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 	if j.group != n.groupToken(j.chunk.Group) {
 		return
@@ -128,6 +129,11 @@ func (n *Node[P]) applyVerdict(j validation[P], v Verdict) {
 	if end, up := n.ends[j.peer]; !up || end != j.end {
 		switch v {
 		case VerdictDefer:
+			return
+		case VerdictIgnore:
+			if !n.isExpired(j.chunk.Group) {
+				n.count(nrIgnored)
+			}
 			return
 		case VerdictReject:
 			if n.isExpired(j.chunk.Group) {

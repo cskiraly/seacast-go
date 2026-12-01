@@ -521,3 +521,35 @@ func TestNodeValidatorPromiseWaitsForVerdict(t *testing.T) {
 		}
 	}
 }
+
+// TestNodeValidatorIgnoreOldConnection: B's copy of chunk 1 is with the Validator when B's
+// connection closes. B reconnects, offers chunk 1 again and is asked for it. The ignore verdict on
+// the old connection's copy then comes: it leaves the new ask's promise open.
+func TestNodeValidatorIgnoreOldConnection(t *testing.T) {
+	g := rigGroup(1)
+	cfg := askRigCfg()
+	r, h := newValRig(t, cfg, "B")
+	r.ignore = func(Chunk) bool { return true }
+	r.n.Known(r.now, g)
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	r.drain("B", nil)
+	r.frame("B", rigChunk(g, 1))
+	if len(h.jobs) != 1 {
+		t.Fatalf("%d jobs with the Validator, want B's copy's", len(h.jobs))
+	}
+	r.n.LinkDown(r.now, Link{end: r.n.ends["B"]})
+	r.written()
+	r.refs["B"] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, "B", ConnUnknown, nil).End(), NewQueue(8, nil))
+	r.advance(cfg.Window)
+	r.frame("B", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if got := r.drain("B", nil); !slices.Equal(got, []string{"ask:" + string(g) + "/1"}) {
+		t.Fatalf("written to B on its new connection: %q, want the ask", got)
+	}
+	if !r.n.promises.Promised("B", g, 1) {
+		t.Fatal("the new ask opened no promise")
+	}
+	h.verdict(0)
+	if !r.n.promises.Promised("B", g, 1) {
+		t.Fatal("an ignore verdict on the old connection's copy closed the new connection's promise")
+	}
+}
