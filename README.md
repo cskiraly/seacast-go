@@ -65,10 +65,11 @@ their callers import `wire`. The messages and their types keep their names in `s
 v0.4.0 changes `driver.Driver`'s `Do` and `Publish`, which take the caller's context first: a call whose context
 ends before the node's goroutine takes it never runs, and returns the context's error. The node's own heartbeat now
 ages and sweeps its state as a host's heartbeat does at its phases, so `HoldTTL`, `PushTTL`, `HaveTTL` and
-`OfferTTL` act without `HostHeartbeat`, and a node keeps no record of a group its live window has passed. A type's
-`Verify` can answer `VerdictIgnore`, which drops a chunk without a fault for its sender and takes it as the
-sender's answer; a later copy is checked again. A binding's sender can say which messages of a batch it left
-unwritten (`driver.SkippingSender`), and their chunks' room goes back at once.
+`OfferTTL` act without `HostHeartbeat`, and a node keeps no record of a group its live window has passed, except one
+it knows only from a peer's holding or filled only through another group's chunks. A type's `Verify` can answer
+`VerdictIgnore`, which drops a chunk without a fault for its sender and takes it as the sender's answer; a later copy
+is checked again. A binding's sender can say which chunks of a batch it left unwritten (`driver.SkippingSender`), and
+their room goes back at once.
 
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
