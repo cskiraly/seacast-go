@@ -346,8 +346,9 @@ func (d *Driver) after() {
 }
 
 // settle hands the node level 1's verdicts, and the router's score each one of a copy whose
-// arrival the driver knows: an accept is a first delivery, a reject an invalid message. A verdict
-// can start more level 1 checks, whose verdicts follow. The loop's.
+// arrival the driver knows: an accept is a first delivery, a reject an invalid message, and an
+// ignore gossipsub's ignored message, with no charge. A verdict can start more level 1 checks,
+// whose verdicts follow. The loop's.
 func (d *Driver) settle() {
 	for len(d.verdicts) > 0 {
 		vs := d.verdicts
@@ -362,6 +363,8 @@ func (d *Driver) settle() {
 				d.h.Validated(v.a.from, v.a.msg, pubsub.ValidationAccept)
 			case seacast.VerdictReject:
 				d.h.Validated(v.a.from, v.a.msg, pubsub.ValidationReject)
+			case seacast.VerdictIgnore:
+				d.h.Validated(v.a.from, v.a.msg, pubsub.ValidationIgnore)
 			}
 		}
 	}

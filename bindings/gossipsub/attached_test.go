@@ -32,12 +32,16 @@ const (
 	aggTopic                     = "/seacast/test/aggregate"
 )
 
-// checked is the test payload type with a level 1 that rejects a chunk whose data starts with "bad".
+// checked is the test payload type with a level 1 that rejects a chunk whose data starts with "bad"
+// and ignores one whose data starts with "ignore".
 type checked struct{ seacasttest.PayloadType }
 
 func (checked) Verify(c seacast.Chunk) seacast.Verdict {
-	if bytes.HasPrefix(c.Data, []byte("bad")) {
+	switch {
+	case bytes.HasPrefix(c.Data, []byte("bad")):
 		return seacast.VerdictReject
+	case bytes.HasPrefix(c.Data, []byte("ignore")):
+		return seacast.VerdictIgnore
 	}
 	return seacast.VerdictAccept
 }
@@ -477,7 +481,8 @@ func (r *verdictTracer) SendRPCCompleted(*pubsub.RPC, peer.ID, time.Duration) {}
 var _ pubsub.RawTracer = (*verdictTracer)(nil)
 
 // The router's tracers hear of each chunk's verdict with its sender: a chunk level 1 accepts is
-// delivered, one it rejects is rejected, and a message that is no chunk is rejected too.
+// delivered, one it rejects is rejected, one it ignores is rejected as ignored, and a message that is
+// no chunk is rejected too.
 func TestVerdictsTraced(t *testing.T) {
 	rec := &rawRecorder{}
 	tr := &verdictTracer{}
@@ -489,23 +494,28 @@ func TestVerdictsTraced(t *testing.T) {
 	good := seacasttest.Payload(4, chunks)[0]
 	bad := seacasttest.Payload(5, chunks)[0]
 	bad.Data = []byte("bad chunk")
+	ign := seacasttest.Payload(7, chunks)[0]
+	ign.Data = []byte("ignore this chunk")
 	tp := topic
 	junk := &pb.Message{Topic: &tp, Data: []byte("no chunk")}
-	rec.send(t, nt.hosts[1].ID(), &pubsub.RPC{RPC: pb.RPC{Publish: []*pb.Message{chunkMsg(t, good), chunkMsg(t, bad), junk}}})
+	rec.send(t, nt.hosts[1].ID(), &pubsub.RPC{RPC: pb.RPC{Publish: []*pb.Message{chunkMsg(t, good), chunkMsg(t, bad),
+		chunkMsg(t, ign), junk}}})
 	time.Sleep(time.Second)
 
 	goodData, badData := string(chunkMsg(t, good).GetData()), string(chunkMsg(t, bad).GetData())
+	ignData := string(chunkMsg(t, ign).GetData())
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	if len(tr.delivered) != 1 || tr.delivered[0] != goodData {
 		t.Errorf("the router traced %d deliveries, want the good chunk's alone", len(tr.delivered))
 	}
-	want := []string{badData + ":" + pubsub.RejectValidationFailed, "no chunk:" + pubsub.RejectValidationFailed}
+	want := []string{badData + ":" + pubsub.RejectValidationFailed, "no chunk:" + pubsub.RejectValidationFailed,
+		ignData + ":" + pubsub.RejectValidationIgnored}
 	slices.Sort(want)
 	got := slices.Clone(tr.rejected)
 	slices.Sort(got)
 	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Errorf("the router traced the rejections %q, want the bad chunk's and the junk's", got)
+		t.Errorf("the router traced the rejections %q, want the bad chunk's, the junk's and the ignored chunk's", got)
 	}
 }
 
