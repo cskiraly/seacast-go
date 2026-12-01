@@ -69,6 +69,12 @@ type Config struct {
 	// Events, when set, is told of each of the node's events, on the node's goroutine. It must not
 	// block or call the driver.
 	Events func(seacast.NodeEvent)
+	// Decode makes the driver the node's decode worker (seacast.DecodeWorker): the node decodes the
+	// groups of each type that decodes (seacast.Decoder with seacast.DecodePolicy), each decode's
+	// work runs on a goroutine of its own, and the chunks it rebuilt are the node's to serve and,
+	// with Node.PushRebuilt, to push to its peers short of the threshold (seacast.md §4.6). Off, the
+	// node decodes nothing: it completes a group at the threshold, with only the chunks it received.
+	Decode bool
 }
 
 // The defaults a zero Config field takes.
@@ -151,7 +157,11 @@ func New[P cmp.Ordered](cfg Config) *Driver[P] {
 		room = seacast.NewByteRoom(cfg.RoomBytes, cfg.RoomTimeout, time.Now, d.signal)
 	}
 	d.w = seacast.NewWriter(room, time.Now, d.post, cfg.Writer)
-	d.node = seacast.NewNode[P](cfg.Node, host[P]{d}, d.w, cfg.Registry)
+	var h seacast.Host = host[P]{d}
+	if cfg.Decode {
+		h = decodingHost[P]{host[P]{d}}
+	}
+	d.node = seacast.NewNode[P](cfg.Node, h, d.w, cfg.Registry)
 	return d
 }
 
@@ -439,4 +449,24 @@ func (h host[P]) ChunkID(c seacast.Chunk) string {
 		return ""
 	}
 	return id
+}
+
+// decodingHost is the node's host with Config.Decode: also its decode worker.
+type decodingHost[P cmp.Ordered] struct{ host[P] }
+
+// Decode runs the job's work on a goroutine of its own and hands the result to the node on the
+// node's goroutine. A result that comes after the driver stopped is dropped. Node's goroutine.
+func (h decodingHost[P]) Decode(tok seacast.Token, job seacast.DecodeJob) {
+	d, run := h.d, h.d.run
+	go func() {
+		chunks, ok := job.Work()
+		res := seacast.DecodeResult{Status: seacast.DecodeFailed}
+		if ok {
+			res.Status = seacast.DecodeDone
+			for i, c := range chunks {
+				res.Cells = append(res.Cells, seacast.IndexedChunk{Index: i, Chunk: c})
+			}
+		}
+		d.call(run, func(now time.Time) { d.node.Decoded(now, tok, res) })
+	}()
 }
