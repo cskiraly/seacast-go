@@ -88,6 +88,13 @@ and `Config.WantGroupsPerPeer` bounds the groups not yet open that one peer's WA
 linked peer that sent no JOIN counts as joined (`LinkJoins`), and which ids a peer said it doesn't want
 (`UnwantedIDs`).
 
+v0.6.0 lets a node decode on the bindings. Before it, no binding gave the node a decode worker, so no node decoded at
+the node: none served or pushed a chunk it could have rebuilt. With `driver.Config.Decode` (the stream and Waggle
+bindings) or the gossipsub binding's `Config.Decode`, the binding runs each decode's work off the node's goroutine:
+the node decodes the groups of each type that decodes, serves the chunks it rebuilt and, with `PushRebuilt`, pushes
+them to its peers short of the threshold (seacast.md §4.6). Three counters are new: `CellRebuilt`, `DecodeFailed` and
+`Cancelled`. The gossipsub binding's `Config.Written` reports the chunks each write carried.
+
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
 specified and not yet implemented. Its policy is meant for a package of its own when it lands.
@@ -146,13 +153,13 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.5.0, 2026-12-01. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.6.0, 2026-12-01. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,
   author  = {Csaba Kiraly},
   title   = {seacast-go: the core of {SEACAST} in Go},
-  version = {0.5.0},
+  version = {0.6.0},
   year    = {2026},
   month   = dec,
   url     = {https://github.com/cskiraly/seacast-go}

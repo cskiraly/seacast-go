@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use or refer to seacast-go, please cite it as below."
 type: software
 title: "seacast-go: the core of SEACAST in Go"
-version: 0.5.0
+version: 0.6.0
 date-released: 2026-12-01
 abstract: >-
   SEACAST (Segmented, Encoded, Availability-sampled broadCAST) is a protocol for
