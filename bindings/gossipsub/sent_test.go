@@ -88,3 +88,28 @@ func TestWatchSentRefused(t *testing.T) {
 		t.Fatal("the small group's watch stayed open: the router took nothing to the peer")
 	}
 }
+
+// A write the router refuses for a full queue is handed to it again once the link's wait ends: a
+// group whose first writes are all refused that way still reaches the peer, which completes it, and
+// its watch closes.
+func TestRefusedFullResent(t *testing.T) {
+	nt := newNetWith(t, 2, nil)
+	nt.connect(0, 1)
+	time.Sleep(2 * time.Second)
+
+	gossipsub.RefuseFull(nt.ds[0], 20)
+	shards := seacasttest.Payload(6, chunks)
+	sent, _, res := watchedPublish(t, nt.ds[0], shards)
+	if res.PeersAdmitted != 1 {
+		t.Fatalf("the writer admitted the group to %d peers, want 1", res.PeersAdmitted)
+	}
+	if k := nt.awaitCompleted(1, shards[0].Group, 10*time.Second); k != 1 {
+		t.Fatalf("the peer completed the group %d times, want 1", k)
+	}
+	if !closedWithin(sent, time.Second) {
+		t.Fatal("the watch stayed open, though the peer completed the group")
+	}
+	if f := nt.rec.Faults(); len(f) > 0 {
+		t.Errorf("faults: %v", f)
+	}
+}

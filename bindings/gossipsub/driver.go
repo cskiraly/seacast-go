@@ -105,6 +105,8 @@ type Driver struct {
 
 	attached chan struct{} // closed once h is set
 	h        *pubsub.HookHandle
+	// send is h's Send, which a test can stand in for.
+	send func(p peer.ID, rpc *pubsub.RPC, urgent bool, done func(error)) error
 
 	mu      sync.Mutex
 	reports []report
@@ -153,13 +155,24 @@ type report struct {
 }
 
 // link is one peer's link at the node: its end and its queue, whether the router is writing one
-// of its batches, and until when it waits after the router found its queue full.
+// of its batches, until when it waits after the router found its queue full, and the batch the
+// router refused then, which it is handed again first.
 type link struct {
 	p    peer.ID
 	l    seacast.Link
 	ref  seacast.QueueRef
 	busy bool
 	full time.Time
+	held *heldWrite
+}
+
+// heldWrite is a batch the router refused for a full queue, with the RPC encoded for it and the
+// watched groups its chunks carry. The RPC is sent again as it is: encoding wrote the chunks' forms
+// for the peer (Attached's Write), which a second encoding wouldn't write the same.
+type heldWrite struct {
+	b       seacast.Batch
+	rpc     *pubsub.RPC
+	watched []seacast.GroupID
 }
 
 var (
@@ -253,7 +266,8 @@ func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now ti
 // WatchSent watches g's chunks on their way to the router: the channel it returns is closed once
 // some peer's queue has taken a write that carries one of them. The node's publish reports the peers
 // whose writer queue admitted the group (PublishResult.PeersAdmitted); the router may still refuse
-// every write of it, a full queue's or an RPC over its size limits, and then the channel stays open.
+// every write of it, an RPC over its size limits or to a peer whose queue stays full until its link
+// goes, and then the channel stays open.
 // WatchSent is called on the router's loop, within Do, before the group's publish. stop ends the
 // watch, from any goroutine; a caller calls it once it waits no more.
 func (d *Driver) WatchSent(g seacast.GroupID) (sent <-chan struct{}, stop func()) {
@@ -383,38 +397,47 @@ func (d *Driver) tick() {
 }
 
 // write hands the router lk's next batch, unless the router is writing one or lk waits after a
-// full queue. A batch the router refuses is a failed write, the writer's case of a batch nothing of
-// which left: it isn't kept, since what the writer finalized for it may be stale by the next try.
-// The loop's.
+// full queue. A batch the router refuses for a full queue is kept, and handed again before any
+// other once lk's wait ends: it stays the writer's pending write, so nothing of lk's overtakes it,
+// and only its time from Finalize to the write's end grows, as for any write. A batch refused for
+// another reason, over the size limits or to a peer without a queue, would be refused again: it is
+// a failed write, the writer's case of a batch nothing of which left. The loop's.
 func (d *Driver) write(lk *link) {
 	for !lk.busy && !time.Now().Before(lk.full) {
 		lk.full = time.Time{}
-		b, ok, err := d.w.Poll(lk.ref)
-		if err != nil || !ok {
-			return
+		hw := lk.held
+		lk.held = nil
+		if hw == nil {
+			b, ok, err := d.w.Poll(lk.ref)
+			if err != nil || !ok {
+				return
+			}
+			b, mode := d.w.Finalize(lk.ref, b)
+			switch mode {
+			case seacast.SkipWrite:
+				continue
+			case seacast.LostOnly:
+				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+				continue
+			}
+			rpc, watched := d.encode(lk.p, b.Entry.Items)
+			if rpc == nil {
+				d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
+				continue
+			}
+			hw = &heldWrite{b: b, rpc: rpc, watched: watched}
 		}
-		b, mode := d.w.Finalize(lk.ref, b)
-		switch mode {
-		case seacast.SkipWrite:
-			continue
-		case seacast.LostOnly:
-			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
-			continue
-		}
-		rpc, watched := d.encode(lk.p, b.Entry.Items)
-		if rpc == nil {
-			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
-			continue
-		}
-		ref := lk.ref
-		err = d.h.Send(lk.p, rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
+		ref, b := lk.ref, hw.b
+		err := d.send(lk.p, hw.rpc, false, func(err error) { d.h.Do(func() { d.written(lk, ref, b, err) }) })
 		if err == nil {
 			lk.busy = true
-			d.noteSent(watched)
+			d.noteSent(hw.watched)
 			continue
 		}
 		if errors.Is(err, pubsub.ErrQueueFull) {
 			lk.full = time.Now().Add(RetryFull)
+			lk.held = hw
+			return
 		}
 		d.w.Done(ref, b, seacast.WriteFailed, time.Now())
 		return
@@ -445,6 +468,7 @@ func (d *Driver) Attach(h *pubsub.HookHandle) {
 	default:
 	}
 	d.h = h
+	d.send = h.Send
 	close(d.attached)
 }
 
@@ -700,6 +724,12 @@ func (d *Driver) PeerDown(p peer.ID) {
 }
 
 func (d *Driver) down(now time.Time, lk *link) {
+	// A batch held for a full queue is an aborted write, as one the router was writing is when it
+	// closes the peer's queue.
+	if hw := lk.held; hw != nil {
+		lk.held = nil
+		d.w.Done(lk.ref, hw.b, seacast.WriteAborted, now)
+	}
 	d.node.DetachQueue(now, lk.ref)
 	d.node.LinkDown(now, lk.l)
 	delete(d.links, lk.p)
