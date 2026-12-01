@@ -394,8 +394,8 @@ func (n *Node[P]) Delivered(now time.Time, a Attempt[P], c Chunk) {
 // it and its queued chunks, offers and asks (discard_queued) with the pushes they recorded, its gossip
 // history and paced jobs.
 // The node's chunks and holding of g go too, and its kept copies and ties (drop_stale_waits, which
-// the spec runs at the next heartbeat), and the Validator's jobs of its chunks. An attempt of g's
-// lifetime acts on nothing after.
+// the spec runs at the next heartbeat), its answer counts, and the Validator's jobs of its chunks.
+// An attempt of g's lifetime acts on nothing after.
 func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.now = now
 	if n.expired[g] {
@@ -425,6 +425,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.promises.ForgetGroup(g)
 	n.heldBack.ForgetGroup(g)
 	n.served.Forget(g)
+	delete(n.serveTx, g)
 	n.m.Forget(g)
 	n.forgetIDs(g)
 	delete(n.mine, g)

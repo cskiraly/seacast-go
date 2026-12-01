@@ -459,17 +459,31 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 
 // serveCount counts an ask of chunk i of g by p that found a copy, and returns its count.
 func (n *Node[P]) serveCount(g GroupID, i uint32, p P) int {
-	k := chunkKey{g, i}
 	if n.serveTx == nil {
-		n.serveTx = map[chunkKey]map[P]int{}
+		n.serveTx = map[GroupID]map[askKey[P]]int{}
 	}
-	m := n.serveTx[k]
+	m := n.serveTx[g]
 	if m == nil {
-		m = map[P]int{}
-		n.serveTx[k] = m
+		m = map[askKey[P]]int{}
+		n.serveTx[g] = m
 	}
-	m[p]++
-	return m[p]
+	k := askKey[P]{chunkKey{g, i}, p}
+	m[k]++
+	return m[k]
+}
+
+// forgetServed drops p's answer counts, whose link ended.
+func (n *Node[P]) forgetServed(p P) {
+	for g, m := range n.serveTx {
+		for k := range m {
+			if k.p == p {
+				delete(m, k)
+			}
+		}
+		if len(m) == 0 {
+			delete(n.serveTx, g)
+		}
+	}
 }
 
 // fetch is the copy of chunk i of g to answer end with: the host's message cache's, by id under that

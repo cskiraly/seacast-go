@@ -24,8 +24,9 @@ type Node[P cmp.Ordered] struct {
 	asks   Asks[P]
 	served Served[P]
 	// serveTx is the answers of each chunk to each peer against the retransmission limit, whichever
-	// of the host's cache and the store had the copy (§4.5's serve_count).
-	serveTx map[chunkKey]map[P]int
+	// of the host's cache and the store had the copy (§4.5's serve_count), by group. A group's
+	// counts go at its expiry, and a peer's when its link ends (seacast-lite.md §8.1).
+	serveTx map[GroupID]map[askKey[P]]int
 	// origin is the groups the node publishes, with its paced source.
 	origin map[GroupID]*Origin[P]
 	// offers is the offer table: each link's offers, and each chunk's offerers in the order they
@@ -328,7 +329,8 @@ func (n *Node[P]) DetachQueue(now time.Time, q QueueRef) {
 }
 
 // LinkDown is l's link closing (seacast-lite.md §8.1): the peer's state goes through peerGone, its
-// relations through Relations.Close, and its end and what the writer keeps for it go.
+// relations through Relations.Close, its answer counts, and its end and what the writer keeps for it
+// go.
 func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	n.now = now
 	p, ok := n.endPeer[l.end]
@@ -341,6 +343,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 		n.count(nrPromiseClosedWithConn)
 	}
 	delete(n.lastOffer, p)
+	n.forgetServed(p)
 	n.probesClose(p)
 	n.claimantClose(p)
 	n.rel.Close(p)
