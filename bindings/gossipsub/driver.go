@@ -42,8 +42,8 @@ type Config struct {
 	// SEACAST runs the router with StrictNoSign and WithNoAuthor, as Ethereum's clients do, since a
 	// chunk carries no signature.
 	Topics map[seacast.TypeID]string
-	// Attached is the types of Topics whose chunks the driver leaves to the type (Attached). New
-	// keeps a copy.
+	// Attached is the types of Topics whose chunks the driver leaves to the type (Attached). A type
+	// that is LinkAware is also told when a peer may lack what it wrote. New keeps a copy.
 	Attached map[seacast.TypeID]Attached
 	// KeyType is the type whose groups the strings' 32-byte keys name: the payload's. §4 leaves how
 	// the strings name other types' groups open.
@@ -449,6 +449,7 @@ func (d *Driver) write(lk *link) {
 			return
 		}
 		d.w.Done(ref, b, seacast.WriteFailed, time.Now())
+		d.tellLinked(lk.p)
 		return
 	}
 }
@@ -467,6 +468,9 @@ func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, skippe
 	d.w.Done(ref, b, outcome, now)
 	if outcome == seacast.WriteOK && len(skipped) > 0 {
 		d.w.Unwritten(ref, b, skipped, now)
+	}
+	if outcome != seacast.WriteOK {
+		d.tellLinked(lk.p)
 	}
 	if d.links[lk.p] == lk {
 		lk.busy = false
@@ -705,6 +709,7 @@ func (d *Driver) PeerUp(p peer.ID, _ protocol.ID) {
 	if old := d.links[p]; old != nil {
 		d.down(now, old)
 	}
+	d.tellLinked(p) // before the link's first write
 	l := d.node.LinkUp(now, p, seacast.ConnUnknown, nil)
 	ref := d.node.AttachQueue(now, l.End(), seacast.NewQueue(d.cfg.QueueCap, driver.EstimateSize))
 	d.links[p] = &link{p: p, l: l, ref: ref}

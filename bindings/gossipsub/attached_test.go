@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -57,19 +58,26 @@ func (bothTypes) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 // group's key, the index and the chunk's data. It places the keys that start with 0xa9, and counts
 // what it reads and is told.
 type tagged struct {
-	mu   sync.Mutex
-	self peer.ID
-	told map[seacast.GroupID]map[peer.ID]int
+	mu     sync.Mutex
+	self   peer.ID
+	told   map[seacast.GroupID]map[peer.ID]int
+	linked map[peer.ID]int // Linked's calls, by peer
 
 	wrong   atomic.Int32            // attachments read that were not written for this node
 	read    atomic.Int32            // chunks read
 	refused atomic.Bool             // Offerable refuses every offer
 	skipTo  atomic.Pointer[peer.ID] // Write writes no chunk to this peer
+	early   atomic.Int32            // chunks written to a peer before Linked was called for it
 }
 
-var _ gossipsub.Attached = (*tagged)(nil)
+var (
+	_ gossipsub.Attached  = (*tagged)(nil)
+	_ gossipsub.LinkAware = (*tagged)(nil)
+)
 
-func newTagged() *tagged { return &tagged{told: map[seacast.GroupID]map[peer.ID]int{}} }
+func newTagged() *tagged {
+	return &tagged{told: map[seacast.GroupID]map[peer.ID]int{}, linked: map[peer.ID]int{}}
+}
 
 func (a *tagged) setSelf(p peer.ID) {
 	a.mu.Lock()
@@ -89,7 +97,24 @@ func (a *tagged) Write(p peer.ID, c seacast.Chunk) ([]byte, bool) {
 	if s := a.skipTo.Load(); s != nil && *s == p {
 		return nil, false
 	}
+	a.mu.Lock()
+	if a.linked[p] == 0 {
+		a.early.Add(1)
+	}
+	a.mu.Unlock()
 	return taggedData(p, c), true
+}
+
+func (a *tagged) Linked(p peer.ID) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.linked[p]++
+}
+
+func (a *tagged) linkedTo(p peer.ID) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.linked[p]
 }
 
 func (a *tagged) Read(_ peer.ID, data []byte) (seacast.Chunk, bool, error) {
@@ -441,6 +466,38 @@ func TestAttachedUnwrittenFreesRoom(t *testing.T) {
 	}
 	if f := nt.rec.Faults(); len(f) > 0 {
 		t.Errorf("faults: %v", f)
+	}
+}
+
+// The attached type is told of each new link before anything of it is written on the link, and again
+// after a write to the peer fails, whether the router refuses it at once or reports it failed later:
+// a type that writes a claim once per peer then writes it again.
+func TestAttachedLinked(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%v", late), func(t *testing.T) {
+			nt := newTwoNet(t, 2, twoOpts{})
+			nt.connect(0, 1)
+			time.Sleep(2 * time.Second)
+			a, b := nt.hosts[0].ID(), nt.hosts[1].ID()
+			base := nt.tags[0].linkedTo(b)
+			if base == 0 || nt.tags[1].linkedTo(a) == 0 {
+				t.Fatalf("the types were told of the new link %d and %d times, want at least once each",
+					base, nt.tags[1].linkedTo(a))
+			}
+			gossipsub.FailWrites(nt.ds[0], b, 1, late)
+			nt.publish(0, aggregate(10))
+			for end := time.Now().Add(5 * time.Second); nt.tags[0].linkedTo(b) == base && time.Now().Before(end); {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if n := nt.tags[0].linkedTo(b); n == base {
+				t.Errorf("the type was not told after a write to the peer failed (told %d times)", n)
+			}
+			for i, tg := range nt.tags {
+				if n := tg.early.Load(); n != 0 {
+					t.Errorf("node %d's type wrote %d chunks to a peer before it was told of the link", i, n)
+				}
+			}
+		})
 	}
 }
 

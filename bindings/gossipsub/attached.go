@@ -37,6 +37,25 @@ type Attached interface {
 	ChunkID(topic string, c seacast.Chunk) (string, error)
 }
 
+// LinkAware is an Attached type that is told when a peer may lack what the type wrote to it: at each
+// new link to the peer (PeerUp), before anything is written on it, and when a write to the peer
+// failed or was aborted, whichever types' chunks it carried. What was written to the peer on an
+// earlier link, or in a write that failed, may not have reached it. A type that writes something to
+// a peer once, such as a claim with the group's first chunk, writes it again after Linked; a notice
+// that was not needed costs only that. Linked runs on the router's loop.
+type LinkAware interface {
+	Linked(p peer.ID)
+}
+
+// tellLinked tells each attached type that is LinkAware that p may lack what it wrote to p.
+func (d *Driver) tellLinked(p peer.ID) {
+	for _, at := range d.attachedTypes {
+		if la, ok := d.cfg.Attached[at].(LinkAware); ok {
+			la.Linked(p)
+		}
+	}
+}
+
 // chunkRef names one chunk value the node holds: its group and index, and its data's first byte.
 // The node hands level 1 the value Message gave it, so the driver finds a copy's arrival by it.
 type chunkRef struct {
