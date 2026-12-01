@@ -74,15 +74,25 @@ type Config struct {
 	// accepted once its index was held). OutstandingBeforeParked: an offered index with an ask of it
 	// open to the peer is passed over before the peer's park is read, so that it arms no last resort.
 	// JoinedByLink: on a host mesh every link counts as joined, its asks served and its offers and
-	// claims taken, as gossipsub takes them from any peer. PaceSkipHeld: a paced job whose every chunk
+	// claims taken, as gossipsub takes them from any peer; a host with LinkJoins says for which
+	// types a link with no JOIN counts. PaceSkipHeld: a paced job whose every chunk
 	// the peer holds by its tick is passed over within the tick, and the next job goes.
 	// DiscardHoldings: when a group expires or its decode fails, its holdings still queued leave every
 	// queue with its chunks, offers and asks, so that no peer is told of a holding the node no longer
 	// serves. Without it they stay (seacast-lite.md §4.6, discard_queued).
 	AckByHolding, OutstandingBeforeParked, JoinedByLink, PaceSkipHeld, DiscardHoldings bool
+	// KeepAsked: the node keeps each group's indices it queued an ask of to each peer, until the group
+	// expires, for Asked: a binding that takes a chunk only as the answer to an ask reads it (seacast.md
+	// §6's sampler). ServeLimit keeps them too.
+	KeepAsked bool
 	// OfferGroupsPerPeer is the most groups whose offers are kept per peer: a further group's offers
 	// are not kept until one of the peer's ages out (OfferTTL) or expires. Zero: no bound.
 	OfferGroupsPerPeer int
+	// WantGroupsPerPeer is the most groups not yet open that one peer's WANTs may name at a time
+	// (seacast.md §4.5's admitted_group, MAX_PENDING_GROUPS): a WANT of a further group is ignored. A
+	// group's place frees when it opens, when the peer's link closes, or when it expires. Zero: no
+	// bound.
+	WantGroupsPerPeer int
 	// OfferTTL is an offer's lifetime from the peer's last offer of its group (seacast-lite.md §8.1):
 	// at the heartbeat's BeatSweep the offers past it go, as drop_offer, and the retry runs for each
 	// chunk whose ask or promise went with them; the tries and the last resorts' counts go OfferTTL

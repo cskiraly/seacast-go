@@ -123,14 +123,14 @@ func (e nodeDropEnv) DiscardQueued(g GroupID) {
 // each axis where its duty is FORWARD (Forward).
 type nodeChunkEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeChunkEnv[P]) Seen(mid string) bool          { return e.n.isSeen(mid) || e.n.isValidating(mid) }
-func (e nodeChunkEnv[P]) Pending(mid string) bool       { return e.n.pending.Has(mid) }
-func (e nodeChunkEnv[P]) Accepted(mid string) bool      { return e.n.ids[mid].stored }
-func (e nodeChunkEnv[P]) Expired(g GroupID) bool        { return e.n.isExpired(g) }
-func (e nodeChunkEnv[P]) Live(c Chunk) bool             { return !e.n.future(c.Group) }
-func (e nodeChunkEnv[P]) Fault(p P, f Fault)            { e.n.fault(p, f) }
-func (e nodeChunkEnv[P]) Opened(g GroupID) bool         { return e.n.open[g] }
-func (e nodeChunkEnv[P]) ServeStanding(GroupID, uint32) {}
+func (e nodeChunkEnv[P]) Seen(mid string) bool              { return e.n.isSeen(mid) || e.n.isValidating(mid) }
+func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending.Has(mid) }
+func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid].stored }
+func (e nodeChunkEnv[P]) Expired(g GroupID) bool            { return e.n.isExpired(g) }
+func (e nodeChunkEnv[P]) Live(c Chunk) bool                 { return !e.n.future(c.Group) }
+func (e nodeChunkEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
+func (e nodeChunkEnv[P]) Opened(g GroupID) bool             { return e.n.open[g] }
+func (e nodeChunkEnv[P]) ServeStanding(g GroupID, i uint32) { e.n.serveStanding(g, i) }
 func (e nodeChunkEnv[P]) ServeWaitingProbe(g GroupID, i uint32) {
 	e.n.serveKeptProbes(g, i)
 }
@@ -294,15 +294,18 @@ func (e nodeChunkEnv[P]) Defer(p P, c Chunk) {
 	}
 }
 
-// Open opens g at its first valid chunk: open_group, then drop_beyond. The node keeps nothing else
-// of the group's opening yet.
+// Open opens g at its first valid chunk: open_group, which frees the peers' places for g among
+// their groups not yet open (admitted_group), then drop_beyond. The node keeps nothing else of the
+// group's opening yet.
 func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) {
 	e.n.open[g] = true
+	e.n.releaseWantGroup(g)
 	e.n.dropBeyond(g)
 }
 
 // dropBeyond is drop_beyond(g) once g's count is known: what named an index of g the count has not
-// goes (dropBeyond), and the source's acknowledgements of such an index too (Origin.DropBeyond).
+// goes (dropBeyond), the standing requests of such an index (drop_wants_beyond), and the source's
+// acknowledgements of one (Origin.DropBeyond).
 func (n *Node[P]) dropBeyond(g GroupID) {
 	c := n.indexCount(g)
 	if c <= 0 {
@@ -310,6 +313,7 @@ func (n *Node[P]) dropBeyond(g GroupID) {
 	}
 	k := uint32(c) // lint:ignore uintcast -- a group's index count.
 	dropBeyond(nodeBeyondEnv[P]{n}, &n.offers, &n.asks, &n.ties, g, k)
+	n.standBeyond(g, k)
 	if o := n.origin[g]; o != nil {
 		o.DropBeyond(k)
 	}
@@ -444,13 +448,13 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 // SERVE_LIMIT is the config's. No probe is made.
 type nodeWantEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeWantEnv[P]) Joined(p P, t TypeID) bool       { return e.n.joined(p, t) }
-func (e nodeWantEnv[P]) Expired(g GroupID) bool          { return e.n.isExpired(g) }
-func (e nodeWantEnv[P]) IndexBound(g GroupID) int        { return e.n.indexCount(g) }
-func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool { return false }
-func (e nodeWantEnv[P]) AdmittedGroup(P, GroupID) bool   { return true }
-func (e nodeWantEnv[P]) ServeLimit(GroupID) int          { return e.n.cfg.ServeLimit }
-func (e nodeWantEnv[P]) Fault(p P, f Fault)              { e.n.fault(p, f) }
+func (e nodeWantEnv[P]) Joined(p P, t TypeID) bool         { return e.n.joined(p, t) }
+func (e nodeWantEnv[P]) Expired(g GroupID) bool            { return e.n.isExpired(g) }
+func (e nodeWantEnv[P]) IndexBound(g GroupID) int          { return e.n.indexCount(g) }
+func (e nodeWantEnv[P]) Outside(P, GroupID, uint32) bool   { return false }
+func (e nodeWantEnv[P]) AdmittedGroup(p P, g GroupID) bool { return e.n.admittedGroup(p, g) }
+func (e nodeWantEnv[P]) ServeLimit(GroupID) int            { return e.n.cfg.ServeLimit }
+func (e nodeWantEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
 func (e nodeWantEnv[P]) ProbeOfClaim(p P, g GroupID, i uint32) bool {
 	return e.n.probeOfClaim(p, g, i)
 }

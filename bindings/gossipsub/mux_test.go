@@ -1,0 +1,196 @@
+package gossipsub_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/libp2p/go-libp2p"
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	seacast "github.com/cskiraly/seacast-go"
+	"github.com/cskiraly/seacast-go/bindings/gossipsub"
+	"github.com/cskiraly/seacast-go/internal/seacasttest"
+)
+
+// The two digests' payload topics a mux test runs, and the form the muxes claim.
+const (
+	topicA = "/seacast/test/a/payload"
+	topicB = "/seacast/test/b/payload"
+)
+
+func claimPayload(topic string) bool {
+	return strings.HasPrefix(topic, "/seacast/test/") && strings.HasSuffix(topic, "/payload")
+}
+
+// muxNet is n hosts, each with a mux as its router's hooks and a driver per digest under it: a's
+// added before the router starts, b's once the test adds them. Each host's application subscribes
+// to both topics.
+type muxNet struct {
+	t     *testing.T
+	hosts []host.Host
+	muxes []*gossipsub.Mux
+	a, b  []*gossipsub.Driver
+	recA  *seacasttest.Record
+	recB  *seacasttest.Record
+}
+
+func driverOn(topic string, rec *seacasttest.Record, i int) *gossipsub.Driver {
+	return gossipsub.New(gossipsub.Config{
+		Node:     seacasttest.NodeConfig(),
+		Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}},
+		Topics:   map[seacast.TypeID]string{seacast.TypePayload: topic},
+		KeyType:  seacast.TypePayload,
+		Events:   rec.Events(i),
+	})
+}
+
+func newMuxNet(t *testing.T, n int) *muxNet {
+	nt := &muxNet{t: t, recA: &seacasttest.Record{}, recB: &seacasttest.Record{}}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(func() {
+		cancel()
+		for _, h := range nt.hosts {
+			h.Close()
+		}
+	})
+	for i := range n {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nt.hosts = append(nt.hosts, h)
+		m := gossipsub.NewMux(claimPayload)
+		a := driverOn(topicA, nt.recA, i)
+		if err := m.Add(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		ps, err := pubsub.NewGossipSub(ctx, h, append(unsigned(), pubsub.WithRouterHooks(m))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, topic := range []string{topicA, topicB} {
+			tp, err := ps.Join(topic)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tp.Subscribe(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nt.muxes = append(nt.muxes, m)
+		nt.a = append(nt.a, a)
+		nt.b = append(nt.b, driverOn(topicB, nt.recB, i))
+	}
+	return nt
+}
+
+func (nt *muxNet) connect(a, b int) {
+	nt.t.Helper()
+	hb := nt.hosts[b]
+	if err := nt.hosts[a].Connect(nt.t.Context(), peer.AddrInfo{ID: hb.ID(), Addrs: hb.Addrs()}); err != nil {
+		nt.t.Fatal(err)
+	}
+}
+
+func awaitRec(rec *seacasttest.Record, i int, g seacast.GroupID, d time.Duration) int {
+	for end := time.Now().Add(d); time.Now().Before(end) && rec.Completed(i, g) == 0; {
+		time.Sleep(20 * time.Millisecond)
+	}
+	return rec.Completed(i, g)
+}
+
+func publishOn(t *testing.T, d *gossipsub.Driver, seed byte) seacast.GroupID {
+	t.Helper()
+	shards := seacasttest.Payload(seed, chunks)
+	res, err := d.Publish(t.Context(), seacast.PublishInput{Shards: shards})
+	if err != nil || res.Refused {
+		t.Fatalf("publish: %+v, %v", res, err)
+	}
+	return shards[0].Group
+}
+
+// Two digests' drivers run under one router's hooks on a line of three hosts: one added before the
+// router starts, the other after the hosts connected, which then learns the peers, subscriptions
+// and meshes the router already held. Each digest's group crosses the line on its own topic. A
+// driver removed from the middle host carries nothing more, and the other digest's still does.
+func TestMuxDigests(t *testing.T) {
+	nt := newMuxNet(t, 3)
+	nt.connect(0, 1)
+	nt.connect(1, 2)
+	time.Sleep(2 * time.Second)
+	for i, m := range nt.muxes {
+		if err := m.Add(t.Context(), nt.b[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ga := publishOn(t, nt.a[0], 11)
+	gb := publishOn(t, nt.b[0], 12)
+	if k := awaitRec(nt.recA, 2, ga, 10*time.Second); k != 1 {
+		t.Errorf("digest a's group completed %d times at the far end, want 1", k)
+	}
+	if k := awaitRec(nt.recB, 2, gb, 10*time.Second); k != 1 {
+		t.Errorf("digest b's group, under drivers added late, completed %d times at the far end, want 1", k)
+	}
+	if k := nt.recA.Completed(2, gb) + nt.recB.Completed(2, ga); k != 0 {
+		t.Errorf("a group completed under the other digest's driver %d times", k)
+	}
+
+	if err := nt.muxes[1].Remove(t.Context(), nt.b[1]); err != nil {
+		t.Fatal(err)
+	}
+	gb2 := publishOn(t, nt.b[0], 13)
+	ga2 := publishOn(t, nt.a[0], 14)
+	if k := awaitRec(nt.recA, 2, ga2, 10*time.Second); k != 1 {
+		t.Errorf("digest a's second group completed %d times at the far end, want 1", k)
+	}
+	if k := awaitRec(nt.recB, 2, gb2, time.Second); k != 0 {
+		t.Errorf("digest b's group crossed a host whose b driver was removed: completed %d times", k)
+	}
+	if f := append(nt.recA.Faults(), nt.recB.Faults()...); len(f) > 0 {
+		t.Errorf("faults: %v", f)
+	}
+}
+
+// A driver whose topic the mux doesn't claim, or another driver runs, is refused.
+func TestMuxAddRefuses(t *testing.T) {
+	m := gossipsub.NewMux(claimPayload)
+	rec := &seacasttest.Record{}
+	if err := m.Add(t.Context(), driverOn("/other/payload", rec, 0)); !errors.Is(err, gossipsub.ErrTopicNotClaimed) {
+		t.Errorf("a driver on an unclaimed topic: %v, want ErrTopicNotClaimed", err)
+	}
+	if err := m.Add(t.Context(), driverOn(topicA, rec, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(t.Context(), driverOn(topicA, rec, 1)); !errors.Is(err, gossipsub.ErrTopicTaken) {
+		t.Errorf("a second driver on the same topic: %v, want ErrTopicTaken", err)
+	}
+}
+
+// An Add whose context ends while the router's loop is busy leaves nothing behind once the loop
+// takes it: the driver's topic is free for the next driver.
+func TestMuxAddCanceled(t *testing.T) {
+	nt := newMuxNet(t, 1)
+	m, a := nt.muxes[0], nt.a[0]
+	held, release := make(chan struct{}), make(chan struct{})
+	go a.Do(context.Background(), func(*seacast.Node[peer.ID], time.Time) { close(held); <-release })
+	<-held
+
+	ctx, cancel := context.WithCancel(t.Context())
+	errc := make(chan error, 1)
+	go func() { errc <- m.Add(ctx, driverOn(topicB, nt.recB, 0)) }()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Fatalf("an Add canceled while the loop is busy: %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := m.Add(t.Context(), driverOn(topicB, nt.recB, 0)); err != nil {
+		t.Fatalf("a driver on the canceled driver's topic: %v", err)
+	}
+}

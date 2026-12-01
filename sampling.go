@@ -9,8 +9,9 @@ import "time"
 // gates that a block header opens for a block's cell groups. A cell's bytes and its header are
 // package wire's (wire.IDCell and the cell chunk's encoding).
 //
-// Most of sampling is specified and not yet implemented: standing WANTs, coverage, routed requests
-// and the repair sample after a verified claim (seacast.md §4.10, §4.6). When it lands, the policy
+// Most of sampling is specified and not yet implemented: coverage, routed requests and the repair
+// sample after a verified claim (seacast.md §4.10, §4.6). Standing requests are the node's
+// (standing.go). When it lands, the policy
 // that reads only its inputs (which peers cover which cells, which request goes where) is meant for
 // a package of its own, internal/sampling, with the node keeping what shares its state.
 

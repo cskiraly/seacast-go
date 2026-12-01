@@ -77,6 +77,14 @@ type RequestPolicy interface {
 	AllowPull(end End, c OfferCandidate) bool
 }
 
+// UnwantedIDs is the host's record of the ids end's peer said it doesn't want: on gossipsub's
+// wires, the IDONTWANT entries that are not holdings (seacast-bindings.md §4), kept with the
+// host's own admission and lifetime. An ask of a chunk whose id is one goes unanswered, unless the
+// answer is a probe's (seacast.md §4.5's unwanted[p]).
+type UnwantedIDs interface {
+	Unwanted(end End, id string) bool
+}
+
 // IncomingFrame is one frame from a peer, in its stages: Join, Chunks, OfferLimits, then RecordOffer
 // and SelectOffers for its offers, then Asks, then Relations and Holdings, then End. The stages run on the node's goroutine, and
 // End closes the frame: the node keeps one frame and opens it again at the next Begin. A frame
@@ -357,7 +365,7 @@ func (fr *IncomingFrame[P]) Asks(asks []WireAsk) {
 		if a.Stock {
 			continue
 		}
-		c, id, probed, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false)
+		c, id, probed, ok := fr.serve(a.Cell.Group, a.Cell.Index, a.WireID, a.Flags.Probe, false, false)
 		if !ok {
 			continue
 		}
@@ -391,17 +399,18 @@ func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 }
 
 // serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
-// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), counted against
-// the retransmission limit whether the cache or the store has it, the host's serve policy on its
-// wire topic and that limit. It says whether the chunk is answered, and then counts it served; the
+// probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), the host's
+// unwanted ids (but for a probe's answer), the count against the retransmission limit whether the
+// cache or the store has it, the host's serve policy on its wire topic and that limit. It says whether the chunk is answered, and then counts it served; the
 // id is the one the cache found the copy under, empty for a copy from the store. With once (the
 // spec profile), a copy the frame answered already is not answered again and not counted
 // (seacast.md §4.5: an id once a frame). The copy's id cell stands for its id: the store holds one
 // chunk a cell, and a chunk's id is its id cell's and its content's (ChunkID), so a row's copy of a
 // cell and its column's twin are one id, which the frame need not hash. probed says that the answer
 // is a probe's (R5): with once, serve takes the probe's cap and exemption on it; without, the caller
-// does, on the answer it keeps.
-func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bool) (c Chunk, cid string, probed, ok bool) {
+// does, on the answer it keeps. An index the node lacks is kept for later (missing): p's probe of
+// our claim while we decode, or a standing request, for an ask marked standing or a DECLARED asker.
+func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, standing, once bool) (c Chunk, cid string, probed, ok bool) {
 	n, p := fr.n, fr.p
 	n.register(g)
 	env := nodeWantEnv[P]{n}
@@ -411,15 +420,21 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	fr.askID = id
 	v := wantIndex(env, n.peers, n.served, p, g, i, probe)
 	fr.askID = ""
-	if v == wantProbeMissing || v == wantProbeAnswer && !n.w.attached(fr.end) {
-		n.keepProbe(p, g, i) // (R5) not stored (we decode), or no queue: answered when stored, or at the attach
+	switch {
+	case v == wantMissing || v == wantProbeMissing:
+		n.missing(p, g, i, v == wantProbeMissing, standing) // answered when stored
 		return Chunk{}, "", false, false
-	}
-	if v != wantAnswer && v != wantProbeAnswer {
+	case v == wantProbeAnswer && !n.w.attached(fr.end):
+		n.keepProbeInPlace(p, g, i) // (R5) no queue: answered at the attach
+		return Chunk{}, "", false, false
+	case v != wantAnswer && v != wantProbeAnswer:
 		return Chunk{}, "", false, false
 	}
 	c, cid, count, fromStore, ok := n.fetch(fr.end, g, i, id)
 	if !ok {
+		if id != "" && !n.invalid(g) {
+			n.missing(p, g, i, v == wantProbeAnswer, standing) // by id, in neither the cache nor the store
+		}
 		return Chunk{}, "", false, false
 	}
 	if once {
@@ -430,17 +445,20 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 			return Chunk{}, "", false, false
 		}
 	}
+	if n.unwanted != nil && v != wantProbeAnswer {
+		mid := cid
+		if mid == "" {
+			mid = n.host.ChunkID(c)
+		}
+		if n.unwanted.Unwanted(fr.end, mid) {
+			return Chunk{}, "", false, false // p said it doesn't want the id (§4.5), not counted
+		}
+	}
 	if n.cfg.Retransmissions > 0 {
 		count = n.serveCount(g, i, p) // the cache's count would let a peer pull the limit from each
 	}
-	if n.servePolicy != nil {
-		var t Topic
-		if n.wireTopics != nil {
-			t = n.wireTopics.WireTopic(c)
-		}
-		if !n.servePolicy.AllowServe(fr.end, t) {
-			return Chunk{}, "", false, false
-		}
+	if !n.allowServe(fr.end, c) {
+		return Chunk{}, "", false, false
 	}
 	if n.cfg.Retransmissions > 0 && count > n.cfg.Retransmissions {
 		return Chunk{}, "", false, false
@@ -455,6 +473,19 @@ func (fr *IncomingFrame[P]) serve(g GroupID, i uint32, id string, probe, once bo
 	}
 	n.count(nrServe)
 	return c, cid, probed, true
+}
+
+// allowServe is the host's ServePolicy on an answer of c to end, on c's wire topic; true where the
+// host has none.
+func (n *Node[P]) allowServe(end End, c Chunk) bool {
+	if n.servePolicy == nil {
+		return true
+	}
+	var t Topic
+	if n.wireTopics != nil {
+		t = n.wireTopics.WireTopic(c)
+	}
+	return n.servePolicy.AllowServe(end, t)
 }
 
 // serveCount counts an ask of chunk i of g by p that found a copy, and returns its count.

@@ -45,8 +45,10 @@ type nodeRig struct {
 	reject func(c Chunk) bool
 	ignore func(c Chunk) bool
 	// later, when set, gives the payload level 2 and a later duty (rigLaterType): no decode at K,
-	// and a decode later after its completion if still short then.
-	later time.Duration
+	// and a decode later after its completion if still short then; failDecode makes that decode
+	// fail, read when it runs.
+	later      time.Duration
+	failDecode bool
 	// slots is the groups' slots the types place (Slotted); a group not in it is not placed.
 	slots map[GroupID]uint64
 }
@@ -157,6 +159,9 @@ type rigLaterType struct{ rigType }
 
 func (t rigLaterType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
 	return func() (map[uint32]Chunk, bool) {
+		if t.r.failDecode {
+			return nil, false
+		}
 		out := map[uint32]Chunk{}
 		for i := range uint32(t.r.count) { // lint:ignore uintcast -- the rig's small count.
 			if !slices.Contains(held, i) {

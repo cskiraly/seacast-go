@@ -1,11 +1,11 @@
 package seacast
 
 // An ask arrives, and serving (seacast.md §4.5's on_want, over seacast-lite.md §4.5's on_iwant):
-// which of a WANT's indices the node answers, which it lacks, and which are a fault. What the core
-// doesn't hold yet stays the binding's: the routed ask (§4.10's hops; an ask is answered here as
-// one not routed), the standing ask and a DECLARED asker's interest (want_p), a probe's own state
-// (§4.6: the probe kept while decoding, its exemption at the writer), the answer once per chunk id
-// in a frame (R4), the asker's receipt, GOSSIP_RETRANSMISSION and SERVE_BUDGET.
+// which of a WANT's indices the node answers, which it lacks, and which are a fault. What this file
+// leaves to others: the routed ask (§4.10's hops; an ask is answered here as one not routed), the
+// standing request (the node's, standing.go) and a DECLARED asker's interest (want_p), a probe's own
+// state (§4.6: the probe kept while decoding, its exemption at the writer), the answer once per
+// chunk id in a frame (R4), the asker's receipt, GOSSIP_RETRANSMISSION and SERVE_BUDGET.
 
 // Served is served[p][g] (§4.5, R6): the answers given to each peer for each group, against the
 // type's SERVE_LIMIT. It is keyed by group first, so that a group's counts go with it.
@@ -62,7 +62,7 @@ type WantEnv[P comparable] interface {
 // groups. An ask for an index p's holding names is a fault and is not answered, unless it is p's
 // probe of our claim. An ask past SERVE_LIMIT is refused without penalty. Of the rest, those the
 // node holds are answered and counted in served, and those it lacks are returned as missing, for
-// the binding's standing asks. Both lists are in index order.
+// the caller's standing requests. Both lists are in index order.
 func onWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, w Want) (answer, missing []uint32) {
 	g := w.Group
 	if !wantGroup(env, p, g) {

@@ -1,0 +1,317 @@
+package gossipsub
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/peer"
+	"github.com/libp2p/go-libp2p/core/protocol"
+)
+
+// Mux runs several drivers under one router's hooks, since pubsub.WithRouterHooks takes one set.
+// An application that runs a node per fork digest adds each digest's driver when it joins that
+// digest's topics, and removes it when it leaves them.
+//
+// The mux claims the topics its claim function accepts, from the router's start, so that a driver
+// added later finds its topics claimed (RouterHooks.Claims must not change its answer). A message
+// or an offer on a claimed topic that no driver runs is dropped, as on a topic the node doesn't
+// run. What a topic names goes to its driver: messages, offers, subscriptions and the mesh's
+// changes. What names no topic goes to every driver: the peers' streams, the asks and holdings,
+// the RPC's marks and the heartbeat. An ask or a holding of a group a driver doesn't run is
+// nothing to its node.
+type Mux struct {
+	claim    func(topic string) bool
+	attached chan struct{}
+	h        *pubsub.HookHandle
+
+	// The loop's, once attached; before, Add's.
+	drivers []*Driver
+	topics  map[string]*Driver
+}
+
+var _ pubsub.RouterHooks = (*Mux)(nil)
+
+// Errors of the mux's calls.
+var (
+	// ErrTopicNotClaimed is a driver with a topic the mux doesn't claim.
+	ErrTopicNotClaimed = errors.New("gossipsub: a driver's topic is not one the mux claims")
+	// ErrTopicTaken is a driver with a topic another driver of the mux runs.
+	ErrTopicTaken = errors.New("gossipsub: a driver's topic is another driver's")
+)
+
+// NewMux makes a mux that claims the topics claim accepts. claim must give the same answer for a
+// topic each time.
+func NewMux(claim func(topic string) bool) *Mux {
+	return &Mux{claim: claim, attached: make(chan struct{}), topics: map[string]*Driver{}}
+}
+
+// Add runs d under the mux, from any goroutine but the router's loop. Before the router attaches
+// the mux, d waits and is attached with it. After, Add attaches d on the loop and tells it what the
+// router already holds: the peers whose stream is up, their subscriptions to d's topics, and those
+// topics' meshes. It returns once d runs. Each of d's topics must be one the mux claims and no
+// other driver's. If ctx ends first, Add returns its error and d doesn't run: the loop removes it
+// once it has added it.
+func (m *Mux) Add(ctx context.Context, d *Driver) error {
+	for topic := range d.types {
+		if !m.claim(topic) {
+			return fmt.Errorf("%w: %q", ErrTopicNotClaimed, topic)
+		}
+	}
+	select {
+	case <-m.attached:
+	default:
+		// Not attached yet: the router hasn't started, and nothing else touches the drivers.
+		// Attach and Add may race only if the caller adds while it constructs the router, which
+		// Add's contract rules out by asking for the mux to be given to one router before use.
+		return m.add(d, false)
+	}
+	errc := make(chan error, 1)
+	m.h.Do(func() { errc <- m.add(d, true) })
+	select {
+	case err := <-errc:
+		return err
+	case <-m.h.Done():
+		return ErrStopped
+	case <-ctx.Done():
+		// The loop may still add d: a removal queued after the add undoes it.
+		m.h.Do(func() { m.remove(d) })
+		return ctx.Err()
+	}
+}
+
+// add registers d and, where the router runs, attaches it and replays the router's state.
+func (m *Mux) add(d *Driver, running bool) error {
+	for topic := range d.types {
+		if m.topics[topic] != nil {
+			return fmt.Errorf("%w: %q", ErrTopicTaken, topic)
+		}
+	}
+	m.drivers = append(m.drivers, d)
+	for topic := range d.types {
+		m.topics[topic] = d
+	}
+	if !running {
+		return nil
+	}
+	d.Attach(m.h)
+	up := m.h.Up()
+	peers := make([]peer.ID, 0, len(up))
+	for p := range up {
+		peers = append(peers, p)
+	}
+	slices.Sort(peers)
+	for _, p := range peers {
+		d.PeerUp(p, up[p])
+	}
+	topics := make([]string, 0, len(d.types))
+	for topic := range d.types {
+		topics = append(topics, topic)
+	}
+	slices.Sort(topics)
+	for _, topic := range topics {
+		for _, p := range m.h.Peers(topic) {
+			if _, ok := up[p]; ok {
+				d.Subscribed(p, topic, true)
+			}
+		}
+	}
+	for _, topic := range topics {
+		for _, p := range m.h.Mesh(topic) {
+			d.Grafted(p, topic, pubsub.GraftJoined)
+		}
+	}
+	return nil
+}
+
+// Remove stops the mux's dispatch to d, from any goroutine but the router's loop: d's links go
+// down, as at each peer's PeerDown, and d hears nothing more from the router. Its topics stay
+// claimed by the mux.
+func (m *Mux) Remove(ctx context.Context, d *Driver) error {
+	select {
+	case <-m.attached:
+	default:
+		m.remove(d)
+		return nil
+	}
+	done := make(chan struct{})
+	m.h.Do(func() { m.remove(d); close(done) })
+	select {
+	case <-done:
+		return nil
+	case <-m.h.Done():
+		return ErrStopped
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Mux) remove(d *Driver) {
+	if !slices.Contains(m.drivers, d) {
+		return
+	}
+	peers := make([]peer.ID, 0, len(d.links))
+	for p := range d.links {
+		peers = append(peers, p)
+	}
+	slices.Sort(peers)
+	for _, p := range peers {
+		d.PeerDown(p)
+	}
+	m.drivers = slices.DeleteFunc(m.drivers, func(x *Driver) bool { return x == d })
+	for topic, x := range m.topics {
+		if x == d {
+			delete(m.topics, topic)
+		}
+	}
+}
+
+// Attach attaches the drivers added so far.
+func (m *Mux) Attach(h *pubsub.HookHandle) {
+	m.h = h
+	for _, d := range m.drivers {
+		d.Attach(h)
+	}
+	close(m.attached)
+}
+
+// Claims reports whether the mux's claim accepts topic.
+func (m *Mux) Claims(topic string) bool { return m.claim(topic) }
+
+// Message goes to the driver of the message's topic.
+func (m *Mux) Message(from peer.ID, msg *pb.Message) {
+	if d := m.topics[msg.GetTopic()]; d != nil {
+		d.Message(from, msg)
+	}
+}
+
+// Offers hands each driver the IHAVEs on its topics and returns those on topics the mux doesn't
+// claim.
+func (m *Mux) Offers(from peer.ID, ihave []*pb.ControlIHave) []*pb.ControlIHave {
+	var rest []*pb.ControlIHave
+	var byDriver map[*Driver][]*pb.ControlIHave
+	for _, e := range ihave {
+		topic := e.GetTopicID()
+		if !m.claim(topic) {
+			rest = append(rest, e)
+			continue
+		}
+		d := m.topics[topic]
+		if d == nil {
+			continue
+		}
+		if byDriver == nil {
+			byDriver = map[*Driver][]*pb.ControlIHave{}
+		}
+		byDriver[d] = append(byDriver[d], e)
+	}
+	for _, d := range m.drivers {
+		if es := byDriver[d]; len(es) > 0 {
+			d.Offers(from, es)
+		}
+	}
+	return rest
+}
+
+// Asks hands every driver the IWANTs and returns what the first leaves to gossipsub: a driver
+// takes the entries that are SEACAST's whatever its node runs, so each leaves the same. Each driver
+// but the first takes a copy, since a driver may reuse the entries it is given.
+func (m *Mux) Asks(from peer.ID, iwant []*pb.ControlIWant) []*pb.ControlIWant {
+	if len(m.drivers) == 0 {
+		return iwant
+	}
+	copies := make([][]*pb.ControlIWant, len(m.drivers)-1)
+	for i := range copies {
+		copies[i] = cloneIWant(iwant)
+	}
+	rest := m.drivers[0].Asks(from, iwant)
+	for i, d := range m.drivers[1:] {
+		d.Asks(from, copies[i])
+	}
+	return rest
+}
+
+// Holdings hands every driver the IDONTWANTs, as Asks does the IWANTs.
+func (m *Mux) Holdings(from peer.ID, idontwant []*pb.ControlIDontWant) []*pb.ControlIDontWant {
+	if len(m.drivers) == 0 {
+		return idontwant
+	}
+	copies := make([][]*pb.ControlIDontWant, len(m.drivers)-1)
+	for i := range copies {
+		copies[i] = cloneIDontWant(idontwant)
+	}
+	rest := m.drivers[0].Holdings(from, idontwant)
+	for i, d := range m.drivers[1:] {
+		d.Holdings(from, copies[i])
+	}
+	return rest
+}
+
+func cloneIWant(es []*pb.ControlIWant) []*pb.ControlIWant {
+	out := make([]*pb.ControlIWant, len(es))
+	for i, e := range es {
+		out[i] = &pb.ControlIWant{MessageIDs: slices.Clone(e.GetMessageIDs())}
+	}
+	return out
+}
+
+func cloneIDontWant(es []*pb.ControlIDontWant) []*pb.ControlIDontWant {
+	out := make([]*pb.ControlIDontWant, len(es))
+	for i, e := range es {
+		out[i] = &pb.ControlIDontWant{MessageIDs: slices.Clone(e.GetMessageIDs())}
+	}
+	return out
+}
+
+// EndAsks, EndRPC, PeerUp, PeerDown and Heartbeat go to every driver.
+func (m *Mux) EndAsks(from peer.ID) {
+	for _, d := range m.drivers {
+		d.EndAsks(from)
+	}
+}
+
+func (m *Mux) EndRPC(from peer.ID) {
+	for _, d := range m.drivers {
+		d.EndRPC(from)
+	}
+}
+
+func (m *Mux) PeerUp(p peer.ID, proto protocol.ID) {
+	for _, d := range m.drivers {
+		d.PeerUp(p, proto)
+	}
+}
+
+func (m *Mux) PeerDown(p peer.ID) {
+	for _, d := range m.drivers {
+		d.PeerDown(p)
+	}
+}
+
+func (m *Mux) Heartbeat() {
+	for _, d := range m.drivers {
+		d.Heartbeat()
+	}
+}
+
+// Subscribed, Grafted and Pruned go to the driver of their topic.
+func (m *Mux) Subscribed(p peer.ID, topic string, on bool) {
+	if d := m.topics[topic]; d != nil {
+		d.Subscribed(p, topic, on)
+	}
+}
+
+func (m *Mux) Grafted(p peer.ID, topic string, cause pubsub.GraftCause) {
+	if d := m.topics[topic]; d != nil {
+		d.Grafted(p, topic, cause)
+	}
+}
+
+func (m *Mux) Pruned(p peer.ID, topic string) {
+	if d := m.topics[topic]; d != nil {
+		d.Pruned(p, topic)
+	}
+}
