@@ -53,7 +53,7 @@ go get github.com/cskiraly/seacast-go/bindings/waggle
 | `wire` | The messages, their ids and their byte encoding (`seacast-bindings.md` §1), with the libp2p stream binding's frame (§2.2). `seacast` names the messages through aliases: a `seacast.Chunk` is a `wire.Chunk`. The payload's chunk and a cell's each have a file of their own. |
 | `driver` | Runs a node and its writer on goroutines, for a binding whose frames carry SEACAST's messages: the node's goroutine and timers, and a writer goroutine per link. A binding gives it links and the messages it reads. |
 | `bindings/stream` | The libp2p stream binding (§2): the protocol on a stream of its own, `/seacast/2.0.0`, on a libp2p host. A module of its own. |
-| `bindings/waggle` | The Waggle binding (§3): SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). A module of its own, experimental: it runs the payload type alone, and go-waggle's API limits its recovery from a failed write (see its package documentation). |
+| `bindings/waggle` | The Waggle binding (§3): SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). A module of its own, experimental: it runs the payload, or several types on a node with relations, and go-waggle's API limits its recovery from a failed write (see its package documentation). |
 
 The bindings are modules of their own so that go-libp2p's requirements enter the builds of only the importers that use
 one. The gossipsub binding (§4) lives in a fork of go-libp2p-pubsub, since it needs the router's own state.
@@ -61,6 +61,14 @@ one. The gossipsub binding (§4) lives in a fork of go-libp2p-pubsub, since it n
 v0.3.0 moves the byte encoding from `seacast` to `wire`, with no forwards left in `seacast`: `Encode`, `Decode`,
 `ReadFrame`, `ChunkID`, the message kinds, the encoding's errors and the chunks' sizes are now `wire`'s alone, so
 their callers import `wire`. The messages and their types keep their names in `seacast`, as aliases of `wire`'s.
+
+v0.4.0 changes `driver.Driver`'s `Do` and `Publish`, which take the caller's context first: a call whose context
+ends before the node's goroutine takes it never runs, and returns the context's error. The node's own heartbeat now
+ages and sweeps its state as a host's heartbeat does at its phases, so `HoldTTL`, `PushTTL`, `HaveTTL` and
+`OfferTTL` act without `HostHeartbeat`, and a node keeps no record of a group its live window has passed. A type's
+`Verify` can answer `VerdictIgnore`, which drops a chunk without a fault for its sender and takes it as the
+sender's answer; a later copy is checked again. A binding's sender can say which messages of a batch it left
+unwritten (`driver.SkippingSender`), and their chunks' room goes back at once.
 
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
@@ -120,15 +128,15 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.3.0, 2026-11-29. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.4.0, 2026-12-01. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,
   author  = {Csaba Kiraly},
   title   = {seacast-go: the core of {SEACAST} in Go},
-  version = {0.3.0},
+  version = {0.4.0},
   year    = {2026},
-  month   = nov,
+  month   = dec,
   url     = {https://github.com/cskiraly/seacast-go}
 }
 ```
