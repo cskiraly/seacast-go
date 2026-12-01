@@ -524,6 +524,7 @@ func (b *Binding) linkUp(p peer.ID) {
 	}
 	b.senders[p] = s // before LinkUp, so the link's first writes report to s; before jmu, for Peers
 	b.mu.Unlock()
+	b.tellLinked(p) // before the link's first write
 	b.jmu.Lock()
 	defer b.jmu.Unlock()
 	if b.d.LinkUp(p, s) != nil {
@@ -761,6 +762,9 @@ func (s *sender) SendSkipping(ctx context.Context, msgs []wire.Message) ([]int, 
 
 func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped []int, err error) {
 	for k, m := range msgs {
+		if err := ctx.Err(); err != nil {
+			return skipped, err // a link that went down writes nothing more, not even to its type
+		}
 		op, t, err := s.b.encode(s.p, m)
 		if err != nil {
 			return skipped, err

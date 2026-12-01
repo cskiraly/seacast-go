@@ -36,6 +36,23 @@ type Attached interface {
 	ChunkID(c seacast.Chunk) (string, error)
 }
 
+// LinkAware is an Attached type that is told of each new link to a peer, before anything is written
+// on it. What was written to the peer on an earlier link may not have reached it: a link fails with
+// its writes queued, or Waggle replaces its stream. A type that writes something to a peer once,
+// such as a claim with the group's first chunk, writes it again on the new link.
+type LinkAware interface {
+	Linked(p peer.ID)
+}
+
+// tellLinked tells each attached type that is LinkAware of a new link to p.
+func (b *Binding) tellLinked(p peer.ID) {
+	for _, a := range b.cfg.Attached {
+		if la, ok := a.(LinkAware); ok {
+			la.Linked(p)
+		}
+	}
+}
+
 // chunkIDFunc is driver.Config.ChunkID's type.
 type chunkIDFunc = func(seacast.Chunk) (string, error)
 
