@@ -99,10 +99,11 @@ type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
-// ignoredBy is a ChunkEnv that takes p's copy c, which level 1 ignored (VerdictIgnore), as p's
-// answer: it counts the copy, and p's promise of the chunk closes without a charge.
+// ignoredBy is a ChunkEnv that takes p's copy c, under id mid, which level 1 ignored
+// (VerdictIgnore), as p's answer: it counts the copy, and p's promise of the chunk closes without a
+// charge.
 type ignoredBy[P comparable] interface {
-	ignored(p P, c Chunk)
+	ignored(p P, c Chunk, mid string)
 }
 
 // rejectIn is a ChunkEnv that records a rejected id as such, beside its record of it as seen.
@@ -168,7 +169,7 @@ func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 	}
 	if v == VerdictIgnore {
 		if k, ok := env.(ignoredBy[P]); ok {
-			k.ignored(p, c)
+			k.ignored(p, c, mid)
 		}
 		return
 	}

@@ -356,20 +356,25 @@ func (n *Node[P]) Validated(now time.Time, a Attempt[P], c Chunk, v ObservedVerd
 		if end, up := n.ends[a.Peer]; !up || end != a.End {
 			return
 		}
-		n.answeredUnkept(a.Peer, c)
+		n.answeredUnkept(a.Peer, c, a.ID)
 	}
 }
 
-// answeredUnkept is p's copy c that the node keeps nothing of, as its validation ignored or
-// throttled it: p answered. p's promise of the chunk closes without a charge, an ask of it still
-// queued to p opens no promise at its write report, and p's probe of the chunk's cell passes. The
+// answeredUnkept is p's copy c, under id mid, that the node keeps nothing of, as its validation
+// ignored or throttled it: p answered. p's promise of the chunk closes without a charge, an ask of
+// it still queued to p opens no promise at its write report, and p's probe of the chunk's cell
+// passes. So does the probe of a claimant whose copy of mid came while p's was under validation
+// (keepProbeCopy): it is a copy of the same chunk, which the node keeps nothing of either. The
 // chunk stays missing, and the retry an ask of it armed may ask p again.
-func (n *Node[P]) answeredUnkept(p P, c Chunk) {
+func (n *Node[P]) answeredUnkept(p P, c Chunk, mid string) {
 	n.promises.CloseFrom(c.Group, c.Index, p)
 	delete(n.queued, askKey[P]{chunkKey{c.Group, c.Index}, p})
 	if len(n.probes) > 0 {
 		for _, x := range (nodeChunkEnv[P]{n}).Project(c) {
 			n.probeAnswer(x.Group, x.Index, p)
+			if pr := n.probes[x.Group]; pr != nil && mid != "" && pr.keptID == mid {
+				n.probeAnswer(x.Group, x.Index, pr.asked)
+			}
 		}
 	}
 }

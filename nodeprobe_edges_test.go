@@ -264,6 +264,59 @@ func TestNodeProbeCopyWhileValidating(t *testing.T) {
 	}
 }
 
+// TestNodeProbeCopyWhileIgnored: as TestNodeProbeCopyWhileValidating, but level 1 ignores c's copy.
+// a's copy of the same id is a copy the node keeps nothing of either, so a answered: it passes the
+// probe, with neither a park nor a penalty.
+func TestNodeProbeCopyWhileIgnored(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		pr := newProbeRig(t, Config{}, 2*time.Second)
+		pr.claim("a")
+		pr.writes("a")
+		end := pr.n.ends["a"]
+		c7 := rigChunk(pr.g, 7)
+		mid := pr.ChunkID(c7)
+		if host {
+			adm, att := pr.n.Admit(pr.now, pr.n.ends["c"], c7, mid)
+			if adm != AdmitContinue {
+				t.Fatalf("c's copy at Admit: %v", adm)
+			}
+			pr.n.Duplicate(pr.now, Attempt[string]{End: end, Peer: "a", ID: mid, Group: pr.n.groupToken(pr.g)}, c7)
+			pr.n.Validated(pr.now, att, c7, ObservedIgnore)
+		} else {
+			v := &probeValidator{}
+			pr.n.validator = v
+			pr.frame("c", c7)
+			pr.frame("a", c7)
+			if len(v.jobs) != 1 {
+				t.Fatalf("level 1 jobs: %d, want c's copy alone", len(v.jobs))
+			}
+			pr.n.Verified(pr.now, v.jobs[0].tok, VerdictIgnore)
+		}
+		pr.at(2500 * time.Millisecond)
+		if pr.parked("a") || pr.penalties(end) != 0 || pr.rules[nrVerdictPassed] != 1 {
+			t.Errorf("host pipeline %v: parked %v, penalties %d, passed %d; want false, 0, 1", host, pr.parked("a"),
+				pr.penalties(end), pr.rules[nrVerdictPassed])
+		}
+	}
+}
+
+// TestNodeProbeOtherIgnoredNoID: the host ignores c's copy of the probed index under an attempt with
+// no id, and a sent no copy: a did not answer, so its probe fails, as an unanswered one does.
+func TestNodeProbeOtherIgnoredNoID(t *testing.T) {
+	pr := newProbeRig(t, Config{}, 2*time.Second)
+	pr.claim("a")
+	pr.writes("a")
+	end := pr.n.ends["a"]
+	c7 := rigChunk(pr.g, 7)
+	pr.n.Validated(pr.now, Attempt[string]{End: pr.n.ends["c"], Peer: "c", Group: pr.n.groupToken(pr.g)}, c7,
+		ObservedIgnore)
+	pr.at(2500 * time.Millisecond)
+	if pr.penalties(end) != 1 || pr.rules[nrVerdictPassed] != 0 {
+		t.Errorf("after c's ignored copy with no id: a's penalties %d, passed %d; want 1, 0", pr.penalties(end),
+			pr.rules[nrVerdictPassed])
+	}
+}
+
 // TestNodeProbeThrottledAnswer: the host throttles a's copy of the probed index. The sender answered:
 // its probe passes, and it is neither parked nor penalised. The cell is still missing, so the duty
 // decodes.
