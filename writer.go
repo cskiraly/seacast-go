@@ -75,13 +75,16 @@ type AskLoss interface {
 // only count. PopStamp, when set, is called at each pop under the writer's lock, and the batch's
 // report carries its value (Report.PopStamp): a host that numbers its asks on the same counter
 // before it queues them tells an ask the batch carried, numbered lower, from one queued after the
-// pop; it must only take the next number from its counter.
+// pop; it must only take the next number from its counter. Popped, when set, hears each chunk item
+// at its pop, with the end, the item, what filter_entry did with it and how long it waited in the
+// queue (writerobs.go); it is called under the writer's locks, and must only record. Measurement only.
 type WriterConfig struct {
 	Cancel, Rarest, Project bool
 	FanIn                   int
 	Need                    func(GroupID) int
 	Counted                 func(Counter)
 	PopStamp                func() uint64
+	Popped                  func(end End, it EntryItem, fate PopFate, waited time.Duration)
 }
 
 // NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
@@ -131,6 +134,8 @@ type writerEnd struct {
 	// not taken (askDropped).
 	unpushed    []Projection
 	droppedAsks map[ItemID]struct{}
+	// queuedAt is when each chunk item in the queue entered it, with WriterConfig.Popped only.
+	queuedAt map[ItemID]time.Time
 }
 
 // ErrStaleQueue is Dispatch's answer for a queue no longer attached.
@@ -270,6 +275,7 @@ func (w *Writer) retire(we *writerEnd, ref QueueRef, q Queue) []Report {
 	r := Report{Kind: ReportRetired, At: w.now(), Queue: ref, Evicted: left}
 	var rels []EntryItem
 	for _, v := range left {
+		w.unstampQueued(we, v)
 		r.Entries = append(r.Entries, v.ID)
 		for _, it := range v.Items {
 			if it.relation() {
@@ -886,6 +892,9 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 	for _, v := range res.Evicted {
 		w.recoverEvicted(we, v)
 	}
+	if res.Stored {
+		w.stampQueued(we, frag)
+	}
 	if res.Stored && frag.Lane == LaneUrgent {
 		we.signalUrgent() // a room's wait ends for it (Dispatch)
 	}
@@ -1002,6 +1011,7 @@ func (w *Writer) count(c Counter, n int) {
 // recoverEvicted applies the recovery of a refusal to an entry a queue removed to make room, and
 // keeps it for the eviction report. A relation must never be a victim: the report says so.
 func (w *Writer) recoverEvicted(we *writerEnd, v Entry) {
+	w.unstampQueued(we, v)
 	for _, it := range v.Items {
 		if !it.relation() {
 			w.recoverLate(we, it, w.recoverRefused(we, it))
@@ -1839,6 +1849,7 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 			exempt := solicited && we.exempt.has(c.Group, c.Index) // our answer to the peer's probe
 			if w.cfg.Cancel && !exempt && has.has(c.Group, c.Index) {
 				w.count(nrCancelled, 1)
+				w.notePopped(we, it, PopCancelled)
 				drop(k)
 				continue
 			}
@@ -1854,11 +1865,13 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 					}
 					w.recoverLate(we, it, r)
 					w.mu.Lock()
+					w.notePopped(we, it, PopProjected)
 					drop(k)
 					continue
 				}
 				we.sentTo.set(c.Group, c.Index)
 			}
+			w.notePopped(we, it, PopKept)
 		}
 		if a := it.Ask; a != nil && !a.Ask.Stock {
 			g, i := a.Ask.Cell.Group, a.Ask.Cell.Index
