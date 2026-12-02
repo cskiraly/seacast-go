@@ -426,7 +426,7 @@ func (e nodeHoldEnv[P]) NoteClaim(_ P, g GroupID)   { e.n.noteClaim(g) }
 func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	n := e.n
 	o := n.origin[g]
-	if o == nil {
+	if o == nil || n.cfg.SourceOffersPublish { // at PUBLISH the acknowledgement does nothing
 		return
 	}
 	offer, newly := o.Ack(i, n.sourcePool(g, i))

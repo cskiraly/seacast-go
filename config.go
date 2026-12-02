@@ -32,6 +32,13 @@ type Config struct {
 	// Paced is [P4]: the source paces its holding through Origin, a lead before each link's first
 	// chunk and its acknowledgements after, in place of its whole holding before any chunk.
 	Paced bool
+	// SourceOffersPublish is seacast-lite.md §5.1's SOURCE_OFFERS = PUBLISH, with Paced: the source
+	// offers each peer of its pool, at publish, the chunks it did not plan to push that peer, and its
+	// holding names the chunks written so far (origin_written); an acknowledgement does nothing.
+	// Without it the source runs SOURCE_OFFERS = ACK: a chunk is offered, and joins the holding, at
+	// its acknowledgement. A source whose push budget is 0 offers nothing at ACK, since no copy of it
+	// is acknowledged.
+	SourceOffersPublish bool
 	// AskOnOffer: an offer goes through on_offer and its asks are sent. Without it, an offer is only
 	// checked (validHave).
 	AskOnOffer bool

@@ -636,8 +636,8 @@ type PublishResult struct {
 // sourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
 // every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
 // its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
-// first entry the scheduler yields for it. An input that is not one group's chunks, chunk i at place
-// i, is refused.
+// first entry the scheduler yields for it. With Paced and SourceOffersPublish the offers follow the
+// pushes (offerAtPublish). An input that is not one group's chunks, chunk i at place i, is refused.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
 	if len(in.Shards) == 0 {
@@ -760,7 +760,11 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 				sched.Add(end, n.host.ChunkID(c), Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{it}})
 			}
 		}
-		return n.drain(g, o, sched)
+		admitted := n.drain(g, o, sched)
+		if o != nil && n.cfg.SourceOffersPublish {
+			n.offerAtPublish(g, targets)
+		}
+		return admitted
 	}
 	var admitted []P
 	for _, s := range sends {
@@ -776,7 +780,58 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 			admitted = append(admitted, s.Peer)
 		}
 	}
+	if o != nil && n.cfg.SourceOffersPublish {
+		n.offerAtPublish(g, targets)
+	}
 	return len(admitted)
+}
+
+// offerAtPublish is publish's offers at SOURCE_OFFERS = PUBLISH (seacast-lite.md §5.1): each peer of
+// the source pool is offered the chunks of g not planned to be pushed to it, in one offer, less what
+// it holds or doesn't want (announce). targets is each chunk's planned peers, by index. A planned push
+// the queue refused is owed as an offer already (§5.2), so it is not offered here.
+func (n *Node[P]) offerAtPublish(g GroupID, targets [][]P) {
+	var order []P
+	bits := map[P]*Bits{}
+	for k, t := range targets {
+		i := uint32(k) // lint:ignore uintcast -- a chunk index, below the group's count.
+		for _, p := range n.sourcePool(g, i) {
+			if slices.Contains(t, p) {
+				continue
+			}
+			b, ok := bits[p]
+			if !ok {
+				b = &Bits{}
+				bits[p] = b
+				order = append(order, p)
+			}
+			b.Set(i)
+		}
+	}
+	for _, p := range order {
+		if b := offerBits(n.peers, n.pushed, p, g, *bits[p], n.interest(p, g)); len(b) > 0 {
+			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+		}
+	}
+}
+
+// originWritten is origin_written (seacast-lite.md §5.1, §7.2) for the chunks a written batch
+// carried, at SOURCE_OFFERS = PUBLISH: a chunk of a group the node publishes with Paced, written for
+// the first time, joins the source's holding, which then goes to the group's scope, once per group.
+func (n *Node[P]) originWritten(items []EntryItem) {
+	var grown []GroupID
+	for _, it := range items {
+		c, ok := it.chunk()
+		if !ok {
+			continue
+		}
+		if o := n.origin[c.Group]; o != nil && o.Written(c.Index) && !slices.Contains(grown, c.Group) {
+			grown = append(grown, c.Group)
+		}
+	}
+	for _, g := range grown {
+		n.sendHolding(g, n.scope(g))
+	}
 }
 
 // drain sends what sched yields, in its order (the binding's scheduler of the publication's RPCs):
@@ -873,6 +928,9 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 			nodeHoldEnv[P]{n}.OriginAcked(f.Group, f.Index)
 		}
 		return
+	}
+	if r.Kind == ReportWritten && n.cfg.SourceOffersPublish {
+		n.originWritten(r.Written) // also when the link closed since: the chunks left
 	}
 	p, ok := n.endPeer[end]
 	if !ok {
