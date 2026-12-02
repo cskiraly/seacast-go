@@ -2,6 +2,7 @@ package gossipsub_test
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,23 +22,17 @@ import (
 // codedK is the coded type's threshold: K = 4 of N = chunks.
 const codedK = 4
 
-// codedType is the tests' payload with K = 4 of its N chunks, decoded as soon as it completes. Its
-// decode rebuilds every chunk as seacasttest.Payload made it, so a rebuilt chunk is the published one.
+// codedType is the tests' payload with K = 4 of its N chunks, decoded as soon as it completes, by
+// seacasttest.Decode: from the chunks the node holds, which must be the published ones, it rebuilds
+// the others as published, and gives seacasttest.Object as the object.
 type codedType struct{ seacasttest.PayloadType }
 
 func (codedType) Threshold(seacast.GroupID) int                     { return codedK }
 func (codedType) DecodeAtK(seacast.GroupID) bool                    { return true }
 func (codedType) DecodeLater(seacast.GroupID) (time.Duration, bool) { return 0, false }
 
-func (t codedType) Decode(g seacast.GroupID, _ []uint32) func() (map[uint32]seacast.Chunk, bool) {
-	return func() (map[uint32]seacast.Chunk, bool) {
-		key := g.Key()
-		out := map[uint32]seacast.Chunk{}
-		for _, c := range seacasttest.Payload(key[1], t.N) {
-			out[c.Index] = c
-		}
-		return out, true
-	}
+func (t codedType) Decode(g seacast.GroupID, held []seacast.IndexedChunk) func() seacast.DecodeResult {
+	return func() seacast.DecodeResult { return seacasttest.Decode(g, t.N, codedK, held) }
 }
 
 type codedRegistry struct{}
@@ -78,13 +73,15 @@ func (r *rxTracer) SendRPCCompleted(*pubsub.RPC, peer.ID, time.Duration) {}
 var _ pubsub.RawTracer = (*rxTracer)(nil)
 
 // tally is one node's instruments: the chunks its Written observer reports written to each peer,
-// those marked as repair, its node's and its writer's counters, and its decodes (EventDecoded).
+// those marked as repair, its node's and its writer's counters, and its decodes (EventDecoded) with
+// the objects they gave.
 type tally struct {
 	mu      sync.Mutex
 	to      map[peer.ID][2]int // frames, bytes
 	repair  [2]int
 	counts  map[string]int
 	decoded int
+	objects []any
 }
 
 func newTally() *tally { return &tally{to: map[peer.ID][2]int{}, counts: map[string]int{}} }
@@ -111,6 +108,7 @@ func (y *tally) event(e seacast.NodeEvent) {
 	if e.Kind == seacast.EventDecoded {
 		y.mu.Lock()
 		y.decoded++
+		y.objects = append(y.objects, e.Payload)
 		y.mu.Unlock()
 	}
 }
@@ -231,7 +229,7 @@ func (nt *writtenNet) settle(d time.Duration) bool {
 // runWritten publishes published chunks of one group at node 0 of an 8-node network, waits for the
 // decodes it expects, and lets the writes settle. It then checks that the observers' writes to each
 // node equal what its tracer received; with decodes, that repair was written, at most as much as
-// was pushed, that each node but the source decoded once, and that cells were rebuilt, at most
+// was pushed, that each node but the source decoded once and was handed the group's object, and that cells were rebuilt, at most
 // N - K a node; without, that nothing decoded, was rebuilt or was repaired.
 func runWritten(t *testing.T, published int) {
 	n := 8
@@ -265,7 +263,7 @@ func runWritten(t *testing.T, published int) {
 	var repairPush, rebuilt int
 	for i, y := range nt.tallies {
 		y.mu.Lock()
-		rep, dec := y.repair, y.decoded
+		rep, dec, objects := y.repair, y.decoded, slices.Clone(y.objects)
 		y.mu.Unlock()
 		repair = [2]int{repair[0] + rep[0], repair[1] + rep[1]}
 		rp, cr := y.count("RepairPush"), y.count("CellRebuilt")
@@ -277,6 +275,11 @@ func runWritten(t *testing.T, published int) {
 			y.count("Delivered")+cr, y.count("Cancelled"), y.count("DecodeFailed"))
 		if cr > chunks-codedK {
 			t.Errorf("node %d: CellRebuilt %d, want at most N - K = %d", i, cr, chunks-codedK)
+		}
+		for _, o := range objects {
+			if want := seacasttest.Object(shards[0].Group); o != want {
+				t.Errorf("node %d was handed the object %v, want %q", i, o, want)
+			}
 		}
 		switch {
 		case decodes && i > 0 && dec != 1:

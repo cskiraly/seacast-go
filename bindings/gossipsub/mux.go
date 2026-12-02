@@ -94,6 +94,7 @@ func (m *Mux) add(d *Driver, running bool) error {
 	for topic := range d.types {
 		m.topics[topic] = d
 	}
+	d.removed = false
 	if !running {
 		return nil
 	}
@@ -129,7 +130,7 @@ func (m *Mux) add(d *Driver, running bool) error {
 
 // Remove stops the mux's dispatch to d, from any goroutine but the router's loop: d's links go
 // down, as at each peer's PeerDown, and d hears nothing more from the router. Its topics stay
-// claimed by the mux.
+// claimed by the mux. A decode d's node started before is dropped when its result comes back.
 func (m *Mux) Remove(ctx context.Context, d *Driver) error {
 	select {
 	case <-m.attached:
@@ -167,6 +168,7 @@ func (m *Mux) remove(d *Driver) {
 			delete(m.topics, topic)
 		}
 	}
+	d.removed = true
 }
 
 // Attach attaches the drivers added so far.

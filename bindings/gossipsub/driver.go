@@ -143,6 +143,10 @@ type Driver struct {
 	// (WatchSent), each closed once some peer's queue takes a write that carries one of the group's
 	// chunks. The loop's.
 	sent map[seacast.GroupID][]chan struct{}
+
+	// removed is set while a mux has removed the driver (Mux.Remove), until a mux adds it again: a
+	// decode's result that comes back meanwhile is dropped. The loop's.
+	removed bool
 }
 
 // verdict is level 1's verdict v on the job of tok, and the copy's arrival where the RPC that brought
@@ -278,20 +282,18 @@ type decodingHost struct{ host }
 
 var _ seacast.DecodeWorker = decodingHost{}
 
-// Decode runs the job's work off the router's loop, and hands the node its result on the loop. A
-// result that comes after the router stopped is dropped with the loop's work.
+// Decode runs the job's work off the router's loop, and hands the node its result, as the work gave
+// it, on the loop. A result that comes after the router stopped is dropped with the loop's work, and
+// one that comes after a mux removed the driver is dropped on the loop: the removed driver's node
+// stores, pushes and delivers nothing of it.
 func (h decodingHost) Decode(tok seacast.Token, job seacast.DecodeJob) {
 	d := h.d
 	go func() {
-		chunks, ok := job.Work()
-		res := seacast.DecodeResult{Status: seacast.DecodeFailed}
-		if ok {
-			res.Status = seacast.DecodeDone
-			for i, c := range chunks {
-				res.Cells = append(res.Cells, seacast.IndexedChunk{Index: i, Chunk: c})
-			}
-		}
+		res := job.Work()
 		d.h.Do(func() {
+			if d.removed {
+				return
+			}
 			d.node.Decoded(time.Now(), tok, res)
 			d.after()
 		})

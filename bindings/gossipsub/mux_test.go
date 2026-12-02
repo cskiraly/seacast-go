@@ -3,6 +3,8 @@ package gossipsub_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -192,5 +194,135 @@ func TestMuxAddCanceled(t *testing.T) {
 	close(release)
 	if err := m.Add(t.Context(), driverOn(topicB, nt.recB, 0)); err != nil {
 		t.Fatalf("a driver on the canceled driver's topic: %v", err)
+	}
+}
+
+// gatedType is the coded type whose decode work, once begun, says so on began and then waits for
+// gate to close.
+type gatedType struct {
+	codedType
+	began chan seacast.GroupID
+	gate  chan struct{}
+}
+
+func (t gatedType) Decode(g seacast.GroupID, held []seacast.IndexedChunk) func() seacast.DecodeResult {
+	work := t.codedType.Decode(g, held)
+	return func() seacast.DecodeResult {
+		t.began <- g
+		<-t.gate
+		return work()
+	}
+}
+
+type gatedRegistry struct{ t gatedType }
+
+func (r gatedRegistry) Type(id seacast.TypeID) (seacast.ObjectType, bool) {
+	return r.t, id == seacast.TypePayload
+}
+
+// A node's decode comes back after the mux removed the node's driver: the result is dropped, so the
+// removed driver's node stores, pushes and hands its host nothing of it. Kept, the same decode
+// rebuilds the N - K chunks not published and hands the host the group's object. The source
+// publishes K of the coded group's N chunks to the other host, whose decode waits until the test
+// lets it end.
+func TestMuxRemoveDropsDecode(t *testing.T) {
+	for _, remove := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove=%v", remove), func(t *testing.T) {
+			ctx := t.Context()
+			gated := gatedType{codedType{seacasttest.PayloadType{N: chunks}}, make(chan seacast.GroupID, 4), make(chan struct{})}
+			var hosts []host.Host
+			var muxes []*gossipsub.Mux
+			var ds []*gossipsub.Driver
+			ys := []*tally{newTally(), newTally()}
+			for i, reg := range []seacast.Registry{codedRegistry{}, gatedRegistry{gated}} {
+				h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { h.Close() })
+				node := seacasttest.NodeConfig()
+				node.Counted = ys[i].counted
+				d := gossipsub.New(gossipsub.Config{
+					Node:     node,
+					Registry: reg,
+					Topics:   map[seacast.TypeID]string{seacast.TypePayload: topicA},
+					KeyType:  seacast.TypePayload,
+					Events:   ys[i].event,
+					Decode:   true,
+				})
+				m := gossipsub.NewMux(claimPayload)
+				if err := m.Add(ctx, d); err != nil {
+					t.Fatal(err)
+				}
+				ps, err := pubsub.NewGossipSub(ctx, h, append(unsigned(), pubsub.WithRouterHooks(m))...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tp, err := ps.Join(topicA)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := tp.Subscribe(); err != nil {
+					t.Fatal(err)
+				}
+				hosts, muxes, ds = append(hosts, h), append(muxes, m), append(ds, d)
+			}
+			if err := hosts[0].Connect(ctx, peer.AddrInfo{ID: hosts[1].ID(), Addrs: hosts[1].Addrs()}); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(2 * time.Second)
+
+			shards := seacasttest.Payload(15, chunks)[:codedK]
+			g := shards[0].Group
+			if res, err := ds[0].Publish(ctx, seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+				t.Fatalf("publish: %+v, %v", res, err)
+			}
+			select {
+			case got := <-gated.began:
+				if got != g {
+					t.Fatalf("the decode began on %v, want %v", got, g)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("no decode began at the far end")
+			}
+			if remove {
+				if err := muxes[1].Remove(ctx, ds[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(gated.gate)
+
+			y := ys[1]
+			if remove {
+				time.Sleep(time.Second)
+				// The decode's result went to the loop within the second; this runs after it.
+				if err := ds[1].Do(ctx, func(*seacast.Node[peer.ID], time.Time) {}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+					y.mu.Lock()
+					dec := y.decoded
+					y.mu.Unlock()
+					if dec > 0 {
+						break
+					}
+				}
+			}
+			y.mu.Lock()
+			objects := slices.Clone(y.objects)
+			y.mu.Unlock()
+			rebuilt, decoded := y.count("CellRebuilt"), y.count("Decoded")
+			if remove {
+				if len(objects) != 0 || rebuilt != 0 || decoded != 0 {
+					t.Errorf("removed: EventDecoded with %v, CellRebuilt %d, Decoded %d, want none", objects, rebuilt, decoded)
+				}
+				return
+			}
+			if want := seacasttest.Object(g); !slices.Equal(objects, []any{want}) || rebuilt != chunks-codedK {
+				t.Errorf("kept: EventDecoded with %v, CellRebuilt %d, want %q once and N - K = %d", objects, rebuilt, want,
+					chunks-codedK)
+			}
+		})
 	}
 }
