@@ -3,6 +3,7 @@ package driver_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,24 +19,17 @@ import (
 // codedK and codedN are the coded type's threshold and chunk count.
 const codedK, codedN = 4, 8
 
-// codedType is the tests' payload with K of its N chunks, decoded as soon as it completes. Its
-// decode rebuilds every chunk as seacasttest.Payload made it, so a rebuilt chunk is the published
-// one.
+// codedType is the tests' payload with K of its N chunks, decoded as soon as it completes, by
+// seacasttest.Decode: from the chunks the node holds, which must be the published ones, it rebuilds
+// the others as published, and gives seacasttest.Object as the object.
 type codedType struct{ seacasttest.PayloadType }
 
 func (codedType) Threshold(seacast.GroupID) int                     { return codedK }
 func (codedType) DecodeAtK(seacast.GroupID) bool                    { return true }
 func (codedType) DecodeLater(seacast.GroupID) (time.Duration, bool) { return 0, false }
 
-func (t codedType) Decode(g seacast.GroupID, _ []uint32) func() (map[uint32]seacast.Chunk, bool) {
-	return func() (map[uint32]seacast.Chunk, bool) {
-		key := g.Key()
-		out := map[uint32]seacast.Chunk{}
-		for _, c := range seacasttest.Payload(key[1], t.N) {
-			out[c.Index] = c
-		}
-		return out, true
-	}
+func (t codedType) Decode(g seacast.GroupID, held []seacast.IndexedChunk) func() seacast.DecodeResult {
+	return func() seacast.DecodeResult { return seacasttest.Decode(g, t.N, codedK, held) }
 }
 
 // codedRegistry runs the coded type as the payload.
@@ -66,11 +60,13 @@ func (s slowSender) Send(ctx context.Context, msgs []wire.Message) error {
 	return nil
 }
 
-// counts is one node's counters by name, its decodes and its completions.
+// counts is one node's counters by name, its decodes with the objects they gave, and its
+// completions.
 type counts struct {
 	mu        sync.Mutex
 	by        map[string]int
 	decoded   int
+	objects   []any
 	completed int
 }
 
@@ -86,6 +82,7 @@ func (c *counts) event(e seacast.NodeEvent) {
 	switch {
 	case e.Kind == seacast.EventDecoded:
 		c.decoded++
+		c.objects = append(c.objects, e.Payload)
 	case e.Kind == seacast.EventGroup && e.Event == seacast.EvCompleted:
 		c.completed++
 	}
@@ -108,8 +105,9 @@ func mesh(n int) [][2]int {
 	return ls
 }
 
-// decodeRun is what one network did with one group published at node 0.
+// decodeRun is what one network did with group, published at node 0.
 type decodeRun struct {
+	group  seacast.GroupID
 	nodes  []*counts
 	past   int64 // chunks at an index of K or more sent on the links
 	pushes int   // RepairPush, all nodes together
@@ -160,7 +158,7 @@ func runDecode(t *testing.T, n int, links [][2]int, published int, decode bool) 
 	}
 	time.Sleep(10 * time.Second)
 	synctest.Wait()
-	r := decodeRun{nodes: cs, past: past.Load(), faults: rec.Faults()}
+	r := decodeRun{group: shards[0].Group, nodes: cs, past: past.Load(), faults: rec.Faults()}
 	for _, c := range cs {
 		r.pushes += c.get("RepairPush")
 	}
@@ -169,13 +167,14 @@ func runDecode(t *testing.T, n int, links [][2]int, published int, decode bool) 
 
 // checkDecodes checks each node's decodes and rebuilt cells: none anywhere without Decode; with it,
 // none at the source, which completes at publish, and one at every other node that completed, which
-// rebuilds at most N - K chunks, and exactly N - K where rebuiltAll. checkDone also checks that each
-// node completed once.
+// hands the host the group's object and rebuilds at most N - K chunks, and exactly N - K where
+// rebuiltAll. No decode fails, so each was given the published chunks. checkDone also checks that
+// each node completed once.
 func checkDecodes(t *testing.T, r decodeRun, decode, checkDone, rebuiltAll bool) {
 	t.Helper()
 	for i, c := range r.nodes {
 		c.mu.Lock()
-		decoded, completed := c.decoded, c.completed
+		decoded, completed, objects := c.decoded, c.completed, slices.Clone(c.objects)
 		c.mu.Unlock()
 		rebuilt, failed := c.get("CellRebuilt"), c.get("DecodeFailed")
 		if checkDone && completed != 1 {
@@ -187,6 +186,11 @@ func checkDecodes(t *testing.T, r decodeRun, decode, checkDone, rebuiltAll bool)
 		}
 		if decoded != want {
 			t.Errorf("node %d decoded %d times, want %d", i, decoded, want)
+		}
+		for _, o := range objects {
+			if o != seacasttest.Object(r.group) {
+				t.Errorf("node %d was handed the object %v, want %q", i, o, seacasttest.Object(r.group))
+			}
 		}
 		if failed != 0 {
 			t.Errorf("node %d: DecodeFailed %d, want 0", i, failed)

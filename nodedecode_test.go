@@ -29,7 +29,7 @@ func TestNodeRebuiltCopyForwarded(t *testing.T) {
 	gc := testColumn()
 	names := map[GroupID]string{gc: "c"}
 	h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
-	h.finish(0, "column 3")
+	h.finish(0)
 	h.drain("p", names)
 	h.drain("q", names)
 	c := rigCell(gc, 2)
@@ -52,7 +52,7 @@ func TestNodeDecodeClaims(t *testing.T) {
 	if hv := h.n.holding(gc); !hv.ClaimAll || !hv.Complete {
 		t.Errorf("the holding while the column decodes: %+v, want claim_all and complete", hv)
 	}
-	h.finish(0, "column 3")
+	h.finish(0)
 	hv := h.n.holding(gc)
 	if !hv.ClaimAll || !hv.Complete || hv.Bits.Count() != 4 {
 		t.Errorf("the holding after the decode: %+v, want all four cells, claim_all and complete", hv)
@@ -73,7 +73,7 @@ func TestNodeFailedDecodeNotServed(t *testing.T) {
 		gc := testColumn()
 		names := map[GroupID]string{gc: "c"}
 		h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
-		h.finish(0, nil)
+		h.finish(0)
 		if s := h.n.m.Lookup(gc); (s != nil && s.State == Invalid) != fail {
 			t.Fatalf("decode failing %v: the column's state %+v", fail, s)
 		}

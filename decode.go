@@ -40,12 +40,13 @@ type IndexedChunk struct {
 	Chunk Chunk
 }
 
-// DecodeJob is a decode of Group: Held is the indices the node held when it started, and Work, run
-// off the node's goroutine, is the type's decode from them (Decoder).
+// DecodeJob is a decode of Group: Held is the chunks the node held when it started, in index order,
+// and Work, run off the node's goroutine, is the type's decode from them (Decoder). Its result goes
+// back to the node as it is.
 type DecodeJob struct {
 	Group GroupID
-	Held  []uint32
-	Work  func() (chunks map[uint32]Chunk, ok bool)
+	Held  []IndexedChunk
+	Work  func() DecodeResult
 }
 
 // DecodeStatus is how a decode ended.
@@ -58,8 +59,9 @@ const (
 	DecodeDone
 )
 
-// DecodeResult is a decode's result: where it is done, the chunks it rebuilt, by index, and the
-// object the group makes.
+// DecodeResult is a decode's result: whether it is done, and where it is, the group's chunks by
+// index (those it rebuilt at least) and the object the group makes. A Status other than DecodeDone
+// is a failed decode.
 type DecodeResult struct {
 	Status  DecodeStatus
 	Cells   []IndexedChunk
@@ -81,18 +83,18 @@ func (n *Node[P]) decoding(g GroupID) (Decoder, DecodePolicy, bool) {
 	return d, pol, ok && ok2
 }
 
-// startDecode starts decode op of g: the type takes the indices the node holds, and the worker runs
+// startDecode starts decode op of g: the type takes the chunks the node holds, and the worker runs
 // its work. It says how many the node holds. A group the node can't decode starts nothing.
 func (n *Node[P]) startDecode(g GroupID, op uint64) (int, bool) {
 	d, _, ok := n.decoding(g)
 	if !ok {
 		return 0, false
 	}
-	var held []uint32
+	var held []IndexedChunk
 	for i := range n.indexCount(g) {
 		k := uint32(i) // lint:ignore uintcast -- an index below the group's count.
-		if _, ok := n.chunk(g, k); ok {
-			held = append(held, k)
+		if c, ok := n.chunk(g, k); ok {
+			held = append(held, IndexedChunk{Index: k, Chunk: c})
 		}
 	}
 	n.worker.Decode(Token{Group: n.takeToken(g), Op: op}, DecodeJob{Group: g, Held: held, Work: d.Decode(g, held)})

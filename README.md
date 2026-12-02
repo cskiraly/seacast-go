@@ -95,6 +95,13 @@ the node decodes the groups of each type that decodes, serves the chunks it rebu
 them to its peers short of the threshold (seacast.md §4.6). Three counters are new: `CellRebuilt`, `DecodeFailed` and
 `Cancelled`. The gossipsub binding's `Config.Written` reports the chunks each write carried.
 
+v0.6.0 also changes `Decoder`, a type's decode. It is given the chunks the node holds, not their indices, and its
+work returns a `DecodeResult`, which carries the object the group makes (§4.6's `payload_of`) beside the chunks. The
+node hands that object to its host in `EventDecoded`, so the application needn't decode the group again. A type
+written for v0.5.0 changes its `Decode` to the new signature. `DecodeJob` changes with it: `Held` is the chunks, and
+`Work` returns the result, which the worker hands to `Decoded` as it is. The gossipsub binding drops a decode's result
+that comes back after a mux removed its driver.
+
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
 specified and not yet implemented. Its policy is meant for a package of its own when it lands.

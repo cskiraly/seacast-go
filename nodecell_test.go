@@ -1,6 +1,7 @@
 package seacast
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -74,6 +75,7 @@ func sameSet(a, b []string) bool {
 type decodeHost struct {
 	*nodeRig
 	jobs []decodeCall
+	from [][]IndexedChunk // the held chunks each of the type's Decode calls was given
 }
 
 type decodeCall struct {
@@ -83,41 +85,24 @@ type decodeCall struct {
 
 func (h *decodeHost) Decode(tok Token, job DecodeJob) { h.jobs = append(h.jobs, decodeCall{tok, job}) }
 
-// finish runs job k's work and hands the node its result, with payload where it is done.
-func (h *decodeHost) finish(k int, payload any) {
+// finish runs job k's work and hands the node its result, as the work gave it.
+func (h *decodeHost) finish(k int) {
 	c := h.jobs[k]
-	chunks, ok := c.job.Work()
-	res := DecodeResult{Status: DecodeFailed}
-	if ok {
-		res = DecodeResult{Status: DecodeDone, Payload: payload}
-		for i, ch := range chunks {
-			res.Cells = append(res.Cells, IndexedChunk{Index: i, Chunk: ch})
-		}
-	}
-	h.n.Decoded(h.now, c.tok, res)
+	h.n.Decoded(h.now, c.tok, c.job.Work())
 }
 
 // decodeRig is cellRig with level 2: four indices per group, K = 2, decoded at K by the host's
-// worker. The decode rebuilds every index the job didn't hold, or fails where fail says.
+// worker. The decode rebuilds every index the job didn't hold, with the group's object (rigObject),
+// or fails where fail says.
 func decodeRig(t *testing.T, fail bool) *decodeHost {
 	var h *decodeHost
 	cfg := Config{Duties: map[TypeID]Duty{TypeColumn: DutyForward, TypeRow: DutyNone}, RNode: 2}
 	r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { h = &decodeHost{nodeRig: r}; return h },
 		func() Queue { return NewQueue(16, nil) }, "p", "q")
 	r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 2
-	r.decode = func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
-		return func() (map[uint32]Chunk, bool) {
-			if fail {
-				return nil, false
-			}
-			out := map[uint32]Chunk{}
-			for i := range uint32(4) {
-				if !slices.Contains(held, i) {
-					out[i] = rigCell(g, i)
-				}
-			}
-			return out, true
-		}
+	r.decode = func(g GroupID, held []IndexedChunk) func() DecodeResult {
+		h.from = append(h.from, held)
+		return func() DecodeResult { return rebuildRest(g, held, 4, fail, rigCell) }
 	}
 	return h
 }
@@ -146,10 +131,18 @@ func TestNodeDecodeRebuilds(t *testing.T) {
 	h := decodeRig(t, false)
 	gc := testColumn()
 	h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
-	if len(h.jobs) != 1 || !slices.Equal(h.jobs[0].job.Held, []uint32{0, 1}) {
-		t.Fatalf("decode jobs: %+v, want one, from cells 0 and 1", h.jobs)
+	if len(h.jobs) != 1 || len(h.from) != 1 {
+		t.Fatalf("decode jobs: %+v, given %d held sets, want one each", h.jobs, len(h.from))
 	}
-	h.finish(0, "column 3")
+	sameHeld := func(held []IndexedChunk) bool {
+		return len(held) == 2 && held[0].Index == 0 && held[1].Index == 1 &&
+			bytes.Equal(held[0].Chunk.Data, rigCell(gc, 0).Data) && bytes.Equal(held[1].Chunk.Data, rigCell(gc, 1).Data)
+	}
+	if !sameHeld(h.from[0]) || !sameHeld(h.jobs[0].job.Held) {
+		t.Fatalf("the decode's held chunks: %+v, the job's: %+v; want cells 0 and 1 as received", h.from[0],
+			h.jobs[0].job.Held)
+	}
+	h.finish(0)
 	ce := nodeChunkEnv[string]{h.n}
 	for i := range uint32(4) {
 		row := NewGroupID(TypeRow, gc.Key(), uint16(i))
@@ -175,7 +168,7 @@ func TestNodeDecodeNothingNew(t *testing.T) {
 	h.frame("p", rigCell(gc, 2), rigCell(gc, 3))
 	h.drain("p", nil)
 	h.drain("q", nil)
-	h.finish(0, "column 3")
+	h.finish(0)
 	if len(h.n.rebuilt) != 0 {
 		t.Errorf("rebuilt: %v, want nothing", h.n.rebuilt)
 	}
@@ -206,7 +199,7 @@ func TestNodeDecodeFailedWhileValidating(t *testing.T) {
 	if adm != AdmitContinue {
 		t.Fatalf("admission of cell 2: %v, want continue", adm)
 	}
-	h.finish(0, nil)
+	h.finish(0)
 	if s := h.n.m.Lookup(gc); s == nil || s.State != Invalid || !h.n.stopPull(gc) {
 		t.Fatalf("the column after the failed decode: %+v, want INVALID with its pull stopped", s)
 	}

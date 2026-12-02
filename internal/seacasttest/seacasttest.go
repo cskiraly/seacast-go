@@ -1,9 +1,10 @@
 // Package seacasttest has what the tests of the driver and of the bindings share: a payload type
-// that takes every chunk, a node config for small networks, a group's chunks, and a record of what
-// the nodes reported.
+// that takes every chunk, a coded payload's decode, a node config for small networks, a group's
+// chunks, and a record of what the nodes reported.
 package seacasttest
 
 import (
+	"bytes"
 	"fmt"
 	"sync"
 	"time"
@@ -20,6 +21,38 @@ func (t PayloadType) IndexCount(seacast.GroupID) int       { return t.N }
 func (t PayloadType) Threshold(seacast.GroupID) int        { return t.N }
 func (t PayloadType) Verify(seacast.Chunk) seacast.Verdict { return seacast.VerdictAccept }
 func (t PayloadType) Authenticable(seacast.GroupID) bool   { return true }
+
+// Decode is the decode of a payload Payload made, with n chunks and threshold k, from the chunks
+// held. Each held chunk must be the one Payload made at its index, and at least k must be held:
+// then the decode is done, and gives every chunk not held, as Payload made it, so that a rebuilt
+// chunk is the published one, and Object(g) as the object. Otherwise it fails.
+func Decode(g seacast.GroupID, n, k int, held []seacast.IndexedChunk) seacast.DecodeResult {
+	key := g.Key()
+	whole := Payload(key[1], n)
+	have := map[uint32]bool{}
+	for _, x := range held {
+		if int(x.Index) >= n || x.Chunk.Index != x.Index || !bytes.Equal(x.Chunk.Data, whole[x.Index].Data) {
+			return seacast.DecodeResult{Status: seacast.DecodeFailed}
+		}
+		have[x.Index] = true
+	}
+	if len(have) < k {
+		return seacast.DecodeResult{Status: seacast.DecodeFailed}
+	}
+	res := seacast.DecodeResult{Status: seacast.DecodeDone, Payload: Object(g)}
+	for _, c := range whole {
+		if !have[c.Index] {
+			res.Cells = append(res.Cells, seacast.IndexedChunk{Index: c.Index, Chunk: c})
+		}
+	}
+	return res
+}
+
+// Object is the object Decode gives for group g.
+func Object(g seacast.GroupID) string {
+	key := g.Key()
+	return fmt.Sprintf("payload %d", key[1])
+}
 
 // Registry runs one object type, the payload.
 type Registry struct{ Payload PayloadType }

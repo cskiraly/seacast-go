@@ -100,7 +100,7 @@ func TestNodeClaimantKeptDecoded(t *testing.T) {
 	pr.frame("c", Want{Group: pr.g, Bits: holdBits(5), Probe: true})
 	pr.frame("c", Have{Group: pr.g, Bits: holdBits(5)})
 	pr.writes("c")
-	pr.finish(0, nil)
+	pr.finish(0)
 	if got := chunksOf(pr.writes("c"), pr.g, 5); got != 1 || pr.rules[nrProbeServed] != 1 {
 		t.Errorf("5 rebuilt: written to c %d, served %d; want 1 and 1", got, pr.rules[nrProbeServed])
 	}
@@ -141,7 +141,7 @@ func TestNodeClaimantClose(t *testing.T) {
 		t.Errorf("after a's close: kept %v, want none", pr.n.keptProbes)
 	}
 	pr.refs["a"] = pr.n.AttachQueue(pr.now, pr.n.LinkUp(pr.now, "a", ConnUnknown, nil).End(), NewQueue(64, nil))
-	pr.finish(0, nil)
+	pr.finish(0)
 	if pr.rules[nrProbeServed] != 1 {
 		t.Errorf("a linked again, the decode done: served %d, want c's 1", pr.rules[nrProbeServed])
 	}
@@ -396,7 +396,7 @@ func TestNodeClaimantKeptDropped(t *testing.T) {
 	pr.n.DetachQueue(pr.now, pr.refs["c"])
 	pr.frame("a", rigChunk(pr.g, 5))
 	pr.failDecode = true
-	pr.finish(0, nil)
+	pr.finish(0)
 	if !pr.n.invalid(pr.g) {
 		t.Fatal("the group not dropped after the failed decode")
 	}

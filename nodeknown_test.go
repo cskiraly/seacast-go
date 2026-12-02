@@ -222,7 +222,7 @@ func TestNodeExpireKeepsIDStoredElsewhere(t *testing.T) {
 	key := testColumn().Key()
 	row, col := NewGroupID(TypeRow, key, 2), NewGroupID(TypeColumn, key, 3)
 	h.frame("p", rigCell(row, 0), rigCell(row, 1))
-	h.finish(0, nil)
+	h.finish(0)
 	if !h.n.invalid(row) {
 		t.Fatal("row 2 isn't INVALID after its failed decode")
 	}

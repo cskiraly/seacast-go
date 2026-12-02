@@ -15,19 +15,8 @@ func repairRig(t *testing.T, on bool, fail bool) *decodeHost {
 	r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { h = &decodeHost{nodeRig: r}; return h },
 		func() Queue { return NewQueue(64, nil) }, "p", "q", "r")
 	r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 2
-	r.decode = func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
-		return func() (map[uint32]Chunk, bool) {
-			if fail {
-				return nil, false
-			}
-			out := map[uint32]Chunk{}
-			for i := range uint32(4) {
-				if !slices.Contains(held, i) {
-					out[i] = rigCell(g, i)
-				}
-			}
-			return out, true
-		}
+	r.decode = func(g GroupID, held []IndexedChunk) func() DecodeResult {
+		return func() DecodeResult { return rebuildRest(g, held, 4, fail, rigCell) }
 	}
 	return h
 }
@@ -66,7 +55,7 @@ func TestPushRebuilt(t *testing.T) {
 		for _, p := range []string{"p", "q", "r"} {
 			h.drain(p, nil)
 		}
-		h.finish(0, "column 3")
+		h.finish(0)
 		want := []string{"2+repair", "3+repair"}
 		if !on {
 			want = nil
@@ -94,7 +83,7 @@ func TestPushRebuiltShortfall(t *testing.T) {
 	for _, p := range []string{"p", "q", "r"} {
 		h.drain(p, nil)
 	}
-	h.finish(0, "column 3")
+	h.finish(0)
 	if got := repairPushes(h.nodeRig, "q", gc); !slices.Equal(got, []string{"3+repair"}) {
 		t.Errorf("q, holding 2, got %q, want [3+repair]", got)
 	}
@@ -114,7 +103,7 @@ func TestPushRebuiltPushed(t *testing.T) {
 		h.drain(p, nil)
 	}
 	h.n.pushRecord("q", gc).Bits.Set(2)
-	h.finish(0, "column 3")
+	h.finish(0)
 	if got := repairPushes(h.nodeRig, "q", gc); !slices.Equal(got, []string{"3+repair"}) {
 		t.Errorf("q, pushed 2, got %q, want [3+repair]", got)
 	}
@@ -135,7 +124,7 @@ func TestPushRebuiltLimit(t *testing.T) {
 	for _, p := range []string{"p", "q", "r"} {
 		h.drain(p, nil)
 	}
-	h.finish(0, "column 3")
+	h.finish(0)
 	if got := repairPushes(h.nodeRig, "q", gc); len(got) != 1 || (got[0] != "2+repair" && got[0] != "3+repair") {
 		t.Errorf("column: q, holding 0, got %q, want one of 2 and 3, marked", got)
 	}
@@ -156,7 +145,7 @@ func TestPushRebuiltLimit(t *testing.T) {
 	if len(ph.jobs) != 1 {
 		t.Fatalf("payload: %d decode jobs, want 1", len(ph.jobs))
 	}
-	ph.finish(0, "payload")
+	ph.finish(0)
 	if got := repairPushes(r, "q", g); len(got) != 1 || (got[0] != "2+repair" && got[0] != "3+repair") {
 		t.Errorf("payload: q, holding 0, got %q, want one of 2 and 3, marked", got)
 	}
@@ -246,7 +235,7 @@ func TestDropTombstones(t *testing.T) {
 		h := repairRig(t, false, true)
 		h.n.cfg.DropTombstones = on
 		h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
-		h.finish(0, nil)
+		h.finish(0)
 		if h.n.isExpired(gc) != on {
 			t.Fatalf("DropTombstones %v: expired %v", on, h.n.isExpired(gc))
 		}

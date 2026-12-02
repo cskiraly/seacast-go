@@ -39,7 +39,7 @@ type nodeRig struct {
 	types []TypeID
 	cells bool
 	// decode, when set, is the cell types' level 2 (rigDecodeType): they decode at K.
-	decode func(g GroupID, held []uint32) func() (map[uint32]Chunk, bool)
+	decode func(g GroupID, held []IndexedChunk) func() DecodeResult
 	// reject, when set, is the chunks level 1 rejects; it accepts every other. ignore, when set, is
 	// the chunks the host's checks drop without a fault (VerdictIgnore), asked after reject.
 	reject func(c Chunk) bool
@@ -146,29 +146,47 @@ func (g rigReg) Type(t TypeID) (ObjectType, bool) {
 // rigDecodeType is a cell type with level 2, r.decode, which it runs at K.
 type rigDecodeType struct{ rigCellType }
 
-func (t rigDecodeType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
+func (t rigDecodeType) Decode(g GroupID, held []IndexedChunk) func() DecodeResult {
 	return t.r.decode(g, held)
 }
 func (rigDecodeType) DecodeAtK(GroupID) bool                    { return true }
 func (rigDecodeType) DecodeLater(GroupID) (time.Duration, bool) { return 0, false }
+
+// rigObject is the object a group of the rig decodes to: its form and index, as "column 3", or
+// "payload".
+func rigObject(g GroupID) string {
+	switch g.Type() {
+	case TypeColumn:
+		return fmt.Sprintf("column %d", g.Index())
+	case TypeRow:
+		return fmt.Sprintf("row %d", g.Index())
+	}
+	return "payload"
+}
+
+// rebuildRest is the rig's level 2 of g, from the held chunks: done, with chunk(g, i) at each index
+// below count that the held chunks don't have and g's object (rigObject); failed where fail says.
+func rebuildRest(g GroupID, held []IndexedChunk, count uint32, fail bool, chunk func(GroupID, uint32) Chunk) DecodeResult {
+	if fail {
+		return DecodeResult{Status: DecodeFailed}
+	}
+	res := DecodeResult{Status: DecodeDone, Payload: rigObject(g)}
+	for i := range count {
+		if !slices.ContainsFunc(held, func(x IndexedChunk) bool { return x.Index == i }) {
+			res.Cells = append(res.Cells, IndexedChunk{Index: i, Chunk: chunk(g, i)})
+		}
+	}
+	return res
+}
 
 // rigLaterType is the payload with level 2 and a later duty: it doesn't decode at K, and decodes r.later
 // after its completion if still short then (DECODE_LATER). Its decode rebuilds every index the job
 // didn't hold.
 type rigLaterType struct{ rigType }
 
-func (t rigLaterType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
-	return func() (map[uint32]Chunk, bool) {
-		if t.r.failDecode {
-			return nil, false
-		}
-		out := map[uint32]Chunk{}
-		for i := range uint32(t.r.count) { // lint:ignore uintcast -- the rig's small count.
-			if !slices.Contains(held, i) {
-				out[i] = rigChunk(g, i)
-			}
-		}
-		return out, true
+func (t rigLaterType) Decode(g GroupID, held []IndexedChunk) func() DecodeResult {
+	return func() DecodeResult {
+		return rebuildRest(g, held, uint32(t.r.count), t.r.failDecode, rigChunk) // lint:ignore uintcast -- the rig's small count.
 	}
 }
 func (rigLaterType) DecodeAtK(GroupID) bool                      { return false }
@@ -177,7 +195,7 @@ func (t rigLaterType) DecodeLater(GroupID) (time.Duration, bool) { return t.r.la
 // rigLaterCellType is a cell type of the rig with rigLaterType's level 2 and later duty.
 type rigLaterCellType struct{ rigCellType }
 
-func (t rigLaterCellType) Decode(g GroupID, held []uint32) func() (map[uint32]Chunk, bool) {
+func (t rigLaterCellType) Decode(g GroupID, held []IndexedChunk) func() DecodeResult {
 	return rigLaterType(t.rigCellType).Decode(g, held)
 }
 func (rigLaterCellType) DecodeAtK(GroupID) bool                      { return false }

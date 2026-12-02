@@ -454,19 +454,13 @@ func (h host[P]) ChunkID(c seacast.Chunk) string {
 // decodingHost is the node's host with Config.Decode: also its decode worker.
 type decodingHost[P cmp.Ordered] struct{ host[P] }
 
-// Decode runs the job's work on a goroutine of its own and hands the result to the node on the
-// node's goroutine. A result that comes after the driver stopped is dropped. Node's goroutine.
+// Decode runs the job's work on a goroutine of its own and hands the result, as the work gave it, to
+// the node on the node's goroutine. A result that comes after the driver stopped is dropped. Node's
+// goroutine.
 func (h decodingHost[P]) Decode(tok seacast.Token, job seacast.DecodeJob) {
 	d, run := h.d, h.d.run
 	go func() {
-		chunks, ok := job.Work()
-		res := seacast.DecodeResult{Status: seacast.DecodeFailed}
-		if ok {
-			res.Status = seacast.DecodeDone
-			for i, c := range chunks {
-				res.Cells = append(res.Cells, seacast.IndexedChunk{Index: i, Chunk: c})
-			}
-		}
+		res := job.Work()
 		d.call(run, func(now time.Time) { d.node.Decoded(now, tok, res) })
 	}()
 }

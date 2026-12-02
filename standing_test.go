@@ -61,7 +61,7 @@ func TestStandingDecoded(t *testing.T) {
 	pr := decoding(t, Config{})
 	pr.frame("c", standingWant(pr.g, 5))
 	pr.writes("c")
-	pr.finish(0, nil)
+	pr.finish(0)
 	if got := answersOf(pr.writes("c"), pr.g, 5); got != 1 {
 		t.Errorf("5 rebuilt: written to c as answers %d, want 1", got)
 	}
@@ -337,7 +337,7 @@ func TestStandingDropped(t *testing.T) {
 	pr.n.DetachQueue(pr.now, pr.refs["c"])
 	pr.frame("a", rigChunk(pr.g, 5))
 	pr.failDecode = true
-	pr.finish(0, nil)
+	pr.finish(0)
 	if !pr.n.invalid(pr.g) || pr.n.isExpired(pr.g) {
 		t.Fatalf("after the failed decode: invalid %v, expired %v; want invalid, not expired", pr.n.invalid(pr.g),
 			pr.n.isExpired(pr.g))
