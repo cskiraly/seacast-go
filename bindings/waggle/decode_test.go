@@ -3,6 +3,7 @@ package waggle_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,24 +20,17 @@ import (
 // codedK is the coded type's threshold: K of its N = chunks chunks.
 const codedK = 4
 
-// codedType is the tests' payload with K of its N chunks, decoded as soon as it completes. Its
-// decode rebuilds every chunk as seacasttest.Payload made it, so a rebuilt chunk is the published
-// one.
+// codedType is the tests' payload with K of its N chunks, decoded as soon as it completes, by
+// seacasttest.Decode: from the chunks the node holds, which must be the published ones, it rebuilds
+// the others as published, and gives seacasttest.Object as the object.
 type codedType struct{ seacasttest.PayloadType }
 
 func (codedType) Threshold(seacast.GroupID) int                     { return codedK }
 func (codedType) DecodeAtK(seacast.GroupID) bool                    { return true }
 func (codedType) DecodeLater(seacast.GroupID) (time.Duration, bool) { return 0, false }
 
-func (t codedType) Decode(g seacast.GroupID, _ []uint32) func() (map[uint32]seacast.Chunk, bool) {
-	return func() (map[uint32]seacast.Chunk, bool) {
-		key := g.Key()
-		out := map[uint32]seacast.Chunk{}
-		for _, c := range seacasttest.Payload(key[1], t.N) {
-			out[c.Index] = c
-		}
-		return out, true
-	}
+func (t codedType) Decode(g seacast.GroupID, held []seacast.IndexedChunk) func() seacast.DecodeResult {
+	return func() seacast.DecodeResult { return seacasttest.Decode(g, t.N, codedK, held) }
 }
 
 // codedRegistry runs the coded type as the payload.
@@ -46,11 +40,12 @@ func (codedRegistry) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 	return codedType{seacasttest.PayloadType{N: chunks}}, t == seacast.TypePayload
 }
 
-// nodeCounts is one node's counters by name and its decodes.
+// nodeCounts is one node's counters by name, and its decodes with the objects they gave.
 type nodeCounts struct {
 	mu      sync.Mutex
 	by      map[string]int
 	decoded int
+	objects []any
 }
 
 func (c *nodeCounts) counted(r seacast.Counter) {
@@ -63,6 +58,7 @@ func (c *nodeCounts) event(e seacast.NodeEvent) {
 	if e.Kind == seacast.EventDecoded {
 		c.mu.Lock()
 		c.decoded++
+		c.objects = append(c.objects, e.Payload)
 		c.mu.Unlock()
 	}
 }
@@ -75,8 +71,9 @@ func (c *nodeCounts) get(name string) int {
 
 // TestDecodeOverWaggle publishes only K of a coded group's N chunks on five libp2p hosts connected
 // all to all over Waggle, so a chunk past the K published exists only where a node decoded. Every
-// node completes once. With Decode, every node but the source decodes once and rebuilds at most
-// N - K chunks, and in some run a node reads a chunk past the K published, which a decoder pushed
+// node completes once. With Decode, every node but the source decodes once, from the published
+// chunks it holds, hands its host the group's object and rebuilds at most N - K chunks, and in some
+// run a node reads a chunk past the K published, which a decoder pushed
 // as repair or sent as the answer to an ask. Without it, no node decodes, rebuilds or pushes, and
 // none reads such a chunk.
 func TestDecodeOverWaggle(t *testing.T) {
@@ -126,7 +123,7 @@ func TestDecodeOverWaggle(t *testing.T) {
 					nt.noFaults()
 					for i, c := range counts {
 						c.mu.Lock()
-						decoded := c.decoded
+						decoded, objects := c.decoded, slices.Clone(c.objects)
 						c.mu.Unlock()
 						rebuilt, push, failed := c.get("CellRebuilt"), c.get("RepairPush"), c.get("DecodeFailed")
 						t.Logf("node %d: decoded %d, CellRebuilt %d, RepairPush %d", i, decoded, rebuilt, push)
@@ -139,6 +136,11 @@ func TestDecodeOverWaggle(t *testing.T) {
 						}
 						if rebuilt > chunks-codedK || decoded == 0 && rebuilt+push != 0 {
 							t.Errorf("node %d rebuilt %d and pushed %d after %d decodes", i, rebuilt, push, decoded)
+						}
+						for _, o := range objects {
+							if want := seacasttest.Object(shards[0].Group); o != want {
+								t.Errorf("node %d was handed the object %v, want %q", i, o, want)
+							}
 						}
 					}
 				})
