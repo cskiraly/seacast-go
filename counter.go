@@ -123,4 +123,7 @@ var counterNames = [nrRules]string{
 	// The writer's: a chunk its Cancel card dropped at the pop, the peer having come to hold it
 	// since it was queued [c8].
 	nrCancelled: "Cancelled",
+	// The ask cap (Config.AskCap): an ask it held back, and one made once there was room again.
+	nrAskCapHeld:   "AskCapHeld",
+	nrAskCapRefill: "AskCapRefill",
 }

@@ -338,6 +338,9 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 	if n.pullPolicy != nil && !n.pullPolicy.AllowPull(fr.end, c) {
 		return
 	}
+	if !n.askCapAllows(g, i) {
+		return
+	}
 	if n.asks.MayAsk(g, i, p, n.now, n.cfg.Window) {
 		a := indexAsk(n.item(), g, i)
 		if c.WireID != "" {

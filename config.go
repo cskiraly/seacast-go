@@ -48,6 +48,13 @@ type Config struct {
 	// LastResort: with Retry, a chunk whose announcers are all parked is asked of them once more
 	// each (LastResorts).
 	LastResort bool
+	// AskCap caps a group's new asks: an index is not asked while the chunks the node holds of the
+	// group and its indices asked less than Window ago number K + AskCapH or more. The asks capped are those on an offer and those the IHAVE limits
+	// held back; the retry of an index after its window, the last resort and the probes are not. An
+	// index the cap held back stays offered, and is asked of an announcer the retry picks
+	// (RetryOffer) once there is room: when a chunk of its group arrives, and at each heartbeat.
+	AskCap  bool
+	AskCapH int
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool

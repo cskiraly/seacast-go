@@ -135,13 +135,19 @@ func (e nodeChunkEnv[P]) ServeWaitingProbe(g GroupID, i uint32) {
 	e.n.serveKeptProbes(g, i)
 }
 func (e nodeChunkEnv[P]) Claim(g GroupID, i uint32) bool       { return e.n.claim(g, i) }
-func (e nodeChunkEnv[P]) CheckCompletion(g GroupID)            { e.n.m.CheckCompletion(e.n.env(), g) }
 func (e nodeChunkEnv[P]) Scope(g GroupID) []P                  { return e.n.scope(g) }
 func (e nodeChunkEnv[P]) MarkSeen(string)                      { panic("seacast: the node marks an id with its group") }
 func (e nodeChunkEnv[P]) markSeenIn(g GroupID, mid string)     { e.n.markSeen(g, mid) }
 func (e nodeChunkEnv[P]) forwardEveryID() bool                 { return e.n.cfg.ForwardPerID }
 func (e nodeChunkEnv[P]) markRejectedIn(g GroupID, mid string) { e.n.markRejected(g, mid) }
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty                  { return e.n.dutyFor(g.Type()) }
+
+// CheckCompletion is the group machine's completion check, after which the asks the ask cap held
+// back of g are taken up: a chunk of g arrived, and there may be room for them.
+func (e nodeChunkEnv[P]) CheckCompletion(g GroupID) {
+	e.n.m.CheckCompletion(e.n.env(), g)
+	e.n.askCapRefill(g)
+}
 
 // ignored is level 1's ignore of p's copy c, under id mid: it is counted, and it is p's answer
 // (answeredUnkept).

@@ -49,6 +49,9 @@ type Node[P cmp.Ordered] struct {
 	ihave    IHaveLimits[P]
 	heldBack HeldBack
 	beat     bool
+	// capped is each group's indices the ask cap held back (Config.AskCap), groups and indices in
+	// the order first held.
+	capped []cappedGroup
 	// history is the chunks forwarded or published in the last heartbeats.
 	history GossipHistory
 	// pace is the jobs the heartbeats queued for the paced gossip, and ticking says whether the
@@ -260,6 +263,8 @@ const (
 	nrCellRebuilt
 	nrDecodeFailed
 	nrCancelled
+	nrAskCapHeld
+	nrAskCapRefill
 	nrRules
 )
 
@@ -1493,6 +1498,9 @@ func (n *Node[P]) retryIn(tok GroupToken, i uint32) {
 // retryHeld is the retry of chunk i of g, held back by the IHAVE limits, at the heartbeat.
 func (n *Node[P]) retryHeld(g GroupID, i uint32) {
 	n.count(nrHeldBackRetried)
+	if !n.askCapAllows(g, i) {
+		return
+	}
 	n.retry(g, i)
 }
 
