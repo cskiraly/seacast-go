@@ -78,6 +78,14 @@ type Config struct {
 	// the loop. The node hands the object the work returns to the application in EventDecoded.
 	// Without it the node decodes nothing, and the application rebuilds the object itself.
 	Decode bool
+	// Stripe makes the node a striping source (seacast.md §4.7's candidates_for_source, card 13):
+	// it pushes each chunk it publishes to peers chosen among every peer subscribed to the chunk's
+	// topic whose link is up and whose score is at least the publish threshold, as gossipsub's
+	// flood publish reaches them, rather than among the topic's mesh. Its offers stay with the
+	// mesh, so a peer outside it is never invited to pull from the source. The chunks the node
+	// relays or rebuilt go to the mesh either way. The application sets it where the node's
+	// configured uplink is at least STRIPE_UPLINK.
+	Stripe bool
 }
 
 // The driver's limits.
@@ -1094,8 +1102,31 @@ func (h host) JoinedByLink(t seacast.TypeID) bool {
 // Scope is the mesh of g's topic.
 func (h host) Scope(g seacast.GroupID) []peer.ID { return h.mesh(g.Type()) }
 
-// Pool is the mesh of the group's topic.
-func (h host) Pool(q seacast.PushQuery) []peer.ID { return h.mesh(q.Group.Type()) }
+// Pool is the mesh of the group's topic. With Stripe, the pool of a push of the node's own chunk is
+// the topic's stripe instead; its offers' pool stays the mesh.
+func (h host) Pool(q seacast.PushQuery) []peer.ID {
+	if h.d.cfg.Stripe && q.Source && !q.Offer && !q.Repair {
+		return h.stripe(q.Group.Type())
+	}
+	return h.mesh(q.Group.Type())
+}
+
+// stripe is the peers a striping source pushes t's chunks to: those subscribed to t's topic whose
+// link is up and whose score is at least the publish threshold.
+func (h host) stripe(t seacast.TypeID) []peer.ID {
+	topic, ok := h.d.cfg.Topics[t]
+	if !ok {
+		return nil
+	}
+	floor := h.d.h.Thresholds().PublishThreshold
+	var out []peer.ID
+	for _, p := range h.d.h.Peers(topic) {
+		if h.d.links[p] != nil && h.d.h.Score(p) >= floor {
+			out = append(out, p)
+		}
+	}
+	return out
+}
 
 // Eligible is the peers subscribed to t's topic outside its mesh.
 func (h host) Eligible(t seacast.TypeID) []peer.ID {
