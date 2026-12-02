@@ -75,8 +75,8 @@ type Config struct {
 	// Decode gives the node a decode worker (seacast.DecodeWorker), so that a type that decodes
 	// (seacast.Decoder, with seacast.DecodePolicy) is decoded at the node (seacast.md §4.6's
 	// decode_group): the work runs off the router's loop, and its result comes back to the node on
-	// the loop. The result carries no object, so EventDecoded's Payload is nil. Without it the node
-	// decodes nothing, and the application rebuilds the object itself.
+	// the loop. The node hands the object the work returns to the application in EventDecoded.
+	// Without it the node decodes nothing, and the application rebuilds the object itself.
 	Decode bool
 }
 
