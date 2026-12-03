@@ -277,8 +277,12 @@ const (
 )
 
 // NewNode is a node that knows nothing yet: it runs cfg, notifies host, sends through w and runs
-// the types reg names.
+// the types reg names. It panics on a cfg it can't run: with Relations, a RelationParams.M above 1,
+// since the node's relation pools (the forward's, the source's, the repair's) read colour 0 only.
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
+	if cfg.Relations && cfg.RelationParams.M > 1 {
+		panic("seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour")
+	}
 	n := &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]idRec{},

@@ -204,3 +204,22 @@ func TestSourcePoolRelation(t *testing.T) {
 		}
 	}
 }
+
+// TestNodeRefusesColours: with its own relations, a node at M = 2 is refused, since its relation
+// pools read colour 0 only; at M = 1, and at M = 2 without relations, it is made.
+func TestNodeRefusesColours(t *testing.T) {
+	refused := func(cfg Config) (r any) {
+		defer func() { r = recover() }()
+		NewNode[string](cfg, nil, nil, nil)
+		return nil
+	}
+	if r := refused(Config{Relations: true, RelationParams: RelationParams{M: 2}}); r == nil {
+		t.Error("M = 2 with relations was made")
+	}
+	for _, cfg := range []Config{
+		{Relations: true, RelationParams: RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3}},
+		{RelationParams: RelationParams{M: 2}},
+	} {
+		newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
+	}
+}
