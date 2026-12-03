@@ -15,6 +15,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -77,6 +78,17 @@ type Config struct {
 	Decode bool
 }
 
+// WrittenChunk is one chunk a batch carried to a peer (Driver.OnWritten): its group and index, the
+// marks of its entry item (seacast.MarkRepair on a push of a chunk the node rebuilt, say), and the
+// length of its encoded message less the kind byte, the bytes a binding carries as the chunk's
+// data (the Waggle binding's pieces, the gossipsub binding's message data).
+type WrittenChunk struct {
+	Group seacast.GroupID
+	Index uint32
+	Marks seacast.ChunkMarks
+	Bytes int
+}
+
 // The defaults a zero Config field takes.
 const (
 	DefaultQueueCap    = 256
@@ -105,6 +117,9 @@ type Driver[P cmp.Ordered] struct {
 	mu      sync.Mutex
 	reports []report
 	failed  []*link[P] // links whose sender failed, posted by their writers
+
+	// written is OnWritten's, set before Run and read by the writers.
+	written func(to P, chunks []WrittenChunk)
 
 	// The node's goroutine's own.
 	links   map[P]*link[P]
@@ -164,6 +179,13 @@ func New[P cmp.Ordered](cfg Config) *Driver[P] {
 	d.node = seacast.NewNode[P](cfg.Node, h, d.w, cfg.Registry)
 	return d
 }
+
+// OnWritten has f told of each batch that carried chunks once its sender returned it written, with
+// the peer and those chunks, in their order. The chunks the sender skipped are not among them, and
+// a batch that failed or was aborted is not told. f runs on the link's writer goroutine, and must
+// not block or call the driver. A measurement reads it: the node hears of the write whether or not
+// it is set. It is called before Run, or not at all.
+func (d *Driver[P]) OnWritten(f func(to P, chunks []WrittenChunk)) { d.written = f }
 
 // Run runs the node until ctx ends, then takes every link down and waits for their writers. It
 // returns ctx's error. Run is called once.
@@ -376,6 +398,7 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 	defer d.writers.Done()
 	var msgs []wire.Message
 	var unwritten []seacast.Projection
+	var enc []byte // OnWritten's
 	for {
 		b, err := d.w.Dispatch(ctx, lk.ref)
 		if err != nil {
@@ -411,12 +434,43 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 			d.linkFailed(lk)
 			return
 		}
+		if d.written != nil {
+			var cs []WrittenChunk
+			if cs, enc = writtenChunks(b.Entry.Items, msgs, skipped, enc); len(cs) > 0 {
+				d.written(lk.p, cs)
+			}
+		}
 		now := time.Now()
 		d.w.Done(lk.ref, b, seacast.WriteOK, now)
 		if unwritten = skippedChunks(unwritten[:0], msgs, skipped); len(unwritten) > 0 {
 			d.w.Unwritten(lk.ref, b, unwritten, now)
 		}
 	}
+}
+
+// writtenChunks is the chunks a written batch carried (OnWritten): each item's chunk among msgs,
+// which hold the items' messages first and in order (appendMessages), unless its position is
+// skipped. enc is a buffer for the encodings that give each chunk's bytes, returned for reuse.
+func writtenChunks(items []seacast.EntryItem, msgs []wire.Message, skipped []int, enc []byte) ([]WrittenChunk, []byte) {
+	var out []WrittenChunk
+	k := -1
+	for _, it := range items {
+		if it.Ask != nil || it.Msg == nil {
+			continue
+		}
+		k++
+		c, ok := it.Msg.(wire.Chunk)
+		if !ok || k >= len(msgs) || slices.Contains(skipped, k) {
+			continue
+		}
+		c.Ref = nil
+		var err error
+		if enc, err = wire.AppendEncoded(enc[:0], c); err != nil || len(enc) == 0 {
+			continue
+		}
+		out = append(out, WrittenChunk{Group: c.Group, Index: c.Index, Marks: it.Marks, Bytes: len(enc) - 1})
+	}
+	return out, enc
 }
 
 // skippedChunks appends to dst the chunks among msgs at the positions skipped.
