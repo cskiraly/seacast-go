@@ -39,9 +39,13 @@ type Config struct {
 	// its acknowledgement. A source whose push budget is 0 offers nothing at ACK, since no copy of it
 	// is acknowledged.
 	SourceOffersPublish bool
-	// SourcePoolLinks makes a source's source_pool every link with the node's own relations as
-	// without them, in place of its out-pushees (seacast.md §4.7): it offers each acknowledged chunk to
-	// every link, as seacast-go did before the pool followed the relation. It is for comparisons.
+	// SourcePoolLinks: with the node's own relations, a source offers its chunks to every link, where
+	// seacast.md §4.7's source_pool, the default, offers them to the relation for the chunk's colour
+	// and to every link only when that relation is empty. It is the source's choice: offers on links
+	// outside the relation tell more peers who published (seacast-lite-rationale.md §5.4) and reach
+	// more askers of the source. It sets the pool of the offers at the acknowledgement and at publish
+	// (SourceOffersPublish) and of the owed offers of refused pushes. On a host mesh the host's pool
+	// decides.
 	SourcePoolLinks bool
 	// CancelClaimed has the writer's cancel take every index of a group as held by a peer whose
 	// holding claims the whole group (claim_all on a joined link, or complete), as seacast.md's
