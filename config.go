@@ -39,6 +39,13 @@ type Config struct {
 	// its acknowledgement. A source whose push budget is 0 offers nothing at ACK, since no copy of it
 	// is acknowledged.
 	SourceOffersPublish bool
+	// CancelClaimed has the writer's cancel take every index of a group as held by a peer whose
+	// holding claims the whole group (claim_all on a joined link, or complete), as seacast.md's
+	// holding sets every bit at the decode claim. Without it the writer knows only the bits the
+	// peer's holding names, so an answer still queued to a peer that has decoded is written. The
+	// room is not released by the claim: a copy in flight to the peer keeps its room until a holding
+	// names it or its timer runs.
+	CancelClaimed bool
 	// AskOnOffer: an offer goes through on_offer and its asks are sent. Without it, an offer is only
 	// checked (validHave).
 	AskOnOffer bool

@@ -367,6 +367,21 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 	}
 }
 
+// notePeerClaims records that the peer at end claims the whole of g, a group of n indices, for the
+// cancel (Config.CancelClaimed): every index counts as held by it. The room is not released. The
+// node's goroutine calls it.
+func (w *Writer) notePeerClaims(end End, g GroupID, n int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	m := w.peerHas[end]
+	if m == nil {
+		return
+	}
+	for i := range n {
+		m.set(g, uint32(i))
+	}
+}
+
 // forgetPeerHas drops the writer's record of the peer at end's holding of g, and the room's copy of
 // it, when the node's record of it ages out. The node's goroutine calls it.
 func (w *Writer) forgetPeerHas(end End, g GroupID) {

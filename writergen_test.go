@@ -251,3 +251,18 @@ func TestWriterFragmentAfterReplaceWakes(t *testing.T) {
 		t.Fatal("the second fragment's answer is owed, and no wake is pending")
 	}
 }
+
+// TestWriterCancelClaimed: a peer that claims the whole group (Config.CancelClaimed) holds every
+// index for the cancel, so the answers queued to it are dropped and an ask of another group is
+// written.
+func TestWriterCancelClaimed(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{Cancel: true})
+	e, q := r.end(1, NewQueue(4, nil))
+	r.w.notePeerClaims(e, g, 8)
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{answer(1, g, 4), answer(2, g, 7), askOf(3, "h", 3)}})
+	b, _ := r.poll(q)
+	if got := describe(b.Entry); got != "ask:h/3" {
+		t.Fatalf("written %q, want the ask alone", got)
+	}
+}

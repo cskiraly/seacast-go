@@ -244,6 +244,11 @@ func (fr *IncomingFrame[P]) holding(h Have) {
 	if n.released {
 		n.w.notePeerHas(fr.end, h.Group, h.Bits)
 	}
+	if n.cfg.CancelClaimed {
+		if e := n.peers.Of(fr.p, h.Group); e != nil && (e.ClaimAll || e.Complete) {
+			n.w.notePeerClaims(fr.end, h.Group, n.indexCount(h.Group))
+		}
+	}
 }
 
 // OfferLimits is the frame's budget under §4.3's limits. With countFrame the frame counts once
