@@ -36,6 +36,7 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	case BeatLimits:
 		n.count(nrHeartbeat)
 		heartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
+		n.oneAskBeat()
 		n.askCapRefillAll()
 		n.dropStaleWaits()
 	case BeatAge:

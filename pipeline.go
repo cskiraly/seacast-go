@@ -451,6 +451,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	n.promises.ForgetGroup(g)
 	n.heldBack.ForgetGroup(g)
 	n.forgetCapped(g)
+	n.forgetOneAsk(g)
 	n.served.Forget(g)
 	delete(n.serveTx, g)
 	n.m.Forget(g)

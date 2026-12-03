@@ -55,6 +55,15 @@ type Config struct {
 	// (RetryOffer) once there is room: when a chunk of its group arrives, and at each heartbeat.
 	AskCap  bool
 	AskCapH int
+	// OneAskPerPeer keeps at most one ask of a group open at each peer: an ask is open from when it
+	// is made until its chunk arrives from that peer or Window has run since. Every ask is subject
+	// to it but a claim's probe. On an offer the peer is asked for one index, the first drawn that may
+	// be asked; the others are held back on the ask cap's list. A retry goes to an announcer with no
+	// ask of the group open, and with none waits for one to come free. When a peer comes free for a
+	// group (its chunk arrived, or its ask's window ran, at the ask's retry), the group's waiting
+	// retries are asked, then its held-back indices while the ask cap has room; the heartbeat asks
+	// them too.
+	OneAskPerPeer bool
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool

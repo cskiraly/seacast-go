@@ -143,9 +143,11 @@ func (e nodeChunkEnv[P]) markRejectedIn(g GroupID, mid string) { e.n.markRejecte
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty                  { return e.n.dutyFor(g.Type()) }
 
 // CheckCompletion is the group machine's completion check, after which the asks the ask cap held
-// back of g are taken up: a chunk of g arrived, and there may be room for them.
+// back of g are taken up, after g's retries waiting for an announcer free (OneAskPerPeer): a chunk
+// of g arrived, and there may be room for them.
 func (e nodeChunkEnv[P]) CheckCompletion(g GroupID) {
 	e.n.m.CheckCompletion(e.n.env(), g)
+	e.n.retryWaiting(g)
 	e.n.askCapRefill(g)
 }
 
@@ -524,11 +526,15 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 // a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
 // the ordered list). The pull stops as the group machine stops it. An ask counts as made only if the
 // writer queued it. parked is the last resort's ask_parked: its wait for a candidate is counted. why
-// is the reason its asks give the trace; the last resort's are AskWhyLastResort.
+// is the reason its asks give the trace; the last resort's are AskWhyLastResort. With
+// OneAskPerPeer, a peer with an ask of the group open is outstanding for each of its chunks, and an
+// index with no announcer free waits: on the waiting list (Node.oneWait), or, given wait, where it
+// was, *wait set.
 type nodeRetryEnv[P cmp.Ordered] struct {
 	n      *Node[P]
 	parked bool
 	why    AskWhy
+	wait   *bool
 }
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
@@ -545,7 +551,7 @@ func (e nodeRetryEnv[P]) Announcers(g GroupID, i uint32) []P {
 func (e nodeRetryEnv[P]) Parked(p P, g GroupID) bool         { return e.n.promises.Parked(p, g, e.n.now) }
 func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.Tied(p, g, i) }
 func (e nodeRetryEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
-	return e.n.outstanding(p, g, i)
+	return e.n.outstanding(p, g, i) || e.n.cfg.OneAskPerPeer && e.n.askOpen(p, g)
 }
 func (e nodeRetryEnv[P]) StopPull(g GroupID) bool { return e.n.stopPull(g) }
 
@@ -556,6 +562,16 @@ func (n *Node[P]) stopPull(g GroupID) bool {
 }
 func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
 	e.n.count(nrRetryDeferred)
+	if e.n.cfg.OneAskPerPeer {
+		if e.wait != nil {
+			*e.wait = true
+			return
+		}
+		e.n.count(nrOneAskHeld)
+		e.n.holdIndex(&e.n.oneWait, g, i)
+		e.n.armBeat()
+		return
+	}
 	n, tok := e.n, e.n.takeToken(g)
 	n.after(TimerRetry, n.cfg.Window+n.cfg.RetrySlack, func() { n.retryIn(tok, i) })
 }
@@ -563,7 +579,9 @@ func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {
 	e.n.count(nrOfferRetry)
 	e.countBeyond(p, g, i)
 	e.n.traceAsk(p, g, i, e.why)
-	e.n.want(p, g, i)
+	if e.n.want(p, g, i) {
+		e.n.noteAsk(p, g, i)
+	}
 }
 func (e nodeRetryEnv[P]) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
 func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
@@ -582,6 +600,9 @@ func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
 	e.countBeyond(p, g, i)
 	e.n.traceAsk(p, g, i, AskWhyLastResort)
 	ok := e.n.want(p, g, i)
+	if ok {
+		e.n.noteAsk(p, g, i)
+	}
 	if ok && e.Parked(p, g) {
 		e.n.count(nrParkedAsked)
 	}

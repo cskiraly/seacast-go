@@ -67,36 +67,51 @@ func (n *Node[P]) askCapAllows(g GroupID, i uint32) bool {
 	return false
 }
 
-// askCapRefill asks g's indices the cap held back, in the order held, while there is room, each
-// through RetryOffer, which passes over one held, in flight or of a group whose pull stopped, and
-// picks its announcer. An index leaves the list once RetryOffer has run for it; the group leaves
-// once its list is empty, or when its pull stopped or it expired.
-func (n *Node[P]) askCapRefill(g GroupID) {
+// askCapRefill asks g's indices held back, by the cap or by one ask per peer, in the order held,
+// while the cap (if on) has room, each through RetryOffer, which passes over one held, in flight or
+// of a group whose pull stopped, and picks its announcer. An index leaves the list once RetryOffer
+// has run for it, unless, with OneAskPerPeer, it found no announcer free; the group leaves once its
+// list is empty, or when its pull stopped or it expired. It returns the asks made.
+func (n *Node[P]) askCapRefill(g GroupID) int {
 	k := slices.IndexFunc(n.capped, func(c cappedGroup) bool { return c.g == g })
 	if k < 0 {
-		return
+		return 0
 	}
 	if n.stopPull(g) || n.isExpired(g) {
 		n.capped = slices.Delete(n.capped, k, k+1)
-		return
+		return 0
 	}
 	idx := n.capped[k].idx
-	done := 0
+	var keep []uint32
+	done, made := 0, 0
 	for _, i := range idx {
-		if !n.mine.Held(g, i) && !n.askCapRoom(g) {
+		if n.cfg.AskCap && !n.mine.Held(g, i) && !n.askCapRoom(g) {
 			break
 		}
 		done++
-		if _, ok := RetryOffer(nodeRetryEnv[P]{n: n, why: AskWhyRefill}, &n.asks, g, i, n.now, n.cfg.Window); ok {
+		env, wait := nodeRetryEnv[P]{n: n, why: AskWhyRefill}, false
+		if n.cfg.OneAskPerPeer {
+			env.wait = &wait
+		}
+		if _, ok := RetryOffer(env, &n.asks, g, i, n.now, n.cfg.Window); ok {
 			n.count(nrAskCapRefill)
+			made++
+		}
+		if wait {
+			keep = append(keep, i)
 		}
 	}
 	// RetryOffer sends; nothing it calls touches n.capped, so k still names g.
-	if done == len(idx) {
+	if len(keep) == 0 && done == len(idx) {
 		n.capped = slices.Delete(n.capped, k, k+1)
-		return
+		return made
 	}
-	n.capped[k].idx = idx[done:]
+	if len(keep) == 0 {
+		n.capped[k].idx = idx[done:]
+	} else {
+		n.capped[k].idx = append(keep, idx[done:]...)
+	}
+	return made
 }
 
 // askCapRefillAll is the heartbeat's refill: askCapRefill for each group with indices held back,

@@ -49,9 +49,13 @@ type Node[P cmp.Ordered] struct {
 	ihave    IHaveLimits[P]
 	heldBack HeldBack
 	beat     bool
-	// capped is each group's indices the ask cap held back (Config.AskCap), groups and indices in
-	// the order first held.
+	// capped is each group's indices the ask cap held back (Config.AskCap), or that one ask per
+	// peer held back on an offer (Config.OneAskPerPeer), groups and indices in the order first held.
 	capped []cappedGroup
+	// oneOpen is, with OneAskPerPeer, the ask of each group open at each peer, and oneWait each
+	// group's retries that found no announcer free, in the order they waited.
+	oneOpen map[peerGroup[P]]openAsk
+	oneWait []cappedGroup
 	// history is the chunks forwarded or published in the last heartbeats.
 	history GossipHistory
 	// pace is the jobs the heartbeats queued for the paced gossip, and ticking says whether the
@@ -267,6 +271,8 @@ const (
 	nrCancelled
 	nrAskCapHeld
 	nrAskCapRefill
+	nrOneAskHeld
+	nrOneAskFreed
 	nrRules
 )
 
@@ -379,6 +385,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	for range closed {
 		n.count(nrPromiseClosedWithConn)
 	}
+	n.forgetOneAskPeer(p)
 	delete(n.lastOffer, p)
 	n.forgetServed(p)
 	n.probesClose(p)
@@ -1504,6 +1511,7 @@ func (n *Node[P]) retryFor(g GroupID, i uint32, why AskWhy) {
 func (n *Node[P]) retryIn(tok GroupToken, i uint32) {
 	if tok == n.groupToken(tok.Group) {
 		n.retry(tok.Group, i)
+		n.oneAskFree(tok.Group) // the ask's window has run: its peer is free for the group
 	}
 }
 

@@ -180,6 +180,7 @@ func (fr *IncomingFrame[P]) chunk(c Chunk) {
 	}
 	n.traceArrival(fr.p, c)
 	onChunk(nodeChunkEnv[P]{n}, &n.asks, fr.p, c, n.host.ChunkID(c))
+	n.oneAskArrived(fr.p, c.Group, c.Index)
 }
 
 // Relations is the frame's GRAFTs and PRUNEs (§4's on_frame): every GRAFT, then every PRUNE, in the
@@ -339,7 +340,7 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 	if n.pullPolicy != nil && !n.pullPolicy.AllowPull(fr.end, c) {
 		return
 	}
-	if !n.askCapAllows(g, i) {
+	if !n.askCapAllows(g, i) || !n.oneAskAllows(p, g, i) {
 		return
 	}
 	if n.asks.MayAsk(g, i, p, n.now, n.cfg.Window) {
@@ -350,6 +351,7 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 		fr.asks = append(fr.asks, a)
 		env.Asked(p)
 		n.traceAsk(p, g, i, AskWhyOffer)
+		n.noteAsk(p, g, i)
 	}
 }
 
