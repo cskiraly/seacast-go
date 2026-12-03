@@ -159,6 +159,8 @@ type Node[P cmp.Ordered] struct {
 	now time.Time
 	// hooks are a test's views into the node's work.
 	hooks nodeHooks[P]
+	// trace is Config.Trace, typed.
+	trace func(TraceEvent[P])
 }
 
 // nodeHooks are a test's views into the node's work: each rule applied, and each send to a peer,
@@ -276,6 +278,13 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]idRec{},
 		chunks: map[GroupID]map[uint32]Chunk{}, rebuilt: map[GroupID]*Bits{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
 		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8), subs: map[P]map[Topic]Join{}}
+	if cfg.Trace != nil {
+		f, ok := cfg.Trace.(func(TraceEvent[P]))
+		if !ok {
+			panic("seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type")
+		}
+		n.trace = f
+	}
 	if s, ok := host.(SeenCache); ok {
 		n.seen = s
 	}
@@ -1481,9 +1490,12 @@ func (n *Node[P]) due(g GroupID, i uint32, p P, at, now time.Time) {
 }
 
 // retry is the retry's timer: RetryOffer for chunk i of g.
-func (n *Node[P]) retry(g GroupID, i uint32) {
+func (n *Node[P]) retry(g GroupID, i uint32) { n.retryFor(g, i, AskWhyRetry) }
+
+// retryFor is RetryOffer for chunk i of g, whose ask is for why.
+func (n *Node[P]) retryFor(g GroupID, i uint32, why AskWhy) {
 	n.count(nrRetry)
-	RetryOffer(nodeRetryEnv[P]{n: n}, &n.asks, g, i, n.now, n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{n: n, why: why}, &n.asks, g, i, n.now, n.cfg.Window)
 }
 
 // retryIn is a retry timer of chunk i of tok's group: the retry runs only in the group's lifetime
@@ -1501,7 +1513,7 @@ func (n *Node[P]) retryHeld(g GroupID, i uint32) {
 	if !n.askCapAllows(g, i) {
 		return
 	}
-	n.retry(g, i)
+	n.retryFor(g, i, AskWhyHeldBack)
 }
 
 // lastResort is last_resort for chunk i of g, from the retry or an offer: with LastResort, Arm,

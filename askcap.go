@@ -87,7 +87,7 @@ func (n *Node[P]) askCapRefill(g GroupID) {
 			break
 		}
 		done++
-		if _, ok := RetryOffer(nodeRetryEnv[P]{n: n}, &n.asks, g, i, n.now, n.cfg.Window); ok {
+		if _, ok := RetryOffer(nodeRetryEnv[P]{n: n, why: AskWhyRefill}, &n.asks, g, i, n.now, n.cfg.Window); ok {
 			n.count(nrAskCapRefill)
 		}
 	}

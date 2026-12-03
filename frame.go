@@ -178,6 +178,7 @@ func (fr *IncomingFrame[P]) chunk(c Chunk) {
 	if !n.isExpired(c.Group) {
 		n.refreshHolding(c.Group) // a copy of g seen (HoldTTL)
 	}
+	n.traceArrival(fr.p, c)
 	onChunk(nodeChunkEnv[P]{n}, &n.asks, fr.p, c, n.host.ChunkID(c))
 }
 
@@ -348,6 +349,7 @@ func (fr *IncomingFrame[P]) selectChunk(c OfferCandidate) {
 		}
 		fr.asks = append(fr.asks, a)
 		env.Asked(p)
+		n.traceAsk(p, g, i, AskWhyOffer)
 	}
 }
 

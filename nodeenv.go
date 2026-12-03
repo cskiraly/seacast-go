@@ -414,7 +414,7 @@ func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
 	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
 }
 func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
-	RetryOffer(nodeRetryEnv[P]{n: e.n}, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{n: e.n, why: AskWhyGate}, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
 }
 
 // nodeHoldEnv is on_holding's HoldingEnv: a holding lives HaveTTL heartbeats, and there is no window
@@ -523,10 +523,12 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 // nodeRetryEnv is retry_offer's RetryEnv, and the last resort's LastResortEnv: the ties, the park and
 // a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
 // the ordered list). The pull stops as the group machine stops it. An ask counts as made only if the
-// writer queued it. parked is the last resort's ask_parked: its wait for a candidate is counted.
+// writer queued it. parked is the last resort's ask_parked: its wait for a candidate is counted. why
+// is the reason its asks give the trace; the last resort's are AskWhyLastResort.
 type nodeRetryEnv[P cmp.Ordered] struct {
 	n      *Node[P]
 	parked bool
+	why    AskWhy
 }
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
@@ -560,6 +562,7 @@ func (e nodeRetryEnv[P]) RetryLater(g GroupID, i uint32) {
 func (e nodeRetryEnv[P]) Ask(p P, g GroupID, i uint32) {
 	e.n.count(nrOfferRetry)
 	e.countBeyond(p, g, i)
+	e.n.traceAsk(p, g, i, e.why)
 	e.n.want(p, g, i)
 }
 func (e nodeRetryEnv[P]) LastResort(g GroupID, i uint32) { e.n.lastResort(g, i) }
@@ -577,6 +580,7 @@ func (e nodeRetryEnv[P]) AskParkedAfter(g GroupID, i uint32, d time.Duration) {
 func (e nodeRetryEnv[P]) Enqueue(p P, g GroupID, i uint32) bool {
 	e.n.count(nrLastResortAsk)
 	e.countBeyond(p, g, i)
+	e.n.traceAsk(p, g, i, AskWhyLastResort)
 	ok := e.n.want(p, g, i)
 	if ok && e.Parked(p, g) {
 		e.n.count(nrParkedAsked)

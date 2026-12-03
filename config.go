@@ -122,6 +122,11 @@ type Config struct {
 	// HostHeartbeat: the host runs the node's heartbeat a phase at a time, within its own heartbeat
 	// and at its own pace ticks (Heartbeat), and the node arms none of its own.
 	HostHeartbeat bool
+	// Trace, where set, is a func(TraceEvent[P]) for the node's peer type P (NewNode panics on
+	// another): it is told of each ask the node makes, with its reason, and of each chunk a peer's
+	// frame carries, on the node's goroutine. It must not block or call the node. It changes nothing
+	// the node does, and the node allocates nothing for it.
+	Trace any
 	// HoldTTL is the node's holding's lifetime in heartbeats, renewed by each copy of the group the
 	// node sees; at its end the group expires. PushTTL is a push record's lifetime in heartbeats,
 	// renewed by each push. Zero leaves them unaged. The heartbeat ages them, and the peers' holdings
