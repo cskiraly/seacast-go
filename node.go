@@ -410,6 +410,13 @@ func (n *Node[P]) Peer(end End) (P, bool) {
 	return p, ok
 }
 
+// Relation is the node's relation of type t for the colour c of family fam: the peers it pushes
+// (push_out) and the peers that push it (push_in), each sorted. Without Config.Relations both are
+// empty. A measurement reads it, on the node's goroutine.
+func (n *Node[P]) Relation(t TypeID, fam FamilyID, c Colour) (out, in []P) {
+	return n.rel.OutPushees(t, fam, c), n.rel.InPushers(t, fam, c)
+}
+
 // Asked reports whether the node queued an ask of index i of g to p, on any link to p, whatever its
 // write's fate. It is false once g has expired, and always false without Config.KeepAsked or
 // Config.ServeLimit, which keep the record.
