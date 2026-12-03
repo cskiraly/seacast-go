@@ -49,6 +49,13 @@ type Node[P cmp.Ordered] struct {
 	ihave    IHaveLimits[P]
 	heldBack HeldBack
 	beat     bool
+	// capped is each group's indices the ask cap held back (Config.AskCap), or that one ask per
+	// peer held back on an offer (Config.OneAskPerPeer), groups and indices in the order first held.
+	capped []cappedGroup
+	// oneOpen is, with OneAskPerPeer, the ask of each group open at each peer, and oneWait each
+	// group's retries that found no announcer free, in the order they waited.
+	oneOpen map[peerGroup[P]]openAsk
+	oneWait []cappedGroup
 	// history is the chunks forwarded or published in the last heartbeats.
 	history GossipHistory
 	// pace is the jobs the heartbeats queued for the paced gossip, and ticking says whether the
@@ -156,6 +163,8 @@ type Node[P cmp.Ordered] struct {
 	now time.Time
 	// hooks are a test's views into the node's work.
 	hooks nodeHooks[P]
+	// trace is Config.Trace, typed.
+	trace func(TraceEvent[P])
 }
 
 // nodeHooks are a test's views into the node's work: each rule applied, and each send to a peer,
@@ -260,6 +269,10 @@ const (
 	nrCellRebuilt
 	nrDecodeFailed
 	nrCancelled
+	nrAskCapHeld
+	nrAskCapRefill
+	nrOneAskHeld
+	nrOneAskFreed
 	nrRules
 )
 
@@ -271,6 +284,13 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]idRec{},
 		chunks: map[GroupID]map[uint32]Chunk{}, rebuilt: map[GroupID]*Bits{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
 		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8), subs: map[P]map[Topic]Join{}}
+	if cfg.Trace != nil {
+		f, ok := cfg.Trace.(func(TraceEvent[P]))
+		if !ok {
+			panic("seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type")
+		}
+		n.trace = f
+	}
 	if s, ok := host.(SeenCache); ok {
 		n.seen = s
 	}
@@ -365,6 +385,7 @@ func (n *Node[P]) LinkDown(now time.Time, l Link) {
 	for range closed {
 		n.count(nrPromiseClosedWithConn)
 	}
+	n.forgetOneAskPeer(p)
 	delete(n.lastOffer, p)
 	n.forgetServed(p)
 	n.probesClose(p)
@@ -636,8 +657,8 @@ type PublishResult struct {
 // sourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
 // every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
 // its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
-// first entry the scheduler yields for it. An input that is not one group's chunks, chunk i at place
-// i, is refused.
+// first entry the scheduler yields for it. With Paced and SourceOffersPublish the offers follow the
+// pushes (offerAtPublish). An input that is not one group's chunks, chunk i at place i, is refused.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
 	if len(in.Shards) == 0 {
@@ -760,7 +781,11 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 				sched.Add(end, n.host.ChunkID(c), Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{it}})
 			}
 		}
-		return n.drain(g, o, sched)
+		admitted := n.drain(g, o, sched)
+		if o != nil && n.cfg.SourceOffersPublish {
+			n.offerAtPublish(g, targets)
+		}
+		return admitted
 	}
 	var admitted []P
 	for _, s := range sends {
@@ -776,7 +801,58 @@ func (n *Node[P]) publish(chunks []Chunk, plan func(g GroupID) ([][]P, []SourceS
 			admitted = append(admitted, s.Peer)
 		}
 	}
+	if o != nil && n.cfg.SourceOffersPublish {
+		n.offerAtPublish(g, targets)
+	}
 	return len(admitted)
+}
+
+// offerAtPublish is publish's offers at SOURCE_OFFERS = PUBLISH (seacast-lite.md §5.1): each peer of
+// the source pool is offered the chunks of g not planned to be pushed to it, in one offer, less what
+// it holds or doesn't want (announce). targets is each chunk's planned peers, by index. A planned push
+// the queue refused is owed as an offer already (§5.2), so it is not offered here.
+func (n *Node[P]) offerAtPublish(g GroupID, targets [][]P) {
+	var order []P
+	bits := map[P]*Bits{}
+	for k, t := range targets {
+		i := uint32(k) // lint:ignore uintcast -- a chunk index, below the group's count.
+		for _, p := range n.sourcePool(g, i) {
+			if slices.Contains(t, p) {
+				continue
+			}
+			b, ok := bits[p]
+			if !ok {
+				b = &Bits{}
+				bits[p] = b
+				order = append(order, p)
+			}
+			b.Set(i)
+		}
+	}
+	for _, p := range order {
+		if b := offerBits(n.peers, n.pushed, p, g, *bits[p], n.interest(p, g)); len(b) > 0 {
+			n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
+		}
+	}
+}
+
+// originWritten is origin_written (seacast-lite.md §5.1, §7.2) for the chunks a written batch
+// carried, at SOURCE_OFFERS = PUBLISH: a chunk of a group the node publishes with Paced, written for
+// the first time, joins the source's holding, which then goes to the group's scope, once per group.
+func (n *Node[P]) originWritten(items []EntryItem) {
+	var grown []GroupID
+	for _, it := range items {
+		c, ok := it.chunk()
+		if !ok {
+			continue
+		}
+		if o := n.origin[c.Group]; o != nil && o.Written(c.Index) && !slices.Contains(grown, c.Group) {
+			grown = append(grown, c.Group)
+		}
+	}
+	for _, g := range grown {
+		n.sendHolding(g, n.scope(g))
+	}
 }
 
 // drain sends what sched yields, in its order (the binding's scheduler of the publication's RPCs):
@@ -873,6 +949,9 @@ func (n *Node[P]) Written(now time.Time, end End, r Report) {
 			nodeHoldEnv[P]{n}.OriginAcked(f.Group, f.Index)
 		}
 		return
+	}
+	if r.Kind == ReportWritten && n.cfg.SourceOffersPublish {
+		n.originWritten(r.Written) // also when the link closed since: the chunks left
 	}
 	p, ok := n.endPeer[end]
 	if !ok {
@@ -1418,9 +1497,12 @@ func (n *Node[P]) due(g GroupID, i uint32, p P, at, now time.Time) {
 }
 
 // retry is the retry's timer: RetryOffer for chunk i of g.
-func (n *Node[P]) retry(g GroupID, i uint32) {
+func (n *Node[P]) retry(g GroupID, i uint32) { n.retryFor(g, i, AskWhyRetry) }
+
+// retryFor is RetryOffer for chunk i of g, whose ask is for why.
+func (n *Node[P]) retryFor(g GroupID, i uint32, why AskWhy) {
 	n.count(nrRetry)
-	RetryOffer(nodeRetryEnv[P]{n: n}, &n.asks, g, i, n.now, n.cfg.Window)
+	RetryOffer(nodeRetryEnv[P]{n: n, why: why}, &n.asks, g, i, n.now, n.cfg.Window)
 }
 
 // retryIn is a retry timer of chunk i of tok's group: the retry runs only in the group's lifetime
@@ -1429,13 +1511,17 @@ func (n *Node[P]) retry(g GroupID, i uint32) {
 func (n *Node[P]) retryIn(tok GroupToken, i uint32) {
 	if tok == n.groupToken(tok.Group) {
 		n.retry(tok.Group, i)
+		n.oneAskFree(tok.Group) // the ask's window has run: its peer is free for the group
 	}
 }
 
 // retryHeld is the retry of chunk i of g, held back by the IHAVE limits, at the heartbeat.
 func (n *Node[P]) retryHeld(g GroupID, i uint32) {
 	n.count(nrHeldBackRetried)
-	n.retry(g, i)
+	if !n.askCapAllows(g, i) {
+		return
+	}
+	n.retryFor(g, i, AskWhyHeldBack)
 }
 
 // lastResort is last_resort for chunk i of g, from the retry or an offer: with LastResort, Arm,

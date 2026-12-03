@@ -32,6 +32,13 @@ type Config struct {
 	// Paced is [P4]: the source paces its holding through Origin, a lead before each link's first
 	// chunk and its acknowledgements after, in place of its whole holding before any chunk.
 	Paced bool
+	// SourceOffersPublish is seacast-lite.md §5.1's SOURCE_OFFERS = PUBLISH, with Paced: the source
+	// offers each peer of its pool, at publish, the chunks it did not plan to push that peer, and its
+	// holding names the chunks written so far (origin_written); an acknowledgement does nothing.
+	// Without it the source runs SOURCE_OFFERS = ACK: a chunk is offered, and joins the holding, at
+	// its acknowledgement. A source whose push budget is 0 offers nothing at ACK, since no copy of it
+	// is acknowledged.
+	SourceOffersPublish bool
 	// AskOnOffer: an offer goes through on_offer and its asks are sent. Without it, an offer is only
 	// checked (validHave).
 	AskOnOffer bool
@@ -41,6 +48,22 @@ type Config struct {
 	// LastResort: with Retry, a chunk whose announcers are all parked is asked of them once more
 	// each (LastResorts).
 	LastResort bool
+	// AskCap caps a group's new asks: an index is not asked while the chunks the node holds of the
+	// group and its indices asked less than Window ago number K + AskCapH or more. The asks capped are those on an offer and those the IHAVE limits
+	// held back; the retry of an index after its window, the last resort and the probes are not. An
+	// index the cap held back stays offered, and is asked of an announcer the retry picks
+	// (RetryOffer) once there is room: when a chunk of its group arrives, and at each heartbeat.
+	AskCap  bool
+	AskCapH int
+	// OneAskPerPeer keeps at most one ask of a group open at each peer: an ask is open from when it
+	// is made until its chunk arrives from that peer or Window has run since. Every ask is subject
+	// to it but a claim's probe. On an offer the peer is asked for one index, the first drawn that may
+	// be asked; the others are held back on the ask cap's list. A retry goes to an announcer with no
+	// ask of the group open, and with none waits for one to come free. When a peer comes free for a
+	// group (its chunk arrived, or its ask's window ran, at the ask's retry), the group's waiting
+	// retries are asked, then its held-back indices while the ask cap has room; the heartbeat asks
+	// them too.
+	OneAskPerPeer bool
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool
@@ -108,6 +131,11 @@ type Config struct {
 	// HostHeartbeat: the host runs the node's heartbeat a phase at a time, within its own heartbeat
 	// and at its own pace ticks (Heartbeat), and the node arms none of its own.
 	HostHeartbeat bool
+	// Trace, where set, is a func(TraceEvent[P]) for the node's peer type P (NewNode panics on
+	// another): it is told of each ask the node makes, with its reason, and of each chunk a peer's
+	// frame carries, on the node's goroutine. It must not block or call the node. It changes nothing
+	// the node does, and the node allocates nothing for it.
+	Trace any
 	// HoldTTL is the node's holding's lifetime in heartbeats, renewed by each copy of the group the
 	// node sees; at its end the group expires. PushTTL is a push record's lifetime in heartbeats,
 	// renewed by each push. Zero leaves them unaged. The heartbeat ages them, and the peers' holdings

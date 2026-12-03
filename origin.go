@@ -8,8 +8,9 @@ import "slices"
 // first holding that names it, or at the first window timeout of a copy; it then joins the
 // holding, which goes to the suppression scope, and is offered to the peers of the source's pool
 // not planned to be pushed it. The core keeps the chunks acknowledged, the plan and the peers led.
-// The choice of whom to push, the pool, the sends, the window's timeouts and SOURCE_OFFERS =
-// PUBLISH stay the binding's.
+// The choice of whom to push, the pool, the sends and the window's timeouts stay the binding's.
+// At SOURCE_OFFERS = PUBLISH (Config.SourceOffersPublish) the holding names the chunks written so
+// far instead (Written), the offers leave at publish, and an acknowledgement does nothing.
 
 // Origin is the source's state for one group it publishes (origin[g], planned[g] and led). The
 // zero value is ready to use.
@@ -57,6 +58,16 @@ func (o *Origin[P]) Ack(i uint32, pool []P) (offer []P, newly bool) {
 		}
 	}
 	return offer, true
+}
+
+// Written is origin_written(g, i) at SOURCE_OFFERS = PUBLISH: chunk i left for the first time, and
+// joins the holding. newly is false for a chunk the holding names already.
+func (o *Origin[P]) Written(i uint32) (newly bool) {
+	if o.acked.Has(i) {
+		return false
+	}
+	o.acked.Set(i)
+	return true
 }
 
 // DropBeyond is drop_beyond for the group's state once its count n is known: an acknowledgement

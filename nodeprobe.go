@@ -127,6 +127,7 @@ func (n *Node[P]) sendProbe(q P, g GroupID, i uint32) bool {
 	ask := AskItem{Item: n.item(), Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: i},
 		Flags: WantFlags{Probe: true}}, Purpose: AskWant}
 	end := n.ends[q]
+	n.traceAsk(q, g, i, AskWhyProbe)
 	e := Entry{ID: n.entry(), Lane: LaneNormal, Items: []EntryItem{{ID: ask.Item, Ask: &ask}}}
 	var rec []ItemReceipt
 	if n.w.whole(end) {

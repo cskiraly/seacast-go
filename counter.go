@@ -123,4 +123,13 @@ var counterNames = [nrRules]string{
 	// The writer's: a chunk its Cancel card dropped at the pop, the peer having come to hold it
 	// since it was queued [c8].
 	nrCancelled: "Cancelled",
+	// The ask cap (Config.AskCap): an ask it held back, and one made once there was room again.
+	nrAskCapHeld:   "AskCapHeld",
+	nrAskCapRefill: "AskCapRefill",
+	// One ask per peer per group (Config.OneAskPerPeer): an ask it held back (an offered index while
+	// the offerer had an ask of the group open, or a retry put to wait with no announcer free; not
+	// counted again when a later try finds none free), and one made when a peer came free for its
+	// group.
+	nrOneAskHeld:  "OneAskHeld",
+	nrOneAskFreed: "OneAskFreed",
 }
