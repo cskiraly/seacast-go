@@ -171,10 +171,18 @@ func (n *Node[P]) pool(g GroupID, i uint32, source bool, fallback []P) []P {
 	return fallback
 }
 
-// sourcePool is the source_pool for chunk i of g: the host's on a host mesh, else every link.
+// sourcePool is seacast.md §4.7's source_pool for chunk i of g: the host's on a host mesh; with the
+// node's own relations, its out-pushees of the type's one family and, at M = 1, its one colour, or
+// every link when it has none; else every link. SourcePoolLinks makes it every link with relations
+// too.
 func (n *Node[P]) sourcePool(g GroupID, i uint32) []P {
 	if n.mesh != nil {
 		return n.mesh.Pool(PushQuery{Group: g, Index: i, Source: true, Offer: true})
+	}
+	if n.cfg.Relations && !n.cfg.SourcePoolLinks {
+		if out := n.rel.OutPushees(g.Type(), 0, 0); len(out) > 0 {
+			return out
+		}
 	}
 	return n.links
 }

@@ -39,6 +39,10 @@ type Config struct {
 	// its acknowledgement. A source whose push budget is 0 offers nothing at ACK, since no copy of it
 	// is acknowledged.
 	SourceOffersPublish bool
+	// SourcePoolLinks makes a source's source_pool every link with the node's own relations as
+	// without them, in place of its out-pushees (seacast.md §4.7): it offers each acknowledged chunk to
+	// every link, as seacast-go did before the pool followed the relation. It is for comparisons.
+	SourcePoolLinks bool
 	// CancelClaimed has the writer's cancel take every index of a group as held by a peer whose
 	// holding claims the whole group (claim_all on a joined link, or complete), as seacast.md's
 	// holding sets every bit at the decode claim. Without it the writer knows only the bits the

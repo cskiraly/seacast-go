@@ -145,3 +145,62 @@ func TestAnnouncerRank(t *testing.T) {
 		t.Errorf("announcers by rank %q, want [C B D]", got)
 	}
 }
+
+// relPoolRig is a source at R_NODE 1 with its own relations, linked to B, C, D and E, every link
+// joined, whose relation pushes to B and C only.
+func relPoolRig(t *testing.T, links bool) *nodeRig {
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}
+	cfg := Config{Duty: DutyForward, RNode: 1, Paced: true, RelationParams: params, ForkDigest: [4]byte{1, 2, 3, 4},
+		SourcePoolLinks: links}
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B", "C", "D", "E")
+	r.n.cfg.Relations = true
+	for _, p := range []string{"B", "C", "D", "E"} {
+		r.frame(p, Join{ObjectType: TypePayload, ForkDigest: cfg.ForkDigest, Interest: InterestAll, Duty: DutyForward,
+			Colours: 1})
+		r.drain(p, nil)
+	}
+	for _, p := range []string{"B", "C"} {
+		r.n.rel.link(p, TypePayload).pushOut[relPair{0, 0}] = struct{}{}
+	}
+	if got := r.n.rel.OutPushees(TypePayload, 0, 0); !slices.Equal(got, []string{"B", "C"}) {
+		t.Fatalf("out-pushees %q, want [B C]", got)
+	}
+	return r
+}
+
+// TestSourcePoolRelation: with its own relations, the source pushes its one chunk to one of its
+// out-pushees, B or C, and once that peer acknowledges it, offers it to the other out-pushee and to
+// no other link (seacast.md §4.7's source_pool: the relation for the chunk's colour). With
+// SourcePoolLinks it offers it to every link not pushed it, D and E too.
+func TestSourcePoolRelation(t *testing.T) {
+	for _, links := range []bool{false, true} {
+		g := rigGroup(1)
+		r := relPoolRig(t, links)
+		r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0)}})
+		var pushed string
+		for _, p := range []string{"B", "C", "D", "E"} {
+			if got := chunksTo(r, p, g); slices.Equal(got, []string{"g/0"}) {
+				if pushed != "" {
+					t.Fatalf("links %v: pushed to %s and %s, want one push", links, pushed, p)
+				}
+				pushed = p
+			} else if len(got) != 0 {
+				t.Fatalf("links %v: %s got %q at the publish", links, p, got)
+			}
+		}
+		if pushed != "B" && pushed != "C" {
+			t.Fatalf("links %v: pushed to %q, want an out-pushee", links, pushed)
+		}
+		r.frame(pushed, Have{Group: g, Bits: bitsOf(0)})
+		other := map[string]string{"B": "C", "C": "B"}[pushed]
+		want := map[string][]string{other: {"offer:g[0]"}}
+		if links {
+			want["D"], want["E"] = []string{"offer:g[0]"}, []string{"offer:g[0]"}
+		}
+		for _, p := range []string{other, "D", "E"} {
+			if got := chunksTo(r, p, g); !slices.Equal(got, want[p]) {
+				t.Errorf("links %v: after the acknowledgement %s got %q, want %q", links, p, got, want[p])
+			}
+		}
+	}
+}
