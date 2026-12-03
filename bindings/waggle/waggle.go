@@ -124,6 +124,14 @@ type Config struct {
 	// is wire.ErrViolation): for the application's peer scoring. It must not block or call the
 	// binding.
 	Violation func(p peer.ID, err error)
+	// Read, when set, is told of each message read from a peer that decodes, with the ObjectPieces it
+	// came in, before the gate or the driver sees it, on the topic's reader. It must not block, call
+	// the binding, or keep op. A measurement reads it: the bytes a peer sent, chunks and control
+	// alike.
+	Read func(from peer.ID, m wire.Message, op *pb.ObjectPieces)
+	// Written, when set, is told of each batch that carried chunks once Waggle reported it written,
+	// with the peer and those chunks (driver.Driver.OnWritten). A measurement reads it.
+	Written func(to peer.ID, chunks []driver.WrittenChunk)
 }
 
 // Split is how a type's messages are spread over its topics.
@@ -295,11 +303,15 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.RelinkDelay == 0 {
 		cfg.RelinkDelay = DefaultRelinkDelay
 	}
+	d := driver.New[peer.ID](cfg.Driver)
+	if cfg.Written != nil {
+		d.OnWritten(cfg.Written)
+	}
 	return &Binding{
 		cfg:        cfg,
 		h:          h,
 		w:          w,
-		d:          driver.New[peer.ID](cfg.Driver),
+		d:          d,
 		topicTypes: types,
 		topicNames: names,
 		controls:   controls,
@@ -659,6 +671,9 @@ func (b *Binding) read(i int, t *gw.Topic) {
 				b.cfg.Violation(p, err)
 			}
 			continue
+		}
+		if b.cfg.Read != nil && m != nil {
+			b.cfg.Read(p, m, op)
 		}
 		if skip {
 			continue
