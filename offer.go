@@ -215,7 +215,13 @@ func offerCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 		env.Fault(p, FaultInvalidOffer)
 		return nil
 	}
-	if !env.Admitted(p, g) || env.Deferred(p, m) {
+	if !env.Admitted(p, g) {
+		if c, ok := env.(unadmittedCounter); ok {
+			c.offerUnadmitted()
+		}
+		return nil
+	}
+	if env.Deferred(p, m) {
 		return nil
 	}
 	o, ok := env.(outstandingFirst)
@@ -242,6 +248,11 @@ func offerCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 		cands = append(cands, i)
 	}
 	return cands
+}
+
+// unadmittedCounter is an OfferEnv that counts an offer it did not admit (OfferUnadmitted).
+type unadmittedCounter interface {
+	offerUnadmitted()
 }
 
 // outstandingFirst is an OfferEnv that passes over an index with an ask of it open to the peer

@@ -277,6 +277,7 @@ const (
 	nrAskCapRefill
 	nrOneAskHeld
 	nrOneAskFreed
+	nrOfferUnadmitted
 	nrRules
 )
 

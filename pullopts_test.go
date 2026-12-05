@@ -87,12 +87,13 @@ func TestJoinedByLink(t *testing.T) {
 }
 
 // TestOfferGroupsPerPeer: at one group per peer, B's offer of a second group is not kept until its
-// first group expires.
+// first group expires, and the offer not kept is counted (OfferUnadmitted), the one kept is not.
 func TestOfferGroupsPerPeer(t *testing.T) {
 	g1, g2 := rigGroup(1), rigGroup(2)
 	cfg := askRigCfg()
 	cfg.OfferGroupsPerPeer = 1
 	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B")
+	rules := countRules(r)
 	r.n.Known(r.now, g1)
 	r.n.Known(r.now, g2)
 	r.frame("B", Have{Group: g1, Bits: bitsOf(0), Offer: true})
@@ -100,10 +101,16 @@ func TestOfferGroupsPerPeer(t *testing.T) {
 	if !r.n.offers.Offered("B", g1, 0) || r.n.offers.Offered("B", g2, 0) {
 		t.Fatalf("kept: g1 %v, g2 %v; want g1 alone", r.n.offers.Offered("B", g1, 0), r.n.offers.Offered("B", g2, 0))
 	}
+	if n := rules[nrOfferUnadmitted]; n != 1 {
+		t.Fatalf("OfferUnadmitted %d after g2's offer past the bound, want 1", n)
+	}
 	r.n.Expire(r.now, g1)
 	r.frame("B", Have{Group: g2, Bits: bitsOf(0), Offer: true})
 	if !r.n.offers.Offered("B", g2, 0) {
 		t.Fatal("g2's offer not kept once g1 expired")
+	}
+	if n := rules[nrOfferUnadmitted]; n != 1 {
+		t.Fatalf("OfferUnadmitted %d after g2's offer was kept, want still 1", n)
 	}
 }
 

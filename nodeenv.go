@@ -491,6 +491,7 @@ type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
 func (e nodeOfferEnv[P]) Expired(g GroupID) bool       { return e.n.isExpired(g) }
 func (e nodeOfferEnv[P]) IndexCount(g GroupID) int     { return e.n.indexCount(g) }
 func (e nodeOfferEnv[P]) Admitted(p P, g GroupID) bool { return e.n.offerAdmitted(p, g) }
+func (e nodeOfferEnv[P]) offerUnadmitted()             { e.n.count(nrOfferUnadmitted) }
 func (e nodeOfferEnv[P]) outstandingFirst() bool       { return e.n.cfg.OutstandingBeforeParked }
 func (e nodeOfferEnv[P]) Deferred(P, Have) bool        { return false }
 func (e nodeOfferEnv[P]) Wants(g GroupID, _ uint32) bool {
