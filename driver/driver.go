@@ -44,6 +44,15 @@ type SkippingSender interface {
 	SendSkipping(ctx context.Context, msgs []wire.Message) (skipped []int, err error)
 }
 
+// SizingSender is a SkippingSender that also says how many bytes it carried as each message's data:
+// SendSized is SendSkipping that also returns sizes, one per message of msgs (0 for one it left
+// unwritten). OnWritten reports a chunk with its size from here, which is how it reports the chunks
+// of a type that package wire does not encode (an attached type of the Waggle binding).
+type SizingSender interface {
+	SkippingSender
+	SendSized(ctx context.Context, msgs []wire.Message) (skipped, sizes []int, err error)
+}
+
 // Config is a driver's settings.
 type Config struct {
 	// Node is the node's settings (seacast.NewNode).
@@ -80,8 +89,9 @@ type Config struct {
 
 // WrittenChunk is one chunk a batch carried to a peer (Driver.OnWritten): its group and index, the
 // marks of its entry item (seacast.MarkRepair on a push of a chunk the node rebuilt, say), and the
-// length of its encoded message less the kind byte, the bytes a binding carries as the chunk's
-// data (the Waggle binding's pieces, the gossipsub binding's message data).
+// bytes the binding carried as the chunk's data: a SizingSender's size for it, and otherwise the
+// length of its encoded message less the kind byte (the Waggle binding's pieces, the gossipsub
+// binding's message data).
 type WrittenChunk struct {
 	Group seacast.GroupID
 	Index uint32
@@ -417,11 +427,14 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 			d.w.Done(lk.ref, b, seacast.WriteOK, time.Now())
 			continue
 		}
-		var skipped []int
-		if s, ok := lk.sender.(SkippingSender); ok {
+		var skipped, sizes []int
+		switch s := lk.sender.(type) {
+		case SizingSender:
+			skipped, sizes, err = s.SendSized(ctx, msgs)
+		case SkippingSender:
 			skipped, err = s.SendSkipping(ctx, msgs)
-		} else {
-			err = lk.sender.Send(ctx, msgs)
+		default:
+			err = s.Send(ctx, msgs)
 		}
 		if err != nil {
 			// Not reported as written: the batch's asks open no promise. A send that failed while
@@ -436,7 +449,7 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 		}
 		if d.written != nil {
 			var cs []WrittenChunk
-			if cs, enc = writtenChunks(b.Entry.Items, msgs, skipped, enc); len(cs) > 0 {
+			if cs, enc = writtenChunks(b.Entry.Items, msgs, skipped, sizes, enc); len(cs) > 0 {
 				d.written(lk.p, cs)
 			}
 		}
@@ -450,8 +463,10 @@ func (d *Driver[P]) write(ctx context.Context, lk *link[P]) {
 
 // writtenChunks is the chunks a written batch carried (OnWritten): each item's chunk among msgs,
 // which hold the items' messages first and in order (appendMessages), unless its position is
-// skipped. enc is a buffer for the encodings that give each chunk's bytes, returned for reuse.
-func writtenChunks(items []seacast.EntryItem, msgs []wire.Message, skipped []int, enc []byte) ([]WrittenChunk, []byte) {
+// skipped. A chunk's bytes are the sender's size for its position, from a SizingSender, and
+// otherwise its encoding's length less the kind byte; a chunk with neither is left out. enc is a
+// buffer for the encodings, returned for reuse.
+func writtenChunks(items []seacast.EntryItem, msgs []wire.Message, skipped, sizes []int, enc []byte) ([]WrittenChunk, []byte) {
 	var out []WrittenChunk
 	k := -1
 	for _, it := range items {
@@ -463,12 +478,21 @@ func writtenChunks(items []seacast.EntryItem, msgs []wire.Message, skipped []int
 		if !ok || k >= len(msgs) || slices.Contains(skipped, k) {
 			continue
 		}
-		c.Ref = nil
-		var err error
-		if enc, err = wire.AppendEncoded(enc[:0], c); err != nil || len(enc) == 0 {
+		n := 0
+		if k < len(sizes) {
+			n = sizes[k]
+		} else {
+			c.Ref = nil
+			var err error
+			if enc, err = wire.AppendEncoded(enc[:0], c); err != nil || len(enc) == 0 {
+				continue
+			}
+			n = len(enc) - 1
+		}
+		if n <= 0 {
 			continue
 		}
-		out = append(out, WrittenChunk{Group: c.Group, Index: c.Index, Marks: it.Marks, Bytes: len(enc) - 1})
+		out = append(out, WrittenChunk{Group: c.Group, Index: c.Index, Marks: it.Marks, Bytes: n})
 	}
 	return out, enc
 }

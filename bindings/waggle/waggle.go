@@ -690,6 +690,8 @@ func (b *Binding) read(i int, t *gw.Topic) {
 	}
 }
 
+var _ driver.SizingSender = (*sender)(nil)
+
 // sender is a link's outgoing side. It queues each message with Waggle on its type's topic, and
 // counts per topic the messages queued and those written.
 type sender struct {
@@ -767,36 +769,47 @@ func (s *sender) Send(ctx context.Context, msgs []wire.Message) error {
 // did not write to the peer (driver.SkippingSender): the driver gives those chunks' room back at
 // once.
 func (s *sender) SendSkipping(ctx context.Context, msgs []wire.Message) ([]int, error) {
-	skipped, err := s.send(ctx, msgs)
+	skipped, _, err := s.SendSized(ctx, msgs)
+	return skipped, err
+}
+
+// SendSized is SendSkipping that also returns each message's data bytes (driver.SizingSender): its
+// ObjectPieces' metadata after the kind byte, and its pieces. For a chunk of an attached type that
+// is its attachment and pieces, which package wire can't give the driver; for any other chunk it is
+// its encoding less the kind byte, as the driver counts it.
+func (s *sender) SendSized(ctx context.Context, msgs []wire.Message) ([]int, []int, error) {
+	skipped, sizes, err := s.send(ctx, msgs)
 	if err != nil && ctx.Err() == nil {
 		s.b.failed(s.p, s)
 		s.b.unlink(s.p, s) // the driver takes the link down once Send returns
 	}
-	return skipped, err
+	return skipped, sizes, err
 }
 
-func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped []int, err error) {
+func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped, sizes []int, err error) {
+	sizes = make([]int, len(msgs))
 	for k, m := range msgs {
 		if err := ctx.Err(); err != nil {
-			return skipped, err // a link that went down writes nothing more, not even to its type
+			return skipped, sizes, err // a link that went down writes nothing more, not even to its type
 		}
 		op, t, err := s.b.encode(s.p, m)
 		if err != nil {
-			return skipped, err
+			return skipped, sizes, err
 		}
 		if op == nil {
 			skipped = append(skipped, k) // its type does not write it to the peer now
 			continue
 		}
+		sizes[k] = max(len(op.GetPiecesMetadata())-1, 0) + len(op.GetPieces())
 		if err := s.queue(ctx, m, t, op); err != nil {
 			// The peer never gets op, on this link or on one that came up meanwhile. A type that
 			// wrote it takes it as written, so a claim it carried must go with the type's next
 			// write; for any other message the notice costs at most a claim written again.
 			s.b.tellLinked(s.p)
-			return skipped, err
+			return skipped, sizes, err
 		}
 	}
-	return skipped, s.await(ctx, func() bool {
+	return skipped, sizes, s.await(ctx, func() bool {
 		for i := range s.sent {
 			if s.queued(i) > 0 {
 				return false

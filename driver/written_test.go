@@ -124,3 +124,76 @@ func TestOnWritten(t *testing.T) {
 		}
 	})
 }
+
+// sizingSender is a memSender that gives each chunk it sends the size 1000 plus its index, and every
+// other message no size (driver.SizingSender).
+type sizingSender struct{ memSender }
+
+func (s sizingSender) SendSized(ctx context.Context, msgs []wire.Message) ([]int, []int, error) {
+	sizes := make([]int, len(msgs))
+	for k, m := range msgs {
+		if c, ok := m.(wire.Chunk); ok {
+			sizes[k] = 1000 + int(c.Index)
+		}
+	}
+	return nil, sizes, s.memSender.Send(ctx, msgs)
+}
+
+func (s sizingSender) SendSkipping(ctx context.Context, msgs []wire.Message) ([]int, error) {
+	skipped, _, err := s.SendSized(ctx, msgs)
+	return skipped, err
+}
+
+// TestOnWrittenSizes: a source publishes to a peer through a SizingSender. OnWritten tells of the
+// chunks it sent, each with the sender's size for it rather than its encoding's.
+func TestOnWrittenSizes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const chunks = 8
+		shards := seacasttest.Payload(0, chunks)
+		rec := &seacasttest.Record{}
+		var ds []*driver.Driver[int]
+		for i := range 2 {
+			ds = append(ds, driver.New[int](driver.Config{Node: seacasttest.NodeConfig(),
+				Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}, Events: rec.Events(i)}))
+		}
+		var mu sync.Mutex
+		told := 0
+		ds[0].OnWritten(func(_ int, cs []driver.WrittenChunk) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, c := range cs {
+				told++
+				if c.Bytes != 1000+int(c.Index) {
+					t.Errorf("chunk %d reported with %d bytes, want the sender's %d", c.Index, c.Bytes, 1000+int(c.Index))
+				}
+			}
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		var wg sync.WaitGroup
+		for _, d := range ds {
+			wg.Go(func() { d.Run(ctx) })
+		}
+		defer func() { cancel(); wg.Wait() }()
+		if err := ds[0].LinkUp(1, sizingSender{memSender{from: 0, to: ds[1]}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := ds[1].LinkUp(0, memSender{from: 1, to: ds[0]}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Second) // the JOINs and the relations settle
+		res, err := ds[0].Publish(context.Background(), seacast.PublishInput{Shards: shards})
+		if err != nil || res.Refused {
+			t.Fatalf("publish: %+v, %v", res, err)
+		}
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if k := rec.Completed(1, shards[0].Group); k != 1 {
+			t.Fatalf("the peer completed the group %d times, want 1", k)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if told == 0 {
+			t.Error("no chunk told")
+		}
+	})
+}

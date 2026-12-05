@@ -402,3 +402,59 @@ func TestKeptJoinsPerType(t *testing.T) {
 		t.Errorf("kept of a: %v, want %v", got, want)
 	}
 }
+
+// TestWrittenAttachedBytes: Config.Written tells of the chunks of an attached type, which package
+// wire does not encode, each with the bytes the binding wrote for it (its attachment and pieces),
+// and of the payload's chunks with their encoding less the kind byte, as before.
+func TestWrittenAttachedBytes(t *testing.T) {
+	tags := []*tagged{newTagged(), newTagged()}
+	payload, shards := seacasttest.Payload(1, chunks), aggregate(2)
+	var mu sync.Mutex
+	told := map[seacast.TypeID]int{}
+	nt := newNetWith(t, 2, func(i int, c *waggle.Config) {
+		c.Types = []seacast.TypeID{seacast.TypePayload, typeAggregate}
+		c.Attached = map[seacast.TypeID]waggle.Attached{typeAggregate: tags[i]}
+		c.Driver.Registry = bothTypes{}
+		if i != 0 {
+			return
+		}
+		c.Written = func(to peer.ID, cs []driver.WrittenChunk) {
+			mu.Lock()
+			defer mu.Unlock()
+			for _, w := range cs {
+				want := -1
+				switch w.Group {
+				case payload[0].Group:
+					enc, err := wire.Encode(payload[w.Index])
+					if err != nil {
+						t.Error(err)
+					}
+					want = len(enc) - 1
+				case shards[0].Group:
+					want = len("to "+to.String()) + 4 + len(shards[w.Index].Data) // tagged's attachment and pieces
+				}
+				if w.Bytes != want {
+					t.Errorf("chunk %d of type %d told with %d bytes, want %d", w.Index, w.Group.Type(), w.Bytes, want)
+				}
+				told[w.Group.Type()]++
+			}
+		}
+	})
+	for i, a := range tags {
+		a.setSelf(nt.hosts[i].ID())
+	}
+	nt.connect(0, 1)
+	nt.settle(1, 1)
+	g := nt.publish(0, 1)
+	if res, err := nt.bs[0].Driver().Publish(context.Background(), seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+		t.Fatalf("publish the aggregate: %+v, %v", res, err)
+	}
+	nt.await(g, 10*time.Second)
+	nt.await(shards[0].Group, 10*time.Second)
+	nt.noFaults()
+	mu.Lock()
+	defer mu.Unlock()
+	if told[seacast.TypePayload] == 0 || told[typeAggregate] == 0 {
+		t.Errorf("chunks told: %v; want some of each type", told)
+	}
+}
