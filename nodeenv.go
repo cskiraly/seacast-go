@@ -729,9 +729,9 @@ func (e nodeRelEnv[P]) Announce(p P, t TypeID, fam FamilyID, _ Colour) {
 }
 
 // nodeSourceEnv is the source's SourceEnv for the group it publishes: its pool is every link, or
-// with the node's relations its out-pushees, or every link when it has none, or on a host mesh the
-// host's source pool; a peer's interest is the node's (interest), its choice the node's draws', and
-// a push noted is recorded as pushed.
+// with the node's relations its out-pushees, or every link when it has none, or with Stripe every
+// link, or on a host mesh the host's source pool; a peer's interest is the node's (interest), its
+// choice the node's draws', and a push noted is recorded as pushed.
 type nodeSourceEnv[P cmp.Ordered] struct {
 	n *Node[P]
 	g GroupID
@@ -740,6 +740,9 @@ type nodeSourceEnv[P cmp.Ordered] struct {
 func (e nodeSourceEnv[P]) Pool(i uint32) []P {
 	if e.n.mesh != nil {
 		return e.n.pool(e.g, i, true, nil)
+	}
+	if e.n.cfg.Stripe { // [c13] every link
+		return e.n.links
 	}
 	if e.n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
 		if out := e.n.rel.OutPushees(e.g.Type(), 0, 0); len(out) > 0 {

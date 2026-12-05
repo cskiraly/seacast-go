@@ -686,11 +686,15 @@ func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	if r == 0 {
 		r = n.cfg.RNode
 	}
+	rule := nrSourcePlan
+	if n.cfg.Stripe && n.mesh == nil {
+		rule = nrSourceStripe // the plan's pool is every link (nodeSourceEnv)
+	}
 	admitted := n.publish(in.Shards, func(g GroupID) ([][]P, []SourceSend[P]) {
 		count := uint32(len(in.Shards)) // lint:ignore uintcast -- a group's chunk count.
 		targets, sends := sourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
 		return n.withBeyond(g, targets, sends)
-	}, nrSourcePlan, in.Scheduler)
+	}, rule, in.Scheduler)
 	return PublishResult{PeersAdmitted: admitted}
 }
 

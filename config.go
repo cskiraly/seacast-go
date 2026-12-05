@@ -47,6 +47,13 @@ type Config struct {
 	// (SourceOffersPublish) and of the owed offers of refused pushes. On a host mesh the host's pool
 	// decides.
 	SourcePoolLinks bool
+	// Stripe makes the node a striping source (seacast.md §4.7's candidates_for_source, card 13): it
+	// pushes each chunk it publishes to peers chosen among every link, where without it the source
+	// chooses them among its source_pool, the relation for the chunk's colour when it keeps its own
+	// relations. Its offers stay with the source_pool. The chunks it relays or rebuilt go where
+	// they would go without it. The application sets it where the node's configured uplink is at
+	// least StripeUplink. On a host mesh the host's pool decides.
+	Stripe bool
 	// CancelClaimed has the writer's cancel take every index of a group as held by a peer whose
 	// holding claims the whole group (claim_all on a joined link, or complete), as seacast.md's
 	// holding sets every bit at the decode claim. Without it the writer knows only the bits the
@@ -271,6 +278,10 @@ type Draws[P cmp.Ordered] interface {
 type AnnouncerRanker[P cmp.Ordered] interface {
 	AnnouncerRank(g GroupID, i uint32, p P) uint64
 }
+
+// StripeUplink is STRIPE_UPLINK (seacast-lite.md's constants, card 13), in bits per second: a source
+// whose configured uplink is at least this stripes its pushes over every link (Config.Stripe).
+const StripeUplink = 1_000_000_000
 
 // TimerKind names what a node's timer is for.
 type TimerKind string

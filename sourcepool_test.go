@@ -1,7 +1,11 @@
 package seacast
 
 import (
+	"maps"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -200,6 +204,109 @@ func TestSourcePoolRelation(t *testing.T) {
 		for _, p := range []string{other, "D", "E"} {
 			if got := chunksTo(r, p, g); !slices.Equal(got, want[p]) {
 				t.Errorf("links %v: after the acknowledgement %s got %q, want %q", links, p, got, want[p])
+			}
+		}
+	}
+}
+
+// stripeOffer is one offer the rig drains, as describe writes it: offer:g[i j …].
+var stripeOffer = regexp.MustCompile(`offer:g\[([0-9 ]*)\]`)
+
+// drainStripe drains p's queue: the chunks of g pushed to it and the indices it was offered.
+func drainStripe(t *testing.T, r *nodeRig, p string, g GroupID) (pushes, offers []uint32) {
+	t.Helper()
+	for _, w := range r.drain(p, map[GroupID]string{g: "g"}) {
+		for _, m := range stripeOffer.FindAllStringSubmatch(w, -1) {
+			for _, f := range strings.Fields(m[1]) {
+				i, err := strconv.ParseUint(f, 10, 32)
+				if err != nil {
+					t.Fatalf("%s: offer %q", p, m[0])
+				}
+				offers = append(offers, uint32(i))
+			}
+		}
+		for _, f := range strings.Fields(stripeOffer.ReplaceAllString(w, "")) {
+			if s, ok := strings.CutPrefix(f, "g/"); ok {
+				i, err := strconv.ParseUint(s, 10, 32)
+				if err != nil {
+					t.Fatalf("%s: chunk %q", p, f)
+				}
+				pushes = append(pushes, uint32(i))
+			}
+		}
+	}
+	return pushes, offers
+}
+
+// TestSourceStripe: with Stripe, relPoolRig's source (out-pushees B and C, links B to E) pushes its
+// 4 chunks over every link, one to each of B, C, D and E, and counts each send as the stripe's
+// (nrSourceStripe, seacast.md §4.7's candidates_for_source, card 13). Without it the 4 go to B and C
+// only, counted as the plan's. Either way, once each pushee acknowledges its chunk, the chunk is
+// offered to the relation's peers not pushed it and never to D or E: the offers stay with the
+// source_pool.
+func TestSourceStripe(t *testing.T) {
+	links := []string{"B", "C", "D", "E"}
+	for _, stripe := range []bool{false, true} {
+		g := rigGroup(1)
+		r := relPoolRig(t, false)
+		r.n.cfg.Stripe = stripe
+		rules := map[nodeRule]int{}
+		r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+		var shards []Chunk
+		for i := range uint32(4) {
+			shards = append(shards, rigChunk(g, i))
+		}
+		r.n.Publish(r.now, PublishInput{Shards: shards})
+		to := map[uint32]string{}
+		for _, p := range links {
+			pushes, offers := drainStripe(t, r, p, g)
+			if len(offers) != 0 {
+				t.Fatalf("stripe %v: %s offered %v at the publish", stripe, p, offers)
+			}
+			for _, i := range pushes {
+				if q, ok := to[i]; ok {
+					t.Fatalf("stripe %v: chunk %d pushed to %s and %s, want one push", stripe, i, q, p)
+				}
+				to[i] = p
+			}
+		}
+		if len(to) != 4 {
+			t.Fatalf("stripe %v: pushes %v, want each of the 4 chunks once", stripe, to)
+		}
+		peers := map[string]bool{}
+		for _, p := range to {
+			peers[p] = true
+		}
+		want := []string{"B", "C"}
+		if stripe {
+			want = links
+		}
+		if got := slices.Sorted(maps.Keys(peers)); !slices.Equal(got, want) {
+			t.Errorf("stripe %v: pushed to %v (%v), want %v", stripe, got, to, want)
+		}
+		plan, striped := rules[nrSourcePlan], rules[nrSourceStripe]
+		if stripe && (striped != 4 || plan != 0) || !stripe && (plan != 4 || striped != 0) {
+			t.Errorf("stripe %v: sends counted by the plan %d, by the stripe %d; want 4 by the %s", stripe, plan,
+				striped, map[bool]string{false: "plan", true: "stripe"}[stripe])
+		}
+		for i, p := range to {
+			r.frame(p, Have{Group: g, Bits: bitsOf(i)})
+		}
+		for _, p := range links {
+			_, offers := drainStripe(t, r, p, g)
+			var want []uint32
+			if p == "B" || p == "C" {
+				for i, q := range to {
+					if q != p {
+						want = append(want, i)
+					}
+				}
+			}
+			slices.Sort(want)
+			slices.Sort(offers)
+			if !slices.Equal(offers, want) {
+				t.Errorf("stripe %v: after the acknowledgements %s was offered %v, want %v (pushes %v)", stripe, p,
+					offers, want, to)
 			}
 		}
 	}
