@@ -73,19 +73,40 @@ var custDigest = [4]byte{1, 2, 3, 4}
 // where it names none); the node's own JOINs are sent and drained.
 func newCustodyRig(t *testing.T, count uint64, joins map[string]Join, peers ...string) *nodeRig {
 	t.Helper()
+	return newCustodyRigWith(t, count, joins, custRigOpts{}, peers...)
+}
+
+// custRigOpts changes newCustodyRig's node: its config (cfg, after the rig's own), its writer's
+// config, and each link's queue (queue; nil: 64 places).
+type custRigOpts struct {
+	cfg    func(*Config)
+	writer WriterConfig
+	queue  func() Queue
+}
+
+// newCustodyRigWith is newCustodyRig with o's changes.
+func newCustodyRigWith(t *testing.T, count uint64, joins map[string]Join, o custRigOpts, peers ...string) *nodeRig {
+	t.Helper()
 	cfg := Config{Duty: DutyForward, RNode: 1, SourceR: 6, Paced: true, ForkDigest: custDigest, NodeID: custID("A"),
 		RelationParams: RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3, Symmetric: true}}
 	if count > 0 {
 		cfg.CustodyCounts = map[TypeID]uint64{TypeColumn: count}
 	}
+	if o.cfg != nil {
+		o.cfg(&cfg)
+	}
 	r := &nodeRig{t: t, now: time.Unix(100, 0), refs: map[string]QueueRef{}, count: custCells}
 	clock := func() time.Time { return r.now }
 	w := NewWriter(NewByteRoom(1<<30, time.Second, clock, nil), clock,
-		func(e End, rep Report) { r.reports = append(r.reports, memReport{e, rep}) }, WriterConfig{})
+		func(e End, rep Report) { r.reports = append(r.reports, memReport{e, rep}) }, o.writer)
 	r.n = NewNode[string](cfg, custHost{r}, w, custReg{})
 	r.n.cfg.Relations = true
 	for _, p := range peers {
-		r.refs[p] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, p, ConnUnknown, nil).End(), NewQueue(64, nil))
+		q := NewQueue(64, nil)
+		if o.queue != nil {
+			q = o.queue()
+		}
+		r.refs[p] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, p, ConnUnknown, nil).End(), q)
 		r.n.joinLink(p)
 		if j, ok := joins[p]; ok {
 			r.frame(p, j)
@@ -228,11 +249,17 @@ func TestCustodySourcePushes(t *testing.T) {
 // in-pusher B.
 func custSiteRig(t *testing.T) *nodeRig {
 	t.Helper()
+	return custSiteRigWith(t, custRigOpts{})
+}
+
+// custSiteRigWith is custSiteRig with o's changes to the node.
+func custSiteRigWith(t *testing.T, o custRigOpts) *nodeRig {
+	t.Helper()
 	joins := map[string]Join{}
 	for _, p := range []string{"B", "C", "D", "E"} {
 		joins[p] = custJoin(InterestAll, 0)
 	}
-	r := newCustodyRig(t, 0, joins, "B", "C", "D", "E")
+	r := newCustodyRigWith(t, 0, joins, o, "B", "C", "D", "E")
 	for _, p := range []string{"B", "E"} {
 		r.n.rel.link(p, TypeColumn).pushOut[relPair{2, 0}] = struct{}{}
 	}
