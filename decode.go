@@ -207,7 +207,7 @@ func (n *Node[P]) repairTo(g GroupID, i uint32) []P {
 	case n.mesh != nil:
 		return slices.Clone(n.mesh.Pool(PushQuery{Group: g, Index: i, Repair: true}))
 	case n.cfg.Relations:
-		return slices.Clone(n.rel.OutPushees(g.Type(), 0, 0))
+		return slices.Clone(n.rel.OutPushees(g.Type(), n.family(g), 0))
 	}
 	return slices.Clone(n.links)
 }

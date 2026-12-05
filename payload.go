@@ -6,11 +6,10 @@ import (
 )
 
 // The node's own relations are kept per type (relTypes): it sends a JOIN for each type when a link
-// comes up and keeps each type's relations at each heartbeat, with one family and, at M = 1, one
-// colour per type. The same defaults sit in the node's environments of the shared rules: nodeRelEnv's
-// OurJoin (interest ALL), FamiliesWithDuty (family 0) and Covers, and nodeGossipEnv's Eligible. A
-// type of more families, such as the columns, needs its families' duties before the node keeps
-// their relations itself.
+// comes up and keeps each type's relations at each heartbeat, per family it has duty in and, at
+// M = 1, one colour. A type without Custody has one family, 0, and is JOINed with interest ALL; a
+// type with Custody, such as the columns, is JOINed as DERIVED where the node custodies some of its
+// families, and its relations are kept in those (custody.go).
 
 // relTypes is the types whose relations the node keeps: each type its registry runs when it runs
 // more than one, and otherwise the payload, as before the node kept relations per type.
@@ -37,18 +36,33 @@ func (n *Node[P]) upkeep(now time.Time) {
 	}
 }
 
-// gossipEligible reports whether the heartbeat's gossip may offer p a group of type t: p is linked
-// and joined on t, and outside the node's relations of t; without relations, every link of a node
-// that doesn't forward t and none of one that does, which pushes to each.
-func (n *Node[P]) gossipEligible(p P, t TypeID) bool {
+// gossipEligible reports whether the heartbeat's gossip may offer p group g: p is linked and joined
+// on g's type, and outside the node's relations of g's family; without relations, every link of a
+// node that doesn't forward the type and none of one that does, which pushes to each.
+func (n *Node[P]) gossipEligible(p P, g GroupID) bool {
+	return n.gossipEligibleIn(p, g.Type(), n.family(g))
+}
+
+// gossipEligibleIn is gossipEligible for a group of type t and family fam.
+func (n *Node[P]) gossipEligibleIn(p P, t TypeID, fam FamilyID) bool {
 	if !n.joined(p, t) {
 		return false
 	}
 	switch {
-	case n.cfg.Relations: // the type's one family and, at M = 1, its one colour
-		return !slices.Contains(n.rel.OutPushees(t, 0, 0), p) && !slices.Contains(n.rel.InPushers(t, 0, 0), p)
+	case n.cfg.Relations: // at M = 1, the family's one colour
+		return !slices.Contains(n.rel.OutPushees(t, fam, 0), p) && !slices.Contains(n.rel.InPushers(t, fam, 0), p)
 	case n.dutyFor(t) == DutyForward:
 		return false
 	}
 	return true
+}
+
+// gossipEligibleType says whether p may be offered some group of type t: for a type with Custody
+// and the node's own relations, p joined on t (each group's family is decided by GossipTo); for any
+// other type, its family 0's gossipEligibleIn.
+func (n *Node[P]) gossipEligibleType(p P, t TypeID) bool {
+	if _, ok := n.custodyOf(t); ok && n.cfg.Relations {
+		return n.joined(p, t)
+	}
+	return n.gossipEligibleIn(p, t, 0)
 }

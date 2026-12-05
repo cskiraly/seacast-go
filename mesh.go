@@ -140,13 +140,18 @@ func (n *Node[P]) meshJoinPush(p P, t TypeID, fam FamilyID) {
 	}
 }
 
-// interest is interest_of_peer(p, g) for the node's pushes (nil: all of it). Without a host mesh
-// every link's interest is ALL. On one, a peer's JOIN is its subscription: ALL while it subscribes
-// to a topic of g's type with interest ALL, and none otherwise, as for a peer with no subscription,
-// which counts as (DECLARED, NONE) and is pushed nothing.
+// interest is interest_of_peer(p, g) for the node's pushes (nil: all of it). Without a host mesh it
+// follows p's kept JOIN of g's type (custody.go's peerCovers): all of g where the JOIN covers g's
+// family (ALL, DERIVED with the family in p's custody, or no JOIN kept), none otherwise. On a host
+// mesh, a peer's JOIN is its subscription: ALL while it subscribes to a topic of g's type with
+// interest ALL, and none otherwise, as for a peer with no subscription, which counts as (DECLARED,
+// NONE) and is pushed nothing.
 func (n *Node[P]) interest(p P, g GroupID) *Bits {
 	if n.mesh == nil {
-		return nil
+		if n.peerCovers(p, g.Type(), n.family(g)) {
+			return nil
+		}
+		return &Bits{}
 	}
 	for _, j := range n.subs[p] {
 		if j.ObjectType == g.Type() && j.Interest == InterestAll {
@@ -172,15 +177,15 @@ func (n *Node[P]) pool(g GroupID, i uint32, source bool, fallback []P) []P {
 }
 
 // sourcePool is seacast.md §4.7's source_pool for chunk i of g: the host's on a host mesh; with the
-// node's own relations, its out-pushees of the type's one family and, at M = 1, its one colour, or
-// every link when it has none; else every link. SourcePoolLinks makes it every link with relations
+// node's own relations, its out-pushees of g's family and, at M = 1, its one colour, or every link
+// when it has none; else every link. SourcePoolLinks makes it every link with relations
 // too.
 func (n *Node[P]) sourcePool(g GroupID, i uint32) []P {
 	if n.mesh != nil {
 		return n.mesh.Pool(PushQuery{Group: g, Index: i, Source: true, Offer: true})
 	}
 	if n.cfg.Relations && !n.cfg.SourcePoolLinks {
-		if out := n.rel.OutPushees(g.Type(), 0, 0); len(out) > 0 {
+		if out := n.rel.OutPushees(g.Type(), n.family(g), 0); len(out) > 0 {
 			return out
 		}
 	}

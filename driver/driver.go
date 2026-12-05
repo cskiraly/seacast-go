@@ -130,6 +130,8 @@ type Driver[P cmp.Ordered] struct {
 
 	// written is OnWritten's, set before Run and read by the writers.
 	written func(to P, chunks []WrittenChunk)
+	// nodeID is NodeIDs's, set before Run and read by the node.
+	nodeID func(P) seacast.NodeID
 
 	// The node's goroutine's own.
 	links   map[P]*link[P]
@@ -189,6 +191,11 @@ func New[P cmp.Ordered](cfg Config) *Driver[P] {
 	d.node = seacast.NewNode[P](cfg.Node, h, d.w, cfg.Registry)
 	return d
 }
+
+// NodeIDs has f give each peer's node id, from which the node computes a DERIVED peer's interest
+// (seacast.NodeIDs). Without it the driver knows no peer's id, and a DERIVED peer counts as covering
+// every family. It is called before Run, or not at all.
+func (d *Driver[P]) NodeIDs(f func(P) seacast.NodeID) { d.nodeID = f }
 
 // OnWritten has f told of each batch that carried chunks once its sender returned it written, with
 // the peer and those chunks, in their order. The chunks the sender skipped are not among them, and
@@ -527,6 +534,14 @@ func (h host[P]) ChunkID(c seacast.Chunk) string {
 		return ""
 	}
 	return id
+}
+
+// NodeID is p's node id by the driver's NodeIDs, and whether it has one (seacast.NodeIDs).
+func (h host[P]) NodeID(p P) (seacast.NodeID, bool) {
+	if h.d.nodeID == nil {
+		return seacast.NodeID{}, false
+	}
+	return h.d.nodeID(p), true
 }
 
 // decodingHost is the node's host with Config.Decode: also its decode worker.

@@ -28,6 +28,9 @@ func (e nodeEnv[P]) Known(g GroupID) bool { _, ok := e.n.objectType(g); return o
 func (e nodeEnv[P]) Holdings() Holdings   { return e.n.mine }
 func (e nodeEnv[P]) Interest(g GroupID) *Bits {
 	var all Bits
+	if !e.n.ownCovers(g.Type(), e.n.family(g)) { // our_interest_for: none outside the node's custody
+		return &all
+	}
 	for i := range e.n.indexCount(g) {
 		all.Set(uint32(i)) // lint:ignore uintcast -- an index below the group's count.
 	}
@@ -231,8 +234,8 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 	switch {
 	case n.mesh != nil:
 		pushers = n.pool(g, i, false, nil)
-	case n.cfg.Relations: // each type's one family and, at M = 1, its one colour
-		pushers, rule = n.rel.OutPushees(g.Type(), 0, 0), nrForwardRel
+	case n.cfg.Relations: // g's family and, at M = 1, its one colour
+		pushers, rule = n.rel.OutPushees(g.Type(), n.family(g), 0), nrForwardRel
 	}
 	sender := from
 	if n.cfg.SenderInForward {
@@ -485,12 +488,14 @@ func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool {
 // node's. Its draw is the node's.
 type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
 
-func (e nodeOfferEnv[P]) Expired(g GroupID) bool         { return e.n.isExpired(g) }
-func (e nodeOfferEnv[P]) IndexCount(g GroupID) int       { return e.n.indexCount(g) }
-func (e nodeOfferEnv[P]) Admitted(p P, g GroupID) bool   { return e.n.offerAdmitted(p, g) }
-func (e nodeOfferEnv[P]) outstandingFirst() bool         { return e.n.cfg.OutstandingBeforeParked }
-func (e nodeOfferEnv[P]) Deferred(P, Have) bool          { return false }
-func (e nodeOfferEnv[P]) Wants(GroupID, uint32) bool     { return true }
+func (e nodeOfferEnv[P]) Expired(g GroupID) bool       { return e.n.isExpired(g) }
+func (e nodeOfferEnv[P]) IndexCount(g GroupID) int     { return e.n.indexCount(g) }
+func (e nodeOfferEnv[P]) Admitted(p P, g GroupID) bool { return e.n.offerAdmitted(p, g) }
+func (e nodeOfferEnv[P]) outstandingFirst() bool       { return e.n.cfg.OutstandingBeforeParked }
+func (e nodeOfferEnv[P]) Deferred(P, Have) bool        { return false }
+func (e nodeOfferEnv[P]) Wants(g GroupID, _ uint32) bool {
+	return e.n.ownCovers(g.Type(), e.n.family(g))
+}
 func (e nodeOfferEnv[P]) Holds(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
 func (e nodeOfferEnv[P]) Gated(g GroupID, i uint32) bool {
 	if e.n.stopPull(g) && !e.n.probeExempt(g, i) {
@@ -617,10 +622,11 @@ func (e nodeRetryEnv[P]) countBeyond(p P, g GroupID, i uint32) {
 }
 
 // nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible
-// links are those eligible on one of the node's types (gossipEligible), and with more than one type a
-// link is offered only the groups of the types it is eligible on; on a host mesh, those the host's
-// Eligible names. Every group is gossiped (the payload's ANNOUNCE_EXTRA is SAMPLE), every link's
-// interest is ALL, and every offer is sent.
+// links are those eligible on one of the node's types (gossipEligibleType), and with more than one
+// type, or a type with Custody, a link is offered only the groups it is eligible for
+// (gossipEligible); on a host mesh, those the host's Eligible names. Every group is gossiped (the
+// payload's ANNOUNCE_EXTRA is SAMPLE), a link's interest is interest(p, g) without a host mesh and
+// ALL on one, and every offer is sent.
 type nodeGossipEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeGossipEnv[P]) Eligible() []P {
@@ -630,28 +636,33 @@ func (e nodeGossipEnv[P]) Eligible() []P {
 	}
 	var out []P
 	for _, p := range n.links {
-		if slices.ContainsFunc(n.relTypes(), func(t TypeID) bool { return n.gossipEligible(p, t) }) {
+		if slices.ContainsFunc(n.relTypes(), func(t TypeID) bool { return n.gossipEligibleType(p, t) }) {
 			out = append(out, p)
 		}
 	}
 	return out
 }
-func (e nodeGossipEnv[P]) Sample(ps []P, k int) []P  { return e.n.draws.GossipSample(ps, k) }
-func (e nodeGossipEnv[P]) Connected(p P) bool        { return slices.Contains(e.n.links, p) }
-func (e nodeGossipEnv[P]) Gossiped(GroupID) bool     { return true }
-func (e nodeGossipEnv[P]) Interest(P, GroupID) *Bits { return nil }
+func (e nodeGossipEnv[P]) Sample(ps []P, k int) []P { return e.n.draws.GossipSample(ps, k) }
+func (e nodeGossipEnv[P]) Connected(p P) bool       { return slices.Contains(e.n.links, p) }
+func (e nodeGossipEnv[P]) Gossiped(GroupID) bool    { return true }
+func (e nodeGossipEnv[P]) Interest(p P, g GroupID) *Bits {
+	if e.n.mesh != nil {
+		return nil
+	}
+	return e.n.interest(p, g)
+}
 func (e nodeGossipEnv[P]) Announce(p P, g GroupID, b Bits) {
 	e.n.count(nrGossip)
 	e.n.send(p, Have{Group: g, Bits: b, Offer: true}, 0)
 }
 func (e nodeGossipEnv[P]) targeted() bool {
-	return e.n.gossipTo != nil || e.n.mesh == nil && len(e.n.relTypes()) > 1
+	return e.n.gossipTo != nil || e.n.mesh == nil && (len(e.n.relTypes()) > 1 || e.n.anyCustody())
 }
 func (e nodeGossipEnv[P]) GossipTo(p P, g GroupID) bool {
 	if e.n.gossipTo != nil {
 		return e.n.gossipTo.GossipTo(p, g)
 	}
-	return e.n.gossipEligible(p, g.Type())
+	return e.n.gossipEligible(p, g)
 }
 func (e nodeGossipEnv[P]) batched() bool { return e.n.cfg.GossipOneEntry }
 
@@ -674,31 +685,31 @@ func (e nodeGossipEnv[P]) AnnounceAll(p P, offers []Have) {
 }
 
 // nodeRelEnv is the relations' RelationEnv: the types the registry names, the config's relation
-// parameters (one family, 0), every link with interest ALL. A relation's message the writer takes or
-// owes counts as sent.
+// parameters, the node's JOIN (ALL, or DERIVED with its custody count), its families with duty, and a
+// link's cover of a family from its JOIN (custody.go). A relation's message the writer takes or owes
+// counts as sent.
 type nodeRelEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeRelEnv[P]) Now() time.Time                       { return e.n.now }
 func (e nodeRelEnv[P]) RunsType(t TypeID) bool               { _, ok := e.n.reg.Type(t); return ok }
 func (e nodeRelEnv[P]) RelationParams(TypeID) RelationParams { return e.n.cfg.RelationParams }
 func (e nodeRelEnv[P]) OurJoin(t TypeID) Join {
-	return Join{ObjectType: t, ForkDigest: e.n.cfg.ForkDigest, Interest: InterestAll, Duty: e.n.dutyFor(t),
+	j := Join{ObjectType: t, ForkDigest: e.n.cfg.ForkDigest, Interest: InterestAll, Duty: e.n.dutyFor(t),
 		Colours: e.n.cfg.RelationParams.M}
+	if k, ok := e.n.derivedCount(t); ok {
+		j.Interest, j.CustodyCount = InterestDerived, k
+	}
+	return j
 }
 func (e nodeRelEnv[P]) Send(p P, m Message, _ bool) bool {
 	return e.n.send(p, m, 0).Fate != Discarded
 }
-func (e nodeRelEnv[P]) HasRoom(P) bool { return true }
-func (e nodeRelEnv[P]) Wake(P)         {}
-func (e nodeRelEnv[P]) FamiliesWithDuty(t TypeID) []FamilyID {
-	if e.n.dutyFor(t) == DutyForward {
-		return []FamilyID{0}
-	}
-	return nil
-}
-func (e nodeRelEnv[P]) WantsFamily(TypeID, FamilyID) bool { return true }
-func (e nodeRelEnv[P]) Covers(_ P, _ TypeID, j Join, _ FamilyID) bool {
-	return j.Interest == InterestAll
+func (e nodeRelEnv[P]) HasRoom(P) bool                          { return true }
+func (e nodeRelEnv[P]) Wake(P)                                  {}
+func (e nodeRelEnv[P]) FamiliesWithDuty(t TypeID) []FamilyID    { return e.n.dutyFamilies(t) }
+func (e nodeRelEnv[P]) WantsFamily(t TypeID, fam FamilyID) bool { return e.n.ownCovers(t, fam) }
+func (e nodeRelEnv[P]) Covers(q P, _ TypeID, j Join, fam FamilyID) bool {
+	return e.n.joinCovers(q, j, fam)
 }
 func (e nodeRelEnv[P]) FastUplink() bool         { return false }
 func (e nodeRelEnv[P]) Sample(ps []P, k int) []P { return e.n.draws.RelationSample(ps, k) }
@@ -744,8 +755,8 @@ func (e nodeSourceEnv[P]) Pool(i uint32) []P {
 	if e.n.cfg.Stripe { // [c13] every link
 		return e.n.links
 	}
-	if e.n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
-		if out := e.n.rel.OutPushees(e.g.Type(), 0, 0); len(out) > 0 {
+	if e.n.cfg.Relations { // g's family and, at M = 1, its one colour
+		if out := e.n.rel.OutPushees(e.g.Type(), e.n.family(e.g), 0); len(out) > 0 {
 			return out
 		}
 	}

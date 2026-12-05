@@ -59,6 +59,7 @@ package waggle
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -132,7 +133,15 @@ type Config struct {
 	// Written, when set, is told of each batch that carried chunks once Waggle reported it written,
 	// with the peer and those chunks (driver.Driver.OnWritten). A measurement reads it.
 	Written func(to peer.ID, chunks []driver.WrittenChunk)
+	// NodeID is a peer's node id, from which a DERIVED interest is computed (seacast.NodeIDs): an
+	// Ethereum node's discv5 id, from its application. Nil: DefaultNodeID. The node's own id,
+	// Driver.Node.NodeID, is NodeID of the host's peer id where it is zero.
+	NodeID func(peer.ID) seacast.NodeID
 }
+
+// DefaultNodeID is a peer's node id where the application gives none: SHA-256 of its peer id's
+// bytes.
+func DefaultNodeID(p peer.ID) seacast.NodeID { return sha256.Sum256([]byte(p)) }
 
 // Split is how a type's messages are spread over its topics.
 type Split uint8
@@ -303,10 +312,17 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.RelinkDelay == 0 {
 		cfg.RelinkDelay = DefaultRelinkDelay
 	}
+	if cfg.NodeID == nil {
+		cfg.NodeID = DefaultNodeID
+	}
+	if cfg.Driver.Node.NodeID == (seacast.NodeID{}) && h != nil {
+		cfg.Driver.Node.NodeID = cfg.NodeID(h.ID())
+	}
 	d := driver.New[peer.ID](cfg.Driver)
 	if cfg.Written != nil {
 		d.OnWritten(cfg.Written)
 	}
+	d.NodeIDs(cfg.NodeID)
 	return &Binding{
 		cfg:        cfg,
 		h:          h,

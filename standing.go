@@ -37,9 +37,16 @@ func (n *Node[P]) keepProbeInPlace(p P, g GroupID, i uint32) bool {
 	return true
 }
 
-// declared says whether p's interest in g is DECLARED (interest): on a host mesh, p has no JOIN of
-// g's type with interest ALL.
-func (n *Node[P]) declared(p P, g GroupID) bool { return n.interest(p, g) != nil }
+// declared says whether p's interest in g is DECLARED: on a host mesh, p has no JOIN of g's type
+// with interest ALL; without one, p's kept JOIN of the type says DECLARED. A DERIVED peer outside
+// its custody is not DECLARED.
+func (n *Node[P]) declared(p P, g GroupID) bool {
+	if n.mesh != nil {
+		return n.interest(p, g) != nil
+	}
+	j, ok := n.rel.JoinOf(p, g.Type())
+	return ok && j.Interest == InterestDeclared
+}
 
 // stand keeps p's standing request of index i of g, once.
 func (n *Node[P]) stand(p P, g GroupID, i uint32) {

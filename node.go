@@ -108,6 +108,10 @@ type Node[P cmp.Ordered] struct {
 	mesh      Mesh[P]
 	gossipTo  GossipTargets[P]
 	linkJoins LinkJoins
+	// nodeIDs is the host's peers' node ids, nil where it gives none (custody.go); custodySets each
+	// custody the node computed, by type, node id and count.
+	nodeIDs     NodeIDs[P]
+	custodySets map[custodyKey]Bits
 	// worker runs the decodes, nil where the host runs none.
 	worker DecodeWorker
 	// validator runs level 1, nil where the node runs it at once (validate.go); validating is the
@@ -312,6 +316,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.mesh, _ = host.(Mesh[P])
 	n.gossipTo, _ = host.(GossipTargets[P])
 	n.linkJoins, _ = host.(LinkJoins)
+	n.nodeIDs, _ = host.(NodeIDs[P])
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)
 	if reg != nil {
@@ -1249,8 +1254,8 @@ func (n *Node[P]) scope(g GroupID) []P {
 	if n.mesh != nil {
 		return n.mesh.Scope(g)
 	}
-	if n.cfg.Relations { // the payload's one family and, at M = 1, its one colour
-		return n.rel.InPushers(g.Type(), 0, 0)
+	if n.cfg.Relations { // g's family and, at M = 1, its one colour
+		return n.rel.InPushers(g.Type(), n.family(g), 0)
 	}
 	return n.links
 }
