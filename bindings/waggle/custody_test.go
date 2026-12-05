@@ -138,6 +138,29 @@ func TestCustodyJoinCrosses(t *testing.T) {
 	if !col || !pay {
 		t.Errorf("JOINs read %+v: want one of each type", joins)
 	}
+	// The node keeps the JOIN it read (JoinOf), and node 1's families with duty are its custody.
+	err := nt.bs[0].Driver().Do(context.Background(), func(nd *seacast.Node[peer.ID], _ time.Time) {
+		if j, ok := nd.JoinOf(nt.hosts[1].ID(), seacast.TypeColumn); !ok || j.Interest != seacast.InterestDerived || j.CustodyCount != 8 {
+			t.Errorf("node 0 keeps node 1's column JOIN as %+v (%v), want DERIVED with count 8", j, ok)
+		}
+		if _, ok := nd.JoinOf(nt.hosts[0].ID(), seacast.TypeColumn); ok {
+			t.Error("node 0 keeps a JOIN of its own")
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = nt.bs[1].Driver().Do(context.Background(), func(nd *seacast.Node[peer.ID], _ time.Time) {
+		if got, want := nd.FamiliesWithDuty(seacast.TypeColumn), []seacast.FamilyID{0, 1, 2, 3, 4, 5, 6, 7}; !slices.Equal(got, want) {
+			t.Errorf("node 1's column families with duty %v, want %v", got, want)
+		}
+		if got := nd.FamiliesWithDuty(seacast.TypePayload); !slices.Equal(got, []seacast.FamilyID{0}) {
+			t.Errorf("node 1's payload families with duty %v, want [0]", got)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 // custTable is TestCustodyOverWaggle's custody, by node: node 0 joins ALL and publishes; every other

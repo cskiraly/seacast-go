@@ -140,6 +140,14 @@ func (n *Node[P]) dutyFamilies(t TypeID) []FamilyID {
 	return all
 }
 
+// FamiliesWithDuty is the families of type t the node keeps relations in: none without FORWARD duty
+// on t; family 0 for a type without Custody; the node's custody, in order, where it JOINs t as
+// DERIVED; every family otherwise.
+func (n *Node[P]) FamiliesWithDuty(t TypeID) []FamilyID { return n.dutyFamilies(t) }
+
+// JoinOf is the JOIN of type t that peer p sent, as the node keeps it, and whether it keeps one.
+func (n *Node[P]) JoinOf(p P, t TypeID) (Join, bool) { return n.rel.JoinOf(p, t) }
+
 // anyCustody says whether one of the types the node keeps relations of has Custody.
 func (n *Node[P]) anyCustody() bool {
 	return slices.ContainsFunc(n.relTypes(), func(t TypeID) bool { _, ok := n.custodyOf(t); return ok })
