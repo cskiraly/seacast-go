@@ -59,8 +59,18 @@ type Config struct {
 	// CustodyCounts is the node's custody count per type (custody_count): a type with Custody where the
 	// count is above 0 and below the type's family count is JOINed as DERIVED with it, and the node
 	// keeps relations, asks and takes offers in the families it custodies only. A type it doesn't name,
-	// or names at 0 or at every family, is JOINed with interest ALL.
+	// or names at 0 or at every family, is JOINed with interest ALL, but for a count of 0 of a type in
+	// ZeroCustody.
 	CustodyCounts map[TypeID]uint64
+	// ZeroCustody is the types with Custody that the node JOINs as DERIVED with count 0 when its custody
+	// count is 0 (or CustodyCounts doesn't name them), where without it such a type is JOINed with
+	// interest ALL. At count 0 the node custodies no family of the type: its own interest in each of
+	// its groups is none, it keeps no relations in it (FamiliesWithDuty is empty), and its peers, which
+	// compute the same, push it nothing and offer it nothing. It still publishes groups of the type, to
+	// the peers whose interest covers them. The application sets it for a type some of whose nodes take
+	// part in none of its families but still publish into them, as the post-quantum votes' subnets
+	// have nodes in neither. A type without Custody is JOINed with interest ALL whatever it says.
+	ZeroCustody map[TypeID]bool
 	// CancelClaimed has the writer's cancel take every index of a group as held by a peer whose
 	// holding claims the whole group (claim_all on a joined link, or complete), as seacast.md's
 	// holding sets every bit at the decode claim. Without it the writer knows only the bits the
