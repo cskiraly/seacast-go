@@ -123,6 +123,16 @@ type Config struct {
 	// that order. Off: an offer's indices go in the order drawn, a ledger in index order, and the
 	// others in the order held, the retries before the held-back indices.
 	RarestAsks bool
+	// HashRank: choose_push's tie-break (PushChoice.Rank) is the node's own, at the source and at a
+	// relay: the first 8 bytes, big-endian, of SHA-256 of the chunk's group id, its index (4 bytes,
+	// big-endian) and the peer's node id (the host's NodeIDs), larger first, so that peers tied on
+	// what they hold are taken in a different order for each chunk (seacast-lite.md §5.3's
+	// tiebreak; seacast-rs hashes the chunk id's bytes instead). It replaces a Draws authority's rank
+	// and keeps its draws. A peer whose node id the host doesn't know ranks 0; the driver knows one
+	// only after Driver.NodeIDs, which the Waggle binding always calls (its Config.NodeID, or
+	// DefaultNodeID). Off: the Draws authority's rank, or 0 without one (ties go to the larger peer).
+	// NewNode panics when the host has no NodeIDs.
+	HashRank bool
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool

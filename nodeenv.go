@@ -242,7 +242,7 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 		sender = none // a candidate, skipped below
 	}
 	push, offer := forward(n.peers, n.pushed, g, i, sender, pushers, n.rNode(g.Type()),
-		func(p P) bool { return n.wantsPush(p, g, i) }, n.draws.PushChoice(g, i))
+		func(p P) bool { return n.wantsPush(p, g, i) }, n.pushChoice(g, i))
 	for _, p := range push {
 		if p == from {
 			n.count(nrForwardSender) // its place of the budget taken
@@ -765,7 +765,7 @@ func (e nodeSourceEnv[P]) Pool(i uint32) []P {
 	return e.n.links
 }
 func (e nodeSourceEnv[P]) Interest(p P) *Bits            { return e.n.interest(p, e.g) }
-func (e nodeSourceEnv[P]) Choice(i uint32) PushChoice[P] { return e.n.draws.PushChoice(e.g, i) }
+func (e nodeSourceEnv[P]) Choice(i uint32) PushChoice[P] { return e.n.pushChoice(e.g, i) }
 func (e nodeSourceEnv[P]) NotePush(p P, i uint32) {
 	en := e.n.pushRecord(p, e.g)
 	en.Bits.Set(i)
