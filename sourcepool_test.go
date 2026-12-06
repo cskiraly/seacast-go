@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // poolHost is a host mesh whose source pushes to push and offers to offer (its source_pool).
@@ -368,3 +369,41 @@ func TestNodeLoneType(t *testing.T) {
 		}
 	}
 }
+
+// TestNodeLoneTypeAsks: a node that runs one type alone (LoneType, its types that one) asks B for
+// the chunks B offers of a group of that type, the aggregates as the payload, and ignores an offer of
+// a group of another type, the link not joined on it (frame.go's offer_candidates). Package wire has
+// no chunk id for type 3, so the host names a chunk by its group and index, as an attached type does
+// in the Waggle binding.
+func TestNodeLoneTypeAsks(t *testing.T) {
+	const aggregates TypeID = 3
+	for _, lone := range []TypeID{TypePayload, aggregates} {
+		cfg := Config{LoneType: lone, AskOnOffer: true, Retry: true, Window: 200 * time.Millisecond,
+			Promise: 400 * time.Millisecond, Heartbeat: time.Second}
+		r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { return loneHost{r} },
+			func() Queue { return NewQueue(8, nil) }, "B", "C")
+		other := aggregates
+		if lone != TypePayload {
+			other = TypePayload
+			r.types = []TypeID{lone}
+			r.n.types = []TypeID{lone} // the rig's registry runs the payload too; the node runs lone alone
+		} else {
+			r.types = []TypeID{aggregates} // found by the registry, not run by the node
+		}
+		g, h := NewGroupID(lone, [32]byte{3}, 0), NewGroupID(other, [32]byte{4}, 0)
+		names := map[GroupID]string{g: "g", h: "h"}
+		r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+		if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0 ask:g/1" {
+			t.Errorf("LoneType %d: B offered g[0 1]; written to B %q, want the two asks", lone, got)
+		}
+		r.frame("B", Have{Group: h, Bits: bitsOf(0, 1), Offer: true})
+		if got := r.drain("B", names); len(got) != 0 {
+			t.Errorf("LoneType %d: B offered h of type %d; written to B %q, want nothing", lone, other, got)
+		}
+	}
+}
+
+// loneHost is the rig's host, naming a chunk by its group and index.
+type loneHost struct{ *nodeRig }
+
+func (loneHost) ChunkID(c Chunk) string { return string(c.Group) + "/" + strconv.Itoa(int(c.Index)) }

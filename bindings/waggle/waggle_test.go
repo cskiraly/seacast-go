@@ -466,7 +466,8 @@ func (twoTypes) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 }
 
 // TestNewRefuses checks that New refuses types that disagree: Types and the Registry on a type, a type
-// twice, or an attached type not among the types.
+// twice, an attached type not among the types, a type package wire can't encode left unattached (or
+// attached to nil), and a Driver.Node.LoneType that isn't Types' one type.
 func TestNewRefuses(t *testing.T) {
 	reg := seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}
 	both := []seacast.TypeID{seacast.TypePayload, seacast.TypeColumn}
@@ -492,6 +493,13 @@ func TestNewRefuses(t *testing.T) {
 		{"the payload and the aggregates, unattached", []seacast.TypeID{seacast.TypePayload, typeAggregate}, bothTypes{}, nil, false},
 		{"the payload and the aggregates, attached", []seacast.TypeID{seacast.TypePayload, typeAggregate}, bothTypes{},
 			map[seacast.TypeID]waggle.Attached{typeAggregate: newTagged()}, true},
+		{"the payload and the aggregates, attached to nil", []seacast.TypeID{seacast.TypePayload, typeAggregate}, bothTypes{},
+			map[seacast.TypeID]waggle.Attached{typeAggregate: nil}, false},
+		// The rows have a chunk kind of package wire's, as the columns do: they run unattached.
+		{"the payload and the rows, unattached", []seacast.TypeID{seacast.TypePayload, seacast.TypeRow},
+			typeSet{seacast.TypePayload, seacast.TypeRow}, nil, true},
+		{"the aggregates alone, attached, with relations", []seacast.TypeID{typeAggregate}, aggregatesOnly{},
+			map[seacast.TypeID]waggle.Attached{typeAggregate: newTagged()}, false},
 	} {
 		_, err := waggle.New(nil, nil, waggle.Config{Types: c.types, Attached: c.attached,
 			Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: c.reg}})
@@ -505,37 +513,48 @@ func TestNewRefuses(t *testing.T) {
 		t.Errorf("a control topic with both types: %v, want ErrSplit", err)
 	}
 	// Without relations, the payload alone runs under each Split and builds no gate, as before several
-	// types ran, and so does a lone column whose Registry runs it, the node taking every link as joined
-	// on it (seacast.Config.LoneType), and the aggregates alone, attached. A lone column without a
-	// Registry, with one that doesn't run it (none yet, unlike the payload's) or runs another type too,
-	// the aggregates unattached, and both types are refused. A Registry without the payload, which
-	// registers it later, still runs it.
+	// types ran, and so do the aggregates alone, attached, whose Registry runs them: the node takes
+	// every link as joined on them (seacast.Config.LoneType), and Driver.Node.LoneType may name them.
+	// The aggregates alone without a Registry, with one that doesn't run them (none yet, unlike the
+	// payload's) or runs another type too, unattached or attached to nil, or with a LoneType of another
+	// type; a cell type alone, its cells filling the other's groups; both types; and the payload with
+	// a LoneType are refused. A Registry without the payload, which registers it later, still runs it.
 	push := seacasttest.NodeConfig()
 	push.Relations = false
-	column := []seacast.TypeID{seacast.TypeColumn}
+	pushLone := push
+	pushLone.LoneType = typeAggregate
+	pushOther := push
+	pushOther.LoneType = 5
+	aggs := []seacast.TypeID{typeAggregate}
+	tag := func() map[seacast.TypeID]waggle.Attached {
+		return map[seacast.TypeID]waggle.Attached{typeAggregate: newTagged()}
+	}
 	for _, split := range []waggle.Split{waggle.SplitNone, waggle.SplitControl, waggle.SplitUrgent} {
 		b, err := waggle.New(nil, nil, waggle.Config{Split: split, Driver: driver.Config{Node: push, Registry: reg}})
 		if err != nil || waggle.Gated(b) {
 			t.Errorf("the payload without relations, Split %d: %v, gated %v", split, err, err == nil && waggle.Gated(b))
 		}
-		b, err = waggle.New(nil, nil, waggle.Config{Types: column, Split: split, Driver: driver.Config{Node: push, Registry: columnOnly{}}})
-		if err != nil || waggle.Gated(b) {
-			t.Errorf("the column alone without relations, Split %d: %v, gated %v", split, err, err == nil && waggle.Gated(b))
-		}
-		b, err = waggle.New(nil, nil, waggle.Config{Types: []seacast.TypeID{typeAggregate}, Split: split,
-			Attached: map[seacast.TypeID]waggle.Attached{typeAggregate: newTagged()},
-			Driver:   driver.Config{Node: push, Registry: aggregatesOnly{}}})
-		if err != nil || waggle.Gated(b) {
-			t.Errorf("the aggregates alone, attached, without relations, Split %d: %v, gated %v", split, err, err == nil && waggle.Gated(b))
+		for name, node := range map[string]seacast.Config{"": push, ", LoneType named": pushLone} {
+			b, err = waggle.New(nil, nil, waggle.Config{Types: aggs, Split: split, Attached: tag(),
+				Driver: driver.Config{Node: node, Registry: aggregatesOnly{}}})
+			if err != nil || waggle.Gated(b) {
+				t.Errorf("the aggregates alone, attached%s, without relations, Split %d: %v, gated %v", name, split, err,
+					err == nil && waggle.Gated(b))
+			}
 		}
 		for name, c := range map[string]waggle.Config{
-			"the column alone, without a Registry":             {Types: column, Driver: driver.Config{Node: push}},
-			"the column alone, with a Registry of the payload": {Types: column, Driver: driver.Config{Node: push, Registry: reg}},
-			"the column alone, with a Registry of no type":     {Types: column, Driver: driver.Config{Node: push, Registry: noTypes{}}},
-			"the column alone, with a Registry of both":        {Types: column, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
-			"both": {Types: both, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
+			"the aggregates alone, without a Registry":             {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push}},
+			"the aggregates alone, with a Registry of the payload": {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push, Registry: reg}},
+			"the aggregates alone, with a Registry of no type":     {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push, Registry: noTypes{}}},
+			"the aggregates alone, with a Registry of both":        {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push, Registry: bothTypes{}}},
+			"the aggregates alone, LoneType 5":                     {Types: aggs, Attached: tag(), Driver: driver.Config{Node: pushOther, Registry: aggregatesOnly{}}},
 			// The aggregates have no chunk kind of package wire's: they go only attached.
-			"the aggregates alone, unattached": {Types: []seacast.TypeID{typeAggregate}, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
+			"the aggregates alone, unattached":        {Types: aggs, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
+			"the aggregates alone, attached to nil":   {Types: aggs, Attached: map[seacast.TypeID]waggle.Attached{typeAggregate: nil}, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
+			"the column alone, with a Registry of it": {Types: []seacast.TypeID{seacast.TypeColumn}, Driver: driver.Config{Node: push, Registry: columnOnly{}}},
+			"the rows alone, with a Registry of them": {Types: []seacast.TypeID{seacast.TypeRow}, Driver: driver.Config{Node: push, Registry: typeSet{seacast.TypeRow}}},
+			"the payload, LoneType 3":                 {Driver: driver.Config{Node: pushLone, Registry: reg}},
+			"both":                                    {Types: both, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
 		} {
 			c.Split = split
 			if _, err := waggle.New(nil, nil, c); !errors.Is(err, waggle.ErrTypes) {
@@ -546,12 +565,24 @@ func TestNewRefuses(t *testing.T) {
 	if _, err := waggle.New(nil, nil, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: columnOnly{}}}); !errors.Is(err, waggle.ErrTypes) {
 		t.Errorf("the payload with a Registry of the column: %v, want ErrTypes", err)
 	}
+	relLone := seacasttest.NodeConfig()
+	relLone.LoneType = typeAggregate // refused by New, before NewNode's panic
+	if _, err := waggle.New(nil, nil, waggle.Config{Driver: driver.Config{Node: relLone, Registry: reg}}); !errors.Is(err, waggle.ErrTypes) {
+		t.Errorf("the payload with relations and LoneType 3: %v, want ErrTypes", err)
+	}
 	if _, err := waggle.New(nil, nil, waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: noTypes{}}}); err != nil {
 		t.Errorf("the payload with a Registry that has no type yet: %v", err)
 	}
 	if _, err := waggle.New(nil, nil, waggle.Config{Types: both, Driver: driver.Config{Node: seacasttest.NodeConfig(), Registry: columnOnly{}}}); !errors.Is(err, waggle.ErrTypes) {
 		t.Errorf("both with a Registry of the column alone: %v, want ErrTypes", err)
 	}
+}
+
+// typeSet runs its types, each a payload type of `chunks` chunks.
+type typeSet []seacast.TypeID
+
+func (s typeSet) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	return seacasttest.PayloadType{N: chunks}, slices.Contains(s, t)
 }
 
 // noTypes runs no type yet.

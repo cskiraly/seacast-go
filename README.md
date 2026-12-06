@@ -41,7 +41,7 @@ go-libp2p's requirements enter the builds of only the programs that use one.
 | Module | Binding (`seacast-bindings.md`) | What it does |
 |---|---|---|
 | `bindings/stream` | §2, the libp2p stream binding | Runs the protocol on a libp2p stream of its own, `/seacast/2.0.0`. |
-| `bindings/waggle` | §3, the Waggle binding | Carries SEACAST's encoding in Waggle's `ObjectPieces`, by default a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). Experimental: it runs the payload alone, or several types on a node with relations (its `Config.Types` says what else that needs), and go-waggle's API limits its recovery from a failed write (see its package documentation). |
+| `bindings/waggle` | §3, the Waggle binding | Carries SEACAST's encoding in Waggle's `ObjectPieces`, by default a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). Experimental: it runs the payload alone, one other type on a node without relations, or several types on a node with relations (its `Config.Types` says what each needs), and go-waggle's API limits its recovery from a failed write (see its package documentation). |
 | `bindings/gossipsub` | §4, the gossipsub binding | Runs the node inside go-libp2p-pubsub's gossipsub router. Chunks travel as gossipsub messages, and holdings, offers and asks as message ids in gossipsub's control fields. Experimental, and it needs a fork of go-libp2p-pubsub (below). |
 
 Pick the binding by what your program runs already. The stream binding needs only a libp2p host. The Waggle binding
