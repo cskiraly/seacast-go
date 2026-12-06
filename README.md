@@ -41,7 +41,7 @@ go-libp2p's requirements enter the builds of only the programs that use one.
 | Module | Binding (`seacast-bindings.md`) | What it does |
 |---|---|---|
 | `bindings/stream` | §2, the libp2p stream binding | Runs the protocol on a libp2p stream of its own, `/seacast/2.0.0`. |
-| `bindings/waggle` | §3, the Waggle binding | Carries SEACAST's encoding in Waggle's `ObjectPieces`, by default a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). Experimental: it runs the payload, or several types on a node with relations and with no control topic (`SplitNone`), and go-waggle's API limits its recovery from a failed write (see its package documentation). |
+| `bindings/waggle` | §3, the Waggle binding | Carries SEACAST's encoding in Waggle's `ObjectPieces`, by default a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). Experimental: it runs the payload alone, or several types on a node with relations (its `Config.Types` says what else that needs), and go-waggle's API limits its recovery from a failed write (see its package documentation). |
 | `bindings/gossipsub` | §4, the gossipsub binding | Runs the node inside go-libp2p-pubsub's gossipsub router. Chunks travel as gossipsub messages, and holdings, offers and asks as message ids in gossipsub's control fields. Experimental, and it needs a fork of go-libp2p-pubsub (below). |
 
 Pick the binding by what your program runs already. The stream binding needs only a libp2p host. The Waggle binding
@@ -56,9 +56,9 @@ go get github.com/cskiraly/seacast-go/bindings/waggle
 ### The gossipsub binding needs a `replace`
 
 The gossipsub binding runs the node through router hooks (`RouterHooks`) that no go-libp2p-pubsub release has yet.
-A fork adds them to upstream v0.19.0. Go applies a `replace` directive only in the main module, the one whose go.mod
-you build from (or, in a workspace, the workspace's modules and its go.work), so the binding's own `replace` does not
-reach your build. Add the same line to your go.mod (or your go.work) first:
+A fork adds them to upstream v0.19.0. Go ignores the `replace` directives of the modules your build requires, so the
+binding's own `replace` does not reach your build. Add the same line to your go.mod, or to your go.work if you build in
+a workspace, first:
 
 ```
 replace github.com/libp2p/go-libp2p-pubsub => github.com/cskiraly/go-libp2p-pubsub v0.17.1-0.20261130221020-de8231cf19c3
@@ -80,14 +80,13 @@ The root package `seacast` holds the node. It does no I/O and names no transport
 - **`Node`** (`NewNode`) holds the protocol's state for one node and applies its rules. The binding calls it from one
   goroutine, with what happened and when. Links come and go (`LinkUp`, `AttachQueue`, `LinkDown`), frames arrive
   (`Frame`, or `Begin` for a binding that hands over a frame's parts one by one), and the application publishes
-  (`Publish`). A host that validates chunks in a pipeline of its own, with its own seen cache, takes each chunk
-  through the node's checks around that pipeline (`Admit`, then `Validated`, `PreDeliver` and `Delivered`). The node
-  keeps its timers itself: the binding calls `Tick` at `Deadline`.
-- **`Writer`** (`NewWriter`) is the node's outgoing side. It keeps one queue per link, filters at the write (with
-  `WriterConfig.Cancel`, a chunk the peer has come to hold is not sent; a settled probe is not written), shares the
-  room the writes take, and reports each write's outcome, which the binding hands back to the node (`Written`). The
-  binding takes batches from it (`Poll`, or `Dispatch` on a writer goroutine of its own, then `Finalize` and
-  `Done`).
+  (`Publish`). For a host that validates chunks in a pipeline of its own, with its own seen cache, the node has a
+  call for each of that pipeline's steps (`Admit`, `Duplicate`, `Validated`, `PreDeliver`, `Delivered`; each one's
+  documentation says when it applies). The node keeps its timers itself: the binding calls `Tick` at `Deadline`.
+- **`Writer`** (`NewWriter`) is the node's outgoing side. It keeps one queue per link, filters what it takes from a
+  queue (`WriterConfig` and the `Writer` methods' documentation say what it drops), shares the room the writes take,
+  and reports each write's outcome, which the binding hands back to the node (`Written`). The binding takes batches
+  from it and tells it of their writes (`Poll` or `Dispatch`, `Finalize`, `Done`; see each method).
 - **`Host`** is the binding's side: where the node's events go (`Event`), and a chunk's id (`ChunkID`). A host may
   also provide its own seen cache, chunk store and random draws, which replace the node's defaults. With a
   `Validator` it runs level 1 off the node's goroutine (the verdicts come back through `Verified`), and with a
@@ -96,8 +95,8 @@ The root package `seacast` holds the node. It does no I/O and names no transport
 
 The application gives the node its object types (a `Registry` of `ObjectType`s: each type's counts, how its chunks
 are checked and, with a `Decoder`, how its groups decode) and, to publish, a group's chunks in order
-(`PublishInput`). Cutting an object into chunks and committing to them is the application's; the node carries the
-chunks and has their type check them.
+(`PublishInput`). Cutting an object into chunks and committing to them is the application's: `Publish` holds the
+chunks it is given, in index order, and sends them on, and the type checks the chunks the node receives from peers.
 
 Two more packages sit beside it. Package `wire` holds the messages, their ids and their byte encoding
 (`seacast-bindings.md` §1), with the libp2p stream binding's frame (§2.2); `seacast` names the messages through

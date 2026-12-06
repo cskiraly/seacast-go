@@ -37,7 +37,8 @@ type QueueRef struct {
 	generation uint64
 }
 
-// Lane is an entry's priority: the urgent lane is written before the normal one (seacast.md §4.11).
+// Lane is an entry's priority (seacast.md §4.11): the writer takes a queue's urgent entries before its
+// normal ones.
 type Lane uint8
 
 const (

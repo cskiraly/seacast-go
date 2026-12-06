@@ -40,7 +40,8 @@ const (
 // Colour is a relation's colour within its family (§1.3).
 type Colour uint16
 
-// NodeID is the id derived interest is computed from (the ENR's node id).
+// NodeID is a node's id, which derived interest is computed from: an Ethereum node's ENR node id,
+// or an id its binding derives where the application gives none.
 type NodeID [32]byte
 
 // Message is one of the seven messages below, as a value, and no other. A pointer to one satisfies
@@ -101,8 +102,9 @@ type Want struct {
 }
 
 // Chunk is one chunk of a group (ChunkMsg). Context is what the object type adds that §2's
-// ChunkMsg leaves to it: for the payload, its slot and beacon block root; the encoding carries it,
-// and only the object type reads what it means. Ref is the binding's handle on the chunk as it
+// ChunkMsg leaves to it: for the payload, its slot and beacon block root, which the payload's
+// encoding carries; the cells' encoding (columns and rows) carries none. Only the object type reads
+// what it means. Ref is the binding's handle on the chunk as it
 // arrived (the gossipsub binding's message, so that forwarding sends the same bytes under the same
 // id), valid while its group lives; nil for a chunk the node rebuilt.
 //

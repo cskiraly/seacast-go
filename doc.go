@@ -10,15 +10,15 @@
 // goroutine: the binding calls it from one goroutine, with each event and the time it happened.
 // Links come and go ([Node.LinkUp], [Node.AttachQueue], [Node.LinkDown]), frames arrive
 // ([Node.Frame], or [Node.Begin] for a binding that hands over a frame's parts one by one), and
-// the application publishes ([Node.Publish]) a group's chunks, which it cut. A host that validates
-// chunks in a pipeline of its own takes each chunk through the node's checks around it
-// ([Node.Admit], then [Node.Validated], [Node.PreDeliver] and [Node.Delivered]). The node keeps its
-// timers itself: the binding calls [Node.Tick] at [Node.Deadline].
+// the application publishes ([Node.Publish]) a group's chunks, which it cut. For a host that
+// validates chunks in a pipeline of its own, the node has a call for each of that pipeline's steps
+// ([Node.Admit], [Node.Duplicate], [Node.Validated], [Node.PreDeliver], [Node.Delivered]). The
+// node keeps its timers itself: the binding calls [Node.Tick] at [Node.Deadline].
 //
-// A [Writer] is the node's outgoing side. It keeps one queue per link, filters at the write (see
-// [WriterConfig]), and shares the room that the writes take. The binding takes batches from it
-// ([Writer.Poll], or [Writer.Dispatch] on a writer goroutine of its own, then [Writer.Finalize]
-// and [Writer.Done]), and hands each write's report back to the node ([Node.Written]).
+// A [Writer] is the node's outgoing side. It keeps one queue per link, filters what it takes from a
+// queue (see [WriterConfig]), and shares the room that the writes take. The binding takes batches
+// from it and tells it of their writes ([Writer.Poll] or [Writer.Dispatch], [Writer.Finalize],
+// [Writer.Done]), and hands each write's report back to the node ([Node.Written]).
 //
 // A [Host] is the binding's side of the node: where the node's events go, and a chunk's id. A host
 // may also implement optional interfaces, which [NewNode] looks for once: among them its own seen

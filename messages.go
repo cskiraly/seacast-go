@@ -24,7 +24,7 @@ type (
 	Have = wire.Have
 	// Want is a WANT: "send me these", to this peer only (wire.Want).
 	Want = wire.Want
-	// Chunk is a CHUNK: one chunk of a group (wire.Chunk). A node keeps a chunk's slices without
+	// Chunk is a CHUNK: one chunk of a group (wire.Chunk). A node may keep a chunk's slices without
 	// copying them, so the caller doesn't change them after handing the chunk over.
 	Chunk = wire.Chunk
 	// Evidence is reserved: no object type defines one in this version (wire.Evidence).
@@ -52,7 +52,7 @@ type (
 	Direction = wire.Direction
 	// Colour is a relation's colour within its family (wire.Colour).
 	Colour = wire.Colour
-	// NodeID is the id derived interest is computed from, the ENR's node id (wire.NodeID).
+	// NodeID is a node's id, which derived interest is computed from (wire.NodeID).
 	NodeID = wire.NodeID
 	// PeerID is the binding's peer id, as the binding prints it (wire.PeerID).
 	PeerID = wire.PeerID
