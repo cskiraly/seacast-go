@@ -12,8 +12,8 @@ const (
 	PopCancelled
 	// PopProjected chunks are dropped because the peer reaches its threshold without them [c12].
 	PopProjected
-	// PopSentOnce chunks are dropped because the writer wrote them to the peer before
-	// (WriterConfig.SendOnce).
+	// PopSentOnce chunks are dropped because the writer kept them for the peer at an earlier pop,
+	// whose write did not fail (WriterConfig.SendOnce).
 	PopSentOnce
 )
 

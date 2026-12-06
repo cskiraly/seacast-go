@@ -482,13 +482,15 @@ func TestWriterSendOnceProjected(t *testing.T) {
 }
 
 // TestWriterSendOnceFailed: with SendOnce, a chunk whose write failed, or was aborted, was not sent,
-// so its next copy to the peer is written; one written is not.
+// so its next copy to the peer is written; one written is not, even when the binding then reports no
+// chunk of the batch unwritten (Unwritten with none named).
 func TestWriterSendOnceFailed(t *testing.T) {
 	const g = GroupID("g")
 	for _, c := range []struct {
-		outcome WriteOutcome
-		want    string
-	}{{WriteFailed, "g/1:answer"}, {WriteAborted, "g/1:answer"}, {WriteOK, ""}} {
+		outcome   WriteOutcome
+		unwritten bool
+		want      string
+	}{{WriteFailed, false, "g/1:answer"}, {WriteAborted, false, "g/1:answer"}, {WriteOK, false, ""}, {WriteOK, true, ""}} {
 		r := newWriterRig(t, wideRoom, WriterConfig{SendOnce: true})
 		e, q := r.end(1, NewQueue(4, nil))
 		r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 1)}})
@@ -498,13 +500,16 @@ func TestWriterSendOnceFailed(t *testing.T) {
 		}
 		b, _ = r.w.Finalize(q, b)
 		r.w.Done(q, b, c.outcome, r.now)
+		if c.unwritten {
+			r.w.Unwritten(q, b, nil, r.now)
+		}
 		r.w.Enqueue(e, Entry{ID: 2, Items: []EntryItem{answer(2, g, 1)}})
 		got := ""
 		if b, ok := r.poll(q); ok {
 			got = describe(b.Entry)
 		}
 		if got != c.want {
-			t.Errorf("outcome %d, then the peer's ask: written %q, want %q", c.outcome, got, c.want)
+			t.Errorf("outcome %d (Unwritten of none %v), then the peer's ask: written %q, want %q", c.outcome, c.unwritten, got, c.want)
 		}
 	}
 }

@@ -74,8 +74,11 @@ type AskLoss interface {
 // sent to the end, and a later copy of it, an answer to the peer's probe among them, is dropped at
 // its pop (EIP-8529's "MUST NOT send a peer a chunk it sent the peer before"; seacast-rs's
 // send_once). A chunk the binding then leaves unwritten (Unwritten), or whose write fails or is
-// aborted (Done), is no longer recorded. Counted, when set, hears each of the writer's counters
-// (Unpushed, OfferOwed, AnswerOwed, OwedSent, ExpiredDiscard, Cancelled, SentOnce) once per count;
+// aborted (Done), is no longer recorded. The record is the end's: a new link to the peer starts with
+// none, and EIP-8529's rule holds per link, not across them. It is kept on the normal lane, where
+// the node sends every chunk; an entry enqueued on the urgent lane is not filtered. Counted, when
+// set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed, OwedSent,
+// ExpiredDiscard, Cancelled, SentOnce) once per count;
 // it is called on any goroutine, under the writer's locks, and must only count. PopStamp, when set,
 // is called at each pop under the writer's lock, and the batch's report carries its value
 // (Report.PopStamp): a host that numbers its asks on the same counter before it queues them tells an
@@ -1878,7 +1881,7 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 				we.exempt.clear(c.Group, c.Index) // spent by the answer written, once
 			}
 			if w.cfg.SendOnce && we.sentTo.has(c.Group, c.Index) {
-				w.count(nrSentOnce, 1) // written to the peer before: the peer has it or is getting it
+				w.count(nrSentOnce, 1) // kept for the peer at an earlier pop: it has it or is getting it
 				w.notePopped(we, it, PopSentOnce)
 				drop(k)
 				continue
@@ -2096,9 +2099,9 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 // flight per peer and chunk, so a copy that followed another of the chunk still in flight to the
 // peer ends that one's. A room that keeps its own copy of the peer's holdings forgets the chunks'
 // groups, since the peer was never sent these copies. With SendOnce, the chunks are no longer
-// recorded as sent to the peer, so a later copy may be written.
+// recorded as sent to the peer, so a later copy may be written. No chunk named, none is cleared.
 func (w *Writer) Unwritten(q QueueRef, b Batch, chunks []Projection, at time.Time) {
-	if w.cfg.SendOnce {
+	if w.cfg.SendOnce && len(chunks) > 0 {
 		w.unsent(q, b, chunks)
 	}
 	var out []Flight
