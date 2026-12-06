@@ -517,8 +517,9 @@ func TestNewRefuses(t *testing.T) {
 	// every link as joined on them (seacast.Config.LoneType), and Driver.Node.LoneType may name them.
 	// The aggregates alone without a Registry, with one that doesn't run them (none yet, unlike the
 	// payload's) or runs another type too, unattached or attached to nil, or with a LoneType of another
-	// type; a cell type alone, its cells filling the other's groups; both types; and the payload with
-	// a LoneType are refused. A Registry without the payload, which registers it later, still runs it.
+	// type; a cell type alone whose type projects, its cells filling the other's groups; both types;
+	// and the payload with a LoneType are refused. A cell type alone whose type doesn't project runs.
+	// A Registry without the payload, which registers it later, still runs it.
 	push := seacasttest.NodeConfig()
 	push.Relations = false
 	pushLone := push
@@ -542,6 +543,14 @@ func TestNewRefuses(t *testing.T) {
 					err == nil && waggle.Gated(b))
 			}
 		}
+		for _, cell := range []seacast.TypeID{seacast.TypeColumn, seacast.TypeRow} {
+			b, err = waggle.New(nil, nil, waggle.Config{Types: []seacast.TypeID{cell}, Split: split,
+				Driver: driver.Config{Node: push, Registry: loneCell{cell, false}}})
+			if err != nil || waggle.Gated(b) {
+				t.Errorf("cell type %d alone, not projecting, without relations, Split %d: %v, gated %v", cell, split, err,
+					err == nil && waggle.Gated(b))
+			}
+		}
 		for name, c := range map[string]waggle.Config{
 			"the aggregates alone, without a Registry":             {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push}},
 			"the aggregates alone, with a Registry of the payload": {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push, Registry: reg}},
@@ -549,12 +558,12 @@ func TestNewRefuses(t *testing.T) {
 			"the aggregates alone, with a Registry of both":        {Types: aggs, Attached: tag(), Driver: driver.Config{Node: push, Registry: bothTypes{}}},
 			"the aggregates alone, LoneType 5":                     {Types: aggs, Attached: tag(), Driver: driver.Config{Node: pushOther, Registry: aggregatesOnly{}}},
 			// The aggregates have no chunk kind of package wire's: they go only attached.
-			"the aggregates alone, unattached":        {Types: aggs, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
-			"the aggregates alone, attached to nil":   {Types: aggs, Attached: map[seacast.TypeID]waggle.Attached{typeAggregate: nil}, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
-			"the column alone, with a Registry of it": {Types: []seacast.TypeID{seacast.TypeColumn}, Driver: driver.Config{Node: push, Registry: columnOnly{}}},
-			"the rows alone, with a Registry of them": {Types: []seacast.TypeID{seacast.TypeRow}, Driver: driver.Config{Node: push, Registry: typeSet{seacast.TypeRow}}},
-			"the payload, LoneType 3":                 {Driver: driver.Config{Node: pushLone, Registry: reg}},
-			"both":                                    {Types: both, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
+			"the aggregates alone, unattached":      {Types: aggs, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
+			"the aggregates alone, attached to nil": {Types: aggs, Attached: map[seacast.TypeID]waggle.Attached{typeAggregate: nil}, Driver: driver.Config{Node: push, Registry: aggregatesOnly{}}},
+			"the column alone, projecting":          {Types: []seacast.TypeID{seacast.TypeColumn}, Driver: driver.Config{Node: push, Registry: loneCell{seacast.TypeColumn, true}}},
+			"the rows alone, projecting":            {Types: []seacast.TypeID{seacast.TypeRow}, Driver: driver.Config{Node: push, Registry: loneCell{seacast.TypeRow, true}}},
+			"the payload, LoneType 3":               {Driver: driver.Config{Node: pushLone, Registry: reg}},
+			"both":                                  {Types: both, Driver: driver.Config{Node: push, Registry: twoTypes{}}},
 		} {
 			c.Split = split
 			if _, err := waggle.New(nil, nil, c); !errors.Is(err, waggle.ErrTypes) {
@@ -651,6 +660,56 @@ type columnOnly struct{}
 
 func (columnOnly) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 	return seacasttest.PayloadType{N: chunks}, t == seacast.TypeColumn
+}
+
+// loneCell runs one cell type, of custCells cells a group, whose type projects when projects is set.
+type loneCell struct {
+	t        seacast.TypeID
+	projects bool
+}
+
+func (r loneCell) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	pt := seacasttest.PayloadType{N: custCells}
+	if r.projects {
+		return projectingCell{pt}, t == r.t
+	}
+	return pt, t == r.t
+}
+
+// projectingCell is a cell type that projects (R4): the cell at index i of column c fills column c
+// at i and row i at c, whichever of the two is its own group.
+type projectingCell struct{ seacasttest.PayloadType }
+
+func (projectingCell) Project(c seacast.Chunk) []seacast.Projection {
+	k, own, i := c.Group.Key(), c.Group.Index(), c.Index
+	col := seacast.Projection{Group: seacast.NewGroupID(seacast.TypeColumn, k, uint16(i)), Index: uint32(own)}
+	row := seacast.Projection{Group: seacast.NewGroupID(seacast.TypeRow, k, uint16(i)), Index: uint32(own)}
+	if c.Group.Type() == seacast.TypeColumn {
+		return []seacast.Projection{{Group: c.Group, Index: i}, row}
+	}
+	return []seacast.Projection{col, {Group: c.Group, Index: i}}
+}
+
+// TestBindingLoneColumn runs the column alone on nodes without relations, on a line of three libp2p
+// hosts over Waggle, with a column type that doesn't project: a column published at one end reaches
+// the other, each node completes it once, with no fault, and every link stays up. (New refuses a
+// column type that projects: its cells fill rows, which such a node has no topic for.)
+func TestBindingLoneColumn(t *testing.T) {
+	nt := newNetWith(t, 3, func(i int, cfg *waggle.Config) {
+		cfg.Types = []seacast.TypeID{seacast.TypeColumn}
+		cfg.Driver.Node.Relations = false
+		cfg.Driver.Registry = loneCell{seacast.TypeColumn, false}
+	})
+	nt.connect(0, 1)
+	nt.connect(1, 2)
+	nt.settle(1, 2, 1)
+	cs := colGroup(0)
+	if res, err := nt.bs[0].Driver().Publish(context.Background(), seacast.PublishInput{Shards: cs}); err != nil || res.Refused {
+		t.Fatalf("publish the column: %+v, %v", res, err)
+	}
+	nt.await(cs[0].Group, 10*time.Second)
+	nt.noFaults()
+	nt.linked("after", 1, 2, 1)
 }
 
 // TestEncodeOwnsObjectID changes one encoded JOIN's objectID, and the next JOIN's is still 0x00.

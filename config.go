@@ -29,8 +29,8 @@ type Config struct {
 	JoinPush bool
 	// LoneType is the type of a node that runs one type other than the payload, without relations and
 	// without a host mesh: every link counts as joined to it (§4.1's joined), as it would to the
-	// payload, so its offers are asked for and the heartbeat's gossip may take every link (duty and
-	// sample permitting). Zero: the payload, as before. NewNode panics on another type with Relations
+	// payload, so with AskOnOffer its offers are asked for, and the heartbeat's gossip may take every
+	// link (duty and sample permitting). Zero: the payload, as before. NewNode panics on another type with Relations
 	// or on a host mesh.
 	LoneType TypeID
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.

@@ -403,6 +403,42 @@ func TestNodeLoneTypeAsks(t *testing.T) {
 	}
 }
 
+// TestNodeLoneTypeGossips: a source without relations and without a duty publishes a group of its
+// lone type, the payload or the aggregates, before any link. A peer that links before the heartbeat
+// is offered the group by the heartbeat's gossip, the aggregates as the payload.
+func TestNodeLoneTypeGossips(t *testing.T) {
+	const aggregates TypeID = 3
+	for _, c := range []struct {
+		lone, typ TypeID
+		want      string
+	}{
+		{TypePayload, TypePayload, "offer:g[0 1 2 3 4 5 6 7]"},
+		{aggregates, aggregates, "offer:g[0 1 2 3 4 5 6 7]"},
+	} {
+		cfg := Config{LoneType: c.lone, Duty: DutyNone, Gossip: true, DLazy: 1, GossipFactor: 0.25, GossipWindows: 3,
+			Heartbeat: time.Second}
+		r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { return loneHost{r} }, nil)
+		if c.typ != TypePayload {
+			r.types = []TypeID{c.typ}
+			r.n.types = []TypeID{c.typ}
+		}
+		g := NewGroupID(c.typ, [32]byte{3}, 0)
+		names := map[GroupID]string{g: "g"}
+		var shards []Chunk
+		for i := range uint32(r.count) { // lint:ignore uintcast -- the rig's count of indices.
+			shards = append(shards, rigChunk(g, i))
+		}
+		r.n.Publish(r.now, PublishInput{Shards: shards})
+		r.refs["B"] = r.n.AttachQueue(r.now, r.n.LinkUp(r.now, "B", ConnUnknown, nil).End(), NewQueue(64, nil))
+		before := strings.Join(r.drain("B", names), " | ")
+		r.advance(time.Second)
+		if got := strings.Join(r.drain("B", names), " | "); before != "" || got != c.want {
+			t.Errorf("LoneType %d, a group of type %d: written to B %q on linking and %q at the heartbeat, want %q then %q",
+				c.lone, c.typ, before, got, "", c.want)
+		}
+	}
+}
+
 // loneHost is the rig's host, naming a chunk by its group and index.
 type loneHost struct{ *nodeRig }
 

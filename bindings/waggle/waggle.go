@@ -103,8 +103,8 @@ const MinWriteTimeout = 11 * time.Second
 type Config struct {
 	// Driver is the node's settings.
 	Driver driver.Config
-	// Types is the object types the node runs: the payload alone; one other type, not a cell type, on
-	// a node without relations, whose Driver.Registry runs exactly it (the node takes every link as
+	// Types is the object types the node runs: the payload alone; one other type, not a cell type
+	// whose type projects, on a node without relations, whose Driver.Registry runs exactly it (the node takes every link as
 	// joined on it, seacast.Config.LoneType, which New sets); or several types on a node with
 	// relations, no control topic (Split) and a Driver.Registry that runs exactly them when New is
 	// called. A type other than the payload, the columns and the rows must be in Attached. Nil: the
@@ -232,12 +232,23 @@ func (o typesOf) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
 }
 
 // ErrTypes is a Config whose types the binding can't run: none; one other than the payload that is a
-// cell type, or on a node with relations or without a Registry; several on a node without relations
-// or without a Registry; a type twice; one without a chunk kind of package wire's that isn't attached
-// (or is attached to nil); an attached type not among them; a Driver.Node.LoneType that isn't Types'
+// cell type whose type projects, or on a node with relations or without a Registry; several on a node
+// without relations or without a Registry; a type twice; one without a chunk kind of package wire's
+// that isn't attached (or is attached to nil); an attached type not among them; a Driver.Node.LoneType that isn't Types'
 // one type; or a Registry that runs a type outside them (or, with several or one other than the
 // payload, lacks one of them).
 var ErrTypes = errors.New("waggle: inconsistent types")
+
+// cellProjects says whether t is a cell type whose type in r projects (seacast.Projector): its cells
+// may then fill groups of the other cell type.
+func cellProjects(r seacast.Registry, t seacast.TypeID) bool {
+	if t != seacast.TypeColumn && t != seacast.TypeRow {
+		return false
+	}
+	ot, ok := r.Type(t)
+	_, projects := ot.(seacast.Projector)
+	return ok && projects
+}
 
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
 // for a Config whose Types, Attached and driver Registry disagree.
@@ -254,7 +265,8 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	// relations: it then sends a JOIN per type and counts a link joined per type, which a node without
 	// relations doesn't; or, without relations, one type other than the payload, the columns and the
 	// rows, which it takes every link as joined on (seacast.Config.LoneType) and its Registry must
-	// run. A cell fills a column and a row, so neither cell type runs without the other's topic. The
+	// run. A cell of a type that projects (seacast.Projector) may fill the other cell type's groups,
+	// so such a type doesn't run without the other's topic; a cell type that doesn't project does. The
 	// gate of a control topic, with relations, waits for one JOIN per peer, so it takes the payload
 	// alone; without relations there is no gate, and a lone type may have a control topic as the
 	// payload may.
@@ -263,12 +275,12 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	switch {
 	case len(cfg.Types) == 0:
 		return nil, fmt.Errorf("%w: no type", ErrTypes)
-	case lone && (cfg.Types[0] == seacast.TypeColumn || cfg.Types[0] == seacast.TypeRow):
-		return nil, fmt.Errorf("%w: cell type %d alone", ErrTypes, cfg.Types[0])
 	case lone && cfg.Driver.Node.Relations:
 		return nil, fmt.Errorf("%w: type %d alone with relations", ErrTypes, cfg.Types[0])
 	case lone && cfg.Driver.Registry == nil:
 		return nil, fmt.Errorf("%w: type %d alone without a Registry", ErrTypes, cfg.Types[0])
+	case lone && cellProjects(cfg.Driver.Registry, cfg.Types[0]):
+		return nil, fmt.Errorf("%w: cell type %d alone, projecting", ErrTypes, cfg.Types[0])
 	case cfg.Driver.Node.LoneType != seacast.TypePayload && (!lone || cfg.Driver.Node.LoneType != cfg.Types[0]):
 		return nil, fmt.Errorf("%w: Driver.Node.LoneType %d, which Types doesn't run alone", ErrTypes, cfg.Driver.Node.LoneType)
 	case several && !cfg.Driver.Node.Relations:
