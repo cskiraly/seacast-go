@@ -131,7 +131,8 @@ func (m *Mux) add(d *Driver, running bool) error {
 // Remove stops the mux's dispatch to d, from any goroutine but the router's loop: d's links go
 // down, as at each peer's PeerDown, and d hears nothing more from the router. Its topics stay
 // claimed by the mux. A decode d's node started before is dropped when its result comes back.
-// Once the router runs, d can't be added again: Add would attach it a second time, which panics.
+// A d that has been attached to the router can't be added again: Add would attach it a second
+// time, which panics.
 func (m *Mux) Remove(ctx context.Context, d *Driver) error {
 	select {
 	case <-m.attached:
