@@ -114,8 +114,10 @@ const (
 // ErrStopped is a call made after the driver stopped.
 var ErrStopped = errors.New("driver: stopped")
 
-// Driver runs one node. Its methods are safe for concurrent use; each runs on the node's goroutine,
-// which Run keeps, and waits for it.
+// Driver runs one node. Do, LinkUp, LinkDown, Receive and Publish are safe for concurrent use: each
+// runs its work on the node's goroutine, which Run keeps, and waits for it. Called before Run
+// starts, they wait until it does (Do and Publish only until their context ends); once Run has
+// stopped, they return ErrStopped. NodeIDs and OnWritten are called before Run.
 type Driver[P cmp.Ordered] struct {
 	cfg   Config
 	node  *seacast.Node[P]
