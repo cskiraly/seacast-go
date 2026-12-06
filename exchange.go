@@ -32,6 +32,7 @@ func (l Link) End() End { return l.end }
 
 // QueueRef names one queue attached to an end: each attachment has its own.
 type QueueRef struct {
+	// End is the end the queue is attached to.
 	End        End
 	generation uint64
 }
@@ -40,6 +41,8 @@ type QueueRef struct {
 type Lane uint8
 
 const (
+	// LaneNormal is the lane of most entries.
 	LaneNormal Lane = iota
+	// LaneUrgent is written before LaneNormal.
 	LaneUrgent
 )

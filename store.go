@@ -1,9 +1,8 @@
 package seacast
 
-// CellStore is what the core asks of an object type's store, over chunks: filled at ACCEPT and
-// with the node's own chunks, asked when the binding's cache has let a chunk go (§4.7). The
-// gossipsub binding's store holds pubsub messages and stays beside this one until the core's
-// state moves, which brings the conversion.
+// CellStore is a store of chunks by group and index, filled at ACCEPT and with the node's own
+// chunks, and asked when a binding's cache has let a chunk go (§4.7). The node doesn't use it: a
+// host replaces the node's own store with a ChunkStore.
 type CellStore interface {
 	// Put keeps a chunk under its group and index: an accepted one, or the node's own.
 	Put(c Chunk)

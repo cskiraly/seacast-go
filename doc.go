@@ -1,14 +1,43 @@
-// Package seacast is SEACAST's binding-neutral core (seacast.md): its messages, its object
-// types' parameters, and the node that runs its rules. A binding (seacast-bindings.md) carries
-// the messages on a wire and calls the core; the core never names a binding's types. The
-// gossipsub binding lives in the package that imports this one (go-libp2p-pubsub's
-// seacast_*.go), so this package imports nothing of it.
+// Package seacast is the core of SEACAST (Segmented, Encoded, Availability-sampled broadCAST), a
+// protocol that gets Ethereum's objects to many nodes fast. It follows the specification's
+// seacast.md: it holds the protocol's messages, its object types' parameters, and a node that runs
+// its rules. It names no transport. A binding (seacast-bindings.md) carries the messages on a wire
+// and calls the core; the core never names a binding's types.
 //
-// The messages and their encoding are package wire's, which this package names through aliases. Package
-// driver runs a node for the bindings that carry the encoding, and the libp2p stream binding and the
-// Waggle binding are modules of their own (bindings/stream, bindings/waggle). In this package,
-// sampling.go holds what only sampling needs, and payload.go what the node runs for the payload
-// alone; the rest serves both.
+// # The node
+//
+// A [Node] holds one node's protocol state and applies its rules. It does no I/O and starts no
+// goroutine: the binding calls it from one goroutine, with each event and the time it happened.
+// Links come and go ([Node.LinkUp], [Node.AttachQueue], [Node.LinkDown]), frames arrive
+// ([Node.Frame], or [Node.Begin] for a binding that hands over a frame's parts one by one), the
+// application publishes ([Node.Publish]), and the host's own validation reports back
+// ([Node.Admit], [Node.Validated], [Node.Delivered]). The node keeps its timers itself: the
+// binding calls [Node.Tick] at [Node.Deadline].
+//
+// A [Writer] is the node's outgoing side. It keeps one queue per link, applies the protocol's
+// filter at the write, and shares the room that the writes take. The binding's writer goroutines
+// take batches from it ([Writer.Poll] or [Writer.Dispatch], then [Writer.Finalize] and
+// [Writer.Done]), and the binding hands each write's report back to the node ([Node.Written]).
+//
+// A [Host] is the binding's side of the node: where the node's events go, and a chunk's id. A host
+// may also implement optional interfaces, which [NewNode] looks for once: among them its own seen
+// cache ([SeenCache]), chunk store ([ChunkStore]) and random draws ([Draws]), which replace the
+// node's defaults, and a [Validator] and a [DecodeWorker], which run a chunk's check and a group's
+// decode off the node's goroutine. A [Registry] gives the node each object type it runs
+// ([ObjectType]).
+//
+// # Packages and bindings
+//
+// The messages and their encoding are package wire's, which this package names through aliases: a
+// [Chunk] is a wire.Chunk. Package driver runs a node and its writer on goroutines for a binding
+// whose frames carry SEACAST's messages, as the libp2p stream binding and the Waggle binding do.
+// The three bindings are modules of their own (bindings/stream, bindings/waggle and
+// bindings/gossipsub), so that their libp2p requirements reach only the programs that import one.
+// The gossipsub binding runs the node inside go-libp2p-pubsub's router, through router hooks that
+// only a fork of go-libp2p-pubsub has so far; its package documentation says how to build with it.
+//
+// In this package, sampling.go holds what only sampling needs, and payload.go what the node runs
+// for the payload alone; the rest serves both.
 //
 // # Rule functions (experimental)
 //

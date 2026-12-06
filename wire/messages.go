@@ -105,6 +105,10 @@ type Want struct {
 // reads it. Ref is the binding's handle on the chunk as it arrived (the gossipsub binding's
 // message, so that forwarding sends the same bytes under the same id), valid while its group
 // lives; nil for a chunk the node rebuilt.
+//
+// A node given a chunk, in a frame or a publication, keeps its slices without copying them for as
+// long as it holds the chunk, and writes them to its peers from there: the caller doesn't change
+// their bytes after handing the chunk over.
 type Chunk struct {
 	Group               GroupID
 	Index               uint32

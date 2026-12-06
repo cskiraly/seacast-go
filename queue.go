@@ -7,11 +7,15 @@ import "sync"
 // peer lock): no method takes the lock again.
 type Queue interface {
 	sync.Locker
+	// Len is the number of entries on lane.
 	Len(lane Lane) int
+	// At is the entry at position i of lane, the entries kept in the order they were pushed.
 	At(lane Lane, i int) Entry
 	// Push stores one physical entry on its lane, or refuses it.
 	Push(e Entry) PushResult
+	// Remove takes the entry at position i of lane out of the queue and returns it.
 	Remove(lane Lane, i int) Entry
+	// Replace puts e in place of the entry at position i of lane.
 	Replace(lane Lane, i int, e Entry)
 	// WireSize is the bytes e takes on the wire to end, with the header a write to end would carry.
 	WireSize(end End, e Entry) int

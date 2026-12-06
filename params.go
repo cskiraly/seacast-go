@@ -2,11 +2,10 @@ package seacast
 
 import "time"
 
-// TypeParams is an object type's parameters (seacast.md §6.3). The fork runs the
-// payload's values of the others (§6.1): EAGER, its rebuilt chunks to the push relation
-// (REPAIR_TO), and the heartbeat's gossip beyond the relations (ANNOUNCE_EXTRA SAMPLE). A group is
-// named here by the binding's root string, as the gossipsub binding's callers name it, until they
-// name it by GroupID.
+// TypeParams is a set of an object type's parameters (seacast.md §6.3) that a binding may keep for
+// its types. The node and the writer don't read it: they take these values from Config,
+// WriterConfig and the types' interfaces. A group is named here by the binding's root string, not
+// by GroupID.
 type TypeParams struct {
 	// RNode is the per-chunk push budget of a forwarding node for this type (v0.3's R_NODE; the
 	// fast class's larger value is the node's own instance's).

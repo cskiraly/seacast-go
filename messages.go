@@ -12,6 +12,8 @@ type (
 	// Frame is one frame's messages, in order (§4's on_frame).
 	Frame = wire.Frame
 
+	// Join is a JOIN message. Join, Graft, Prune, Have, Want, Chunk and Evidence are the messages of
+	// seacast.md §2, each documented in package wire.
 	Join     = wire.Join
 	Graft    = wire.Graft
 	Prune    = wire.Prune
@@ -20,6 +22,8 @@ type (
 	Chunk    = wire.Chunk
 	Evidence = wire.Evidence
 
+	// GroupID to PeerID are the protocol's ids and the types of the messages' fields, each
+	// documented in package wire.
 	GroupID    = wire.GroupID
 	GroupIndex = wire.GroupIndex
 	TypeID     = wire.TypeID
@@ -34,17 +38,23 @@ type (
 )
 
 const (
+	// TypePayload, TypeColumn and TypeRow are the object types 0, 1 and 2: the payload, the
+	// columns and the rows (wire.TypeID).
 	TypePayload = wire.TypePayload
 	TypeColumn  = wire.TypeColumn
 	TypeRow     = wire.TypeRow
 
+	// InterestAll, InterestDerived and InterestDeclared are a JOIN's interest kinds (wire.Interest).
 	InterestAll      = wire.InterestAll
 	InterestDerived  = wire.InterestDerived
 	InterestDeclared = wire.InterestDeclared
 
+	// DutyNone and DutyForward are a JOIN's duties (wire.Duty).
 	DutyNone    = wire.DutyNone
 	DutyForward = wire.DutyForward
 
+	// DirectionOut, DirectionIn and DirectionBoth are a GRAFT's or a PRUNE's directions
+	// (wire.Direction).
 	DirectionOut  = wire.DirectionOut
 	DirectionIn   = wire.DirectionIn
 	DirectionBoth = wire.DirectionBoth

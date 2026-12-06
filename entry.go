@@ -34,7 +34,7 @@ const (
 	MarkRepair
 	// MarkReplay: an owed answer the writer replayed into the queue. It takes no place from a later
 	// push: a queue admits it only below its capacity in all, and counts the other entries without
-	// it (rpc_queue's fullLocked).
+	// it.
 	MarkReplay
 	// MarkData: a binding's own item that is data, as a stock publish: the room's wait counts it as
 	// it counts a chunk, and its pop takes no slot.
@@ -45,7 +45,9 @@ const (
 type AskPurpose uint8
 
 const (
+	// AskOnOffer: an ask of a chunk a peer offered.
 	AskOnOffer AskPurpose = iota + 1
+	// AskWant: an ask by the node's own want, with no offer behind it.
 	AskWant
 )
 
@@ -104,10 +106,13 @@ func (it EntryItem) relation() bool {
 
 // Entry is one entry: a logical one as the node hands it to Enqueue, or a physical one in a queue.
 type Entry struct {
+	// ID names the logical entry, and Fragment which of its physical entries this is.
 	ID       EntryID
 	Fragment FragmentID
-	Lane     Lane
-	Items    []EntryItem
+	// Lane is the entry's priority.
+	Lane Lane
+	// Items is what the entry carries, in order.
+	Items []EntryItem
 }
 
 // chunkItem is the index in e.Items of its chunk, or -1.
@@ -171,6 +176,7 @@ const (
 type DropCause uint8
 
 const (
+	// CauseNone: the item was queued.
 	CauseNone DropCause = iota
 	// CauseMissingQueue: the end has no queue attached.
 	CauseMissingQueue
@@ -188,6 +194,7 @@ const (
 type Recovery uint8
 
 const (
+	// RecoverNone: nothing; the item was queued, or no recovery applies to it.
 	RecoverNone Recovery = iota
 	// RecoverOwedAnswer: a live answer, owed and queued again when there is room.
 	RecoverOwedAnswer

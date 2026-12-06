@@ -23,14 +23,20 @@ import (
 type GroupState uint8
 
 const (
+	// Collecting: the group takes chunks until the node's interest in it is satisfied.
 	Collecting GroupState = iota
+	// Complete: the node's interest is satisfied, and no decode runs; a later duty may still
+	// start one.
 	Complete
+	// Decoding: the node waits for a decode of the group.
 	Decoding
+	// Invalid: the group failed to decode (drop_group): the node stops asking for it and serves
+	// none of its chunks.
 	Invalid
 )
 
-// Group is one group's state. E is the binding's own per-group state, made and dropped with the
-// group (the fork keeps a claim's probe there until the claims move into the core).
+// Group is one group's state. E is the machine user's own per-group state, made and dropped with
+// the group; the node keeps none (struct{}).
 type Group[E any] struct {
 	State    GroupState
 	StopPull bool

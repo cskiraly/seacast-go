@@ -49,9 +49,8 @@ func (g GroupID) Key() (key [32]byte) {
 // Index is g's index within its type and key. g must be Valid.
 func (g GroupID) Index() uint16 { return binary.LittleEndian.Uint16([]byte(g[33:])) }
 
-// GroupIndex names one (group, index) pair (seacast.md §1.1's project and cross). Root is the
-// binding's name for the group: the gossipsub binding's 32-byte root, until the core's callers
-// name groups by GroupID.
+// GroupIndex names one (group, index) pair (seacast.md §1.1's project and cross) by a binding's
+// own name for the group, Root. The node names groups by GroupID and doesn't use this type.
 type GroupIndex struct {
 	Root  string
 	Index uint32
