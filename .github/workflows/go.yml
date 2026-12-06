@@ -3,25 +3,48 @@ name: Go
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*', 'bindings/*/v*' ]
   pull_request:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test
+  # Each module on its own: a binding builds against the seacast-go version its go.mod requires,
+  # not against the core in this checkout. Each module is its own build's main module here, so its
+  # own replace lines apply, which in an importer's build they don't (the importer job).
+  released:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            module: .
+          - name: bindings/stream
+            module: bindings/stream
+          - name: bindings/waggle
+            module: bindings/waggle
+          - name: bindings/gossipsub
+            module: bindings/gossipsub
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    env:
+      GOWORK: 'off'
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version-file: 'go.mod'
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
 
       - name: Formatting
         run: test -z "$(gofmt -l .)"
@@ -29,12 +52,91 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Test
-        run: go test -count=1 ./...
+      - name: Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
-      # The bindings are modules of their own, which ./... leaves out.
+      - name: Test
+        run: go test -race -count=1 ./...
+
+  # The bindings against the core in this checkout, through a go.work made here and never
+  # committed: a change to the core that breaks a binding fails before the binding's require moves.
+  workspace:
+    name: bindings with this checkout's core
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+
+      - name: Workspace
+        run: go work init . ./bindings/stream ./bindings/waggle ./bindings/gossipsub
+
       - name: Vet and test the bindings
         run: |
-          for m in bindings/stream bindings/waggle; do
-            (cd "$m" && go vet ./... && go test -count=1 ./...) || exit 1
+          for m in bindings/stream bindings/waggle bindings/gossipsub; do
+            (cd "$m" && go vet ./... && go test -race -count=1 ./...) || exit 1
           done
+
+  # A program built as an importer builds it, in a module of its own outside the checkout: the core
+  # and the bindings, from this checkout, are its dependencies, so the gossipsub binding's own
+  # replace doesn't apply, and the program carries the line the README gives.
+  importer:
+    name: an importer's build
+    runs-on: ubuntu-latest
+    env:
+      GOWORK: 'off'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: '**/go.sum'
+
+      - name: The README's replace line is the gossipsub binding's
+        run: |
+          pattern='replace github.com/libp2p/go-libp2p-pubsub => .*'
+          test "$(grep -cx "$pattern" README.md)" = 1
+          line=$(grep -x "$pattern" README.md)
+          grep -qxF "$line" bindings/gossipsub/go.mod
+          grep -qF "$line" bindings/gossipsub/doc.go
+
+      - name: Build a program that imports every package
+        run: |
+          repo=$PWD
+          mkdir "$RUNNER_TEMP/importer"
+          cd "$RUNNER_TEMP/importer"
+          go mod init example.com/importer
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+              _ "github.com/cskiraly/seacast-go"
+              _ "github.com/cskiraly/seacast-go/bindings/gossipsub"
+              _ "github.com/cskiraly/seacast-go/bindings/stream"
+              _ "github.com/cskiraly/seacast-go/bindings/waggle"
+              _ "github.com/cskiraly/seacast-go/driver"
+              _ "github.com/cskiraly/seacast-go/wire"
+          )
+
+          func main() {}
+          EOF
+          go mod edit \
+            -replace "github.com/cskiraly/seacast-go=$repo" \
+            -replace "github.com/cskiraly/seacast-go/bindings/stream=$repo/bindings/stream" \
+            -replace "github.com/cskiraly/seacast-go/bindings/waggle=$repo/bindings/waggle" \
+            -replace "github.com/cskiraly/seacast-go/bindings/gossipsub=$repo/bindings/gossipsub"
+          grep -x 'replace github.com/libp2p/go-libp2p-pubsub => .*' "$repo/README.md" >> go.mod
+          go mod tidy
+          go build ./...
