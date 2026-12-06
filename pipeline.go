@@ -468,6 +468,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.open, g)
 	delete(n.origin, g)
 	delete(n.met, g)
+	n.forgetPhase(g)
 	n.endValidations(g)
 	n.forgetProbe(g)
 	delete(n.standing, g)

@@ -158,14 +158,14 @@ func TestTraceOtherReasons(t *testing.T) {
 // TestAskWhyNames: every reason has its own name.
 func TestAskWhyNames(t *testing.T) {
 	seen := map[string]bool{}
-	for w := AskWhyOffer; w <= AskWhyProbe; w++ {
+	for w := AskWhyOffer; w <= AskWhyStart; w++ {
 		s := w.String()
 		if s == "unknown" || seen[s] {
 			t.Errorf("AskWhy %d is %q", w, s)
 		}
 		seen[s] = true
 	}
-	if AskWhy(0).String() != "unknown" || (AskWhyProbe+1).String() != "unknown" {
+	if AskWhy(0).String() != "unknown" || (AskWhyStart+1).String() != "unknown" {
 		t.Error("a reason out of range has a name")
 	}
 }

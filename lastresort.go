@@ -15,7 +15,8 @@ import "time"
 type LastResortEnv[P comparable] interface {
 	// Held says whether the node holds chunk i of g.
 	Held(g GroupID, i uint32) bool
-	// StopPull says whether g's pull has stopped (stop_pull, seacast-lite.md §6.2).
+	// StopPull says whether g's pull has stopped (stop_pull, seacast-lite.md §6.2), or not started
+	// yet (the node's, while g's start delay runs: Config.StartDelay).
 	StopPull(g GroupID) bool
 	// Expired says whether g is past its active lifetime.
 	Expired(g GroupID) bool

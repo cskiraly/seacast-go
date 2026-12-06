@@ -138,6 +138,23 @@ type Config struct {
 	// and without that every rank is 0 (ties go to the larger peer, as off). Off: the Draws
 	// authority's rank, or 0 without one (ties go to the larger peer).
 	HashRank bool
+	// PushPhase bounds a relay's pushes of a group in time (seacast-rs's push_phase, EIP-8529's
+	// PUSH_PHASE): a chunk of g is pushed as the node forwards it or rebuilt it only until PushPhase
+	// has run since the first chunk of g the node stored, and from then on it is offered, as with a
+	// push budget of 0, and pushed to none of the host's peers beyond the budget (MeshBeyond) either
+	// (PushPhaseOver). The group's source is not bound by it. Zero: no bound. seacast-rs's phase of
+	// zero, where only the source pushes, is a push budget of 0 for the type (RNodes), not this.
+	PushPhase time.Duration
+	// StartDelay is seacast-rs's start_delay (EIP-8529's REQUEST_DELAY): the node asks for no chunk
+	// of a group before StartDelay has run since it learned of the group (known_at: the first chunk
+	// of it the node stored, or the first offer of it that named an index the node wants and doesn't
+	// hold). An offer that comes earlier goes into the offer table and is not asked (StartDeferred);
+	// nor is anything the retry would ask meanwhile (a gate's ledger, a dropped tie's chunk). When the
+	// delay has run, one timer per group asks what is offered of it and not held (its ledger, the
+	// rarest first with RarestAsks), each index as the retry asks it (RetryOffer, StartEnded), unless
+	// the group expired, its pull stopped or its gate is shut (the gate's opening then asks its
+	// ledger). A claim's probe is not delayed. Zero: none.
+	StartDelay time.Duration
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool
@@ -349,6 +366,7 @@ const (
 	TimerPace       TimerKind = "pace"
 	TimerGroup      TimerKind = "group"
 	TimerProbe      TimerKind = "probe"
+	TimerStart      TimerKind = "start"
 )
 
 // randDraws is the node's draws without a Draws authority.

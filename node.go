@@ -163,6 +163,12 @@ type Node[P cmp.Ordered] struct {
 	gates   map[uint64]gateOpening
 	gateSeq uint64
 	met     map[GroupID]bool
+	// firstChunk is when the node stored its first chunk of each group, kept with Config.PushPhase;
+	// knownAt is when it learned of each group (known_at), and startArmed the groups whose start
+	// timer is armed, kept with Config.StartDelay (phase.go). Each goes with its group's expiry.
+	firstChunk map[GroupID]time.Time
+	knownAt    map[GroupID]time.Time
+	startArmed map[GroupID]bool
 	// now is the time of the event the node is in.
 	now time.Time
 	// hooks are a test's views into the node's work.
@@ -279,16 +285,23 @@ const (
 	nrOneAskFreed
 	nrOfferUnadmitted
 	nrSentOnce
+	nrPushPhaseOver
+	nrStartDeferred
+	nrStartEnded
 	nrRules
 )
 
 // NewNode is a node that knows nothing yet: it runs cfg, notifies host, sends through w and runs
 // the types reg names. It panics on a cfg it can't run: with Relations, a RelationParams.M above 1,
 // since the node's relation pools (the forward's, the source's, the repair's) read colour 0 only;
-// and a LoneType other than the payload with Relations or on a host mesh.
+// a LoneType other than the payload with Relations or on a host mesh; and a negative PushPhase or
+// StartDelay.
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
 	if cfg.Relations && cfg.RelationParams.M > 1 {
 		panic("seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour")
+	}
+	if cfg.PushPhase < 0 || cfg.StartDelay < 0 {
+		panic("seacast: Config.PushPhase or Config.StartDelay is negative")
 	}
 	n := &Node[P]{mine: Holdings{}, peers: PeerHoldings[P]{}, pushed: Pushes[P]{}, served: Served[P]{},
 		origin: map[GroupID]*Origin[P]{}, m: NewMachine[struct{}](), rel: NewRelations[P](), w: w,
