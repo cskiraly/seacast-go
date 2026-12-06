@@ -117,7 +117,9 @@ var ErrStopped = errors.New("driver: stopped")
 // Driver runs one node. Do, LinkUp, LinkDown, Receive and Publish are safe for concurrent use: each
 // runs its work on the node's goroutine, which Run keeps, and waits for it. Called before Run
 // starts, they wait until it does (Do and Publish only until their context ends); once Run has
-// stopped, they return ErrStopped. NodeIDs and OnWritten are called before Run.
+// stopped, they return ErrStopped, or for Do and Publish their context's error if it has ended too.
+// Work the node's goroutine has started runs to its end, and the call waits for it. NodeIDs and
+// OnWritten are called before Run.
 type Driver[P cmp.Ordered] struct {
 	cfg   Config
 	node  *seacast.Node[P]
