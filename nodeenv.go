@@ -214,8 +214,8 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 // relations, or the host's pool on a host mesh, within each peer's interest, and to the host's peers
 // beyond the budget (MeshBeyond), and offers it to the rest, less what offerBits drops; never to the
 // sender, which with SenderInForward may still take a place of the budget. Past the group's push
-// phase (Config.PushPhase) it pushes to none and offers it to them all. c joins the gossip's
-// history.
+// phase (Config.PushPhase) it pushes to none: the peers forward chooses from are offered it, and the
+// host's peers beyond the budget get nothing from the forward. c joins the gossip's history.
 func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
 	n := e.n
 	for _, x := range acting { // on each axis the arrival acts on, with its own type (R4)
@@ -510,8 +510,9 @@ func (e nodeOfferEnv[P]) outstandingFirst() bool       { return e.n.cfg.Outstand
 
 // Deferred is deferred_offers, with Config.StartDelay: an offer of g from p that names an index the
 // node wants and doesn't hold records known_at(g), unless recorded, and while g's start delay runs,
-// those indices go into the offer table unasked and g's start timer is armed (startWaits). An offer
-// of a group whose pull stopped goes on through on_offer, which declines it.
+// those indices go into the offer table unasked and g's start timer is armed (startWaits). As in
+// seacast-rs, this comes before the stopped pull's check: an offer of an index a probe exempts from
+// it waits too, and the delay's end asks nothing of a group whose pull stopped.
 func (e nodeOfferEnv[P]) Deferred(p P, m Have) bool {
 	n := e.n
 	if n.cfg.StartDelay <= 0 {
@@ -527,7 +528,7 @@ func (e nodeOfferEnv[P]) Deferred(p P, m Have) bool {
 		return false
 	}
 	n.noteKnown(m.Group)
-	if n.stopPull(m.Group) || !n.startWaits(m.Group) {
+	if !n.startWaits(m.Group) {
 		return false
 	}
 	for _, i := range want {

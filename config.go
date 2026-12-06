@@ -147,13 +147,18 @@ type Config struct {
 	PushPhase time.Duration
 	// StartDelay is seacast-rs's start_delay (EIP-8529's REQUEST_DELAY): the node asks for no chunk
 	// of a group before StartDelay has run since it learned of the group (known_at: the first chunk
-	// of it the node stored, or the first offer of it that named an index the node wants and doesn't
-	// hold). An offer that comes earlier goes into the offer table and is not asked (StartDeferred);
-	// nor is anything the retry would ask meanwhile (a gate's ledger, a dropped tie's chunk). When the
-	// delay has run, one timer per group asks what is offered of it and not held (its ledger, the
-	// rarest first with RarestAsks), each index as the retry asks it (RetryOffer, StartEnded), unless
-	// the group expired, its pull stopped or its gate is shut (the gate's opening then asks its
-	// ledger). A claim's probe is not delayed. Zero: none.
+	// of it the node stored, the host's Known, a chunk or an offer that met its gate shut, or the
+	// first offer of it that named an index the node wants and doesn't hold). An offer that comes
+	// earlier goes into the offer table and is not asked (StartDeferred), whether or not the group's
+	// pull stopped; nor is anything the retry would ask meanwhile (a gate's ledger, a dropped tie's
+	// chunk). When the delay has run, one timer per group asks what is offered of it and not held
+	// (its ledger: with RarestAsks in a random order, the rarest first; else in index order), each
+	// index within the ask cap (AskCap) and as the retry asks it (RetryOffer, StartEnded): by its
+	// index, without the IHAVE limits or the host's RequestPolicy. It asks nothing for a group that
+	// expired or whose pull stopped, nor for one whose gate is shut or whose gate's opening is still
+	// in progress: that opening asks its ledger. A claim's probe is not delayed. known_at goes with
+	// the group's expiry, or, for a group the node holds none of, at the OfferTTL sweep once no start
+	// timer waits for the group and no peer offers it any more. Zero: none.
 	StartDelay time.Duration
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).

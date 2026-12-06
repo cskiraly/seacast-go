@@ -35,6 +35,9 @@ type nodeRig struct {
 	gateShut  bool
 	gateOpen  map[GroupID]bool
 	threshold int
+	// draws counts the node's offer draws (OfferDraw); drawFirst makes each of them 0.
+	draws     int
+	drawFirst bool
 	// types are the object types the registry runs besides the payload, alike. With cells they
 	// are cell types: a chunk fills its column and its row (rigCellType).
 	types []TypeID
@@ -115,8 +118,15 @@ func (r *nodeRig) PushChoice(GroupID, uint32) PushChoice[string] {
 	return PushChoice[string]{Rank: func(string) uint64 { return 0 }, Intn: func(int) int { return 0 }}
 }
 
-// OfferDraw keeps the candidates' order: on_offer's shuffle swaps each place with itself.
-func (r *nodeRig) OfferDraw(k int) int                        { return k - 1 }
+// OfferDraw keeps the candidates' order: on_offer's shuffle swaps each place with itself. With
+// drawFirst each draw is 0, which turns 0, 1, 2, 3 into 1, 2, 3, 0. It counts its draws.
+func (r *nodeRig) OfferDraw(k int) int {
+	r.draws++
+	if r.drawFirst {
+		return 0
+	}
+	return k - 1
+}
 func (r *nodeRig) GossipSample(ps []string, k int) []string   { return ps[:k] }
 func (r *nodeRig) RelationSample(ps []string, k int) []string { return ps[:k] }
 

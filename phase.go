@@ -1,6 +1,9 @@
 package seacast
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // The push phase and the start delay (Config.PushPhase and Config.StartDelay: seacast-rs's
 // push_phase and start_delay, EIP-8529's PUSH_PHASE and REQUEST_DELAY). Each reads a time the node
@@ -22,12 +25,12 @@ func (n *Node[P]) noteStored(g GroupID) {
 	n.noteKnown(g)
 }
 
-// noteKnown records known_at(g) as now, with StartDelay, unless recorded.
+// noteKnown records known_at(g) as now, with StartDelay, unless recorded or g expired.
 func (n *Node[P]) noteKnown(g GroupID) {
 	if n.cfg.StartDelay <= 0 {
 		return
 	}
-	if _, ok := n.knownAt[g]; ok {
+	if _, ok := n.knownAt[g]; ok || n.isExpired(g) {
 		return
 	}
 	if n.knownAt == nil {
@@ -74,9 +77,11 @@ func (n *Node[P]) startWaits(g GroupID) bool {
 }
 
 // startEnded is the end of the start delay of the group tok names, in the lifetime it names: what is
-// offered of the group and not held (its ledger, the rarest first with RarestAsks) is asked, each
-// index as the retry asks it. A group that expired, whose pull stopped, or whose gate is shut asks
-// nothing here; the gate's opening asks its ledger.
+// offered of the group and not held (its ledger) is asked, each index within the ask cap and as the
+// retry asks it. With RarestAsks the node draws the ledger's order and puts the rarest first
+// (seacast-rs 4d3a340d47's shuffle, then rarest_first); without, it goes in index order. A group that expired or whose pull stopped asks nothing here;
+// nor does one whose gate is shut, or whose gate's opening is still in progress (it waits for the
+// host's FinishGate or for verdicts): that opening asks its ledger.
 func (n *Node[P]) startEnded(tok GroupToken) {
 	g := tok.Group
 	if tok != n.groupToken(g) {
@@ -90,12 +95,47 @@ func (n *Node[P]) startEnded(tok GroupToken) {
 		n.meetGate(g)
 		return
 	}
+	if n.opening(g) {
+		return // its release asks the ledger once the copies it resumes are in
+	}
 	n.count(nrStartEnded)
 	idx := n.offers.Ledger(g, n.links, func(i uint32) bool { return n.mine.Held(g, i) })
+	if n.cfg.RarestAsks {
+		drawOrder(idx, nodeOfferEnv[P]{n})
+	}
 	n.rarestFirst(g, idx)
 	for _, i := range idx {
+		if !n.askCapAllows(g, i) {
+			continue // held back: the cap's take-up asks it (askCapRefill)
+		}
 		RetryOffer(nodeRetryEnv[P]{n: n, why: AskWhyStart}, &n.asks, g, i, n.now, n.cfg.Window)
 	}
+}
+
+// opening says whether an opening of g's gate is in progress: an opening that waits for the host's
+// FinishGate or for the validator's verdicts, and whose release asks g's ledger (releaseGate).
+func (n *Node[P]) opening(g GroupID) bool {
+	for _, o := range n.gates {
+		if slices.Contains(o.groups, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// forgetIdleKnown drops known_at(g) of a group the node no longer tracks, at the OfferTTL sweep that
+// took an offer of it: no start timer waits for it (one does while its delay runs, armed by the
+// offer that recorded it), the node holds none of it, and no peer offers it. Nothing else would drop
+// it where g never expires (with LiveWindow 0 no window keeps g, and HoldTTL ages only holdings). A
+// later offer starts g's delay again.
+func (n *Node[P]) forgetIdleKnown(g GroupID) {
+	if _, ok := n.knownAt[g]; !ok || n.startArmed[g] || n.mine.Count(g) > 0 {
+		return
+	}
+	if len(n.offers.Groups(func(h GroupID) bool { return h == g })) > 0 {
+		return
+	}
+	delete(n.knownAt, g)
 }
 
 // forgetPhase drops what PushPhase and StartDelay keep of g, at its expiry.

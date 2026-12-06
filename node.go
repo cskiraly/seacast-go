@@ -457,8 +457,10 @@ func (n *Node[P]) Asked(p P, g GroupID, i uint32) bool {
 }
 
 // Known makes g known: its group is open from now on (in T_of), so its first chunk opens nothing.
+// With Config.StartDelay, it is known_at(g), as seacast-rs stamps it at the group's open.
 func (n *Node[P]) Known(now time.Time, g GroupID) {
 	n.now = now
+	n.noteKnown(g)
 	n.open[g] = true
 	n.releaseWantGroup(g)
 	n.dropWantsBeyond(g)

@@ -245,8 +245,9 @@ func TestStartDelayGate(t *testing.T) {
 }
 
 // TestStartDelayStopPull: C offers 4 to 7 of g, at K = 4 of 8, at t0, deferred. At 10 ms B's chunks 0
-// to 3 complete g, so its pull stops; D's offer of 5 at 20 ms goes on through on_offer, which declines
-// it, and is not deferred. At 100 ms the delay's end asks nothing, of C or anyone.
+// to 3 complete g, so its pull stops; D's offer of 5 at 20 ms is deferred all the same, before the
+// stopped pull's check, as seacast-rs's deferred_offers. At 100 ms the delay's end asks nothing, of C
+// or anyone.
 func TestStartDelayStopPull(t *testing.T) {
 	g := rigGroup(1)
 	r, counts, _ := startRig(t, 100*time.Millisecond, Config{})
@@ -256,8 +257,8 @@ func TestStartDelayStopPull(t *testing.T) {
 	r.frame("B", rigChunk(g, 0), rigChunk(g, 1), rigChunk(g, 2), rigChunk(g, 3))
 	r.advance(10 * time.Millisecond)
 	r.frame("D", Have{Group: g, Bits: bitsOf(5), Offer: true})
-	if counts["StartDeferred"] != 1 || counts["StopPullDeclined"] != 1 {
-		t.Errorf("StartDeferred %d and StopPullDeclined %d, want 1 and 1", counts["StartDeferred"],
+	if counts["StartDeferred"] != 2 || counts["StopPullDeclined"] != 0 {
+		t.Errorf("StartDeferred %d and StopPullDeclined %d, want 2 and 0", counts["StartDeferred"],
 			counts["StopPullDeclined"])
 	}
 	r.advance(80 * time.Millisecond)
@@ -268,8 +269,8 @@ func TestStartDelayStopPull(t *testing.T) {
 
 // TestStartDelayRarest: within the delay B offers 0 to 3, C 0 and 1, and D 0, in that order; one ask
 // per peer. At its end, with RarestAsks, the ledger goes 2, 3 (B's alone), 1, 0: B is asked for 2, 3
-// waits, C is asked for 1 and D for 0. Off, it goes in index order: B for 0, C for 1, and 2 and 3
-// wait.
+// waits, C is asked for 1 and D for 0. Off, it goes in the order drawn, here index order (the rig's
+// draw keeps it; TestStartDelayDraw changes it): B for 0, C for 1, and 2 and 3 wait.
 func TestStartDelayRarest(t *testing.T) {
 	g := rigGroup(1)
 	for _, tc := range []struct {
@@ -318,6 +319,213 @@ func TestPhaseExpiry(t *testing.T) {
 	r.advance(60 * time.Millisecond)
 	if got := r.asked("C", g); !slices.Equal(got, []string{"1"}) || counts["StartEnded"] != 1 {
 		t.Fatalf("at 160 ms, g's new lifetime: asked C for %v, StartEnded %d; want 1, and 1", got, counts["StartEnded"])
+	}
+}
+
+// TestStartDelayProbeOffer: g is complete at t0, so its pull stopped, and a's claim has the node probe
+// a for 7, at once: the probe is not delayed. c's offer of 7 at t0, within the delay, is deferred and
+// not asked, though the probe exempts 7 from the stopped pull (seacast-rs's deferred_offers comes
+// before gated), and the delay's end at 100 ms asks nothing, the pull stopped. Without the delay c is
+// asked for 7 at its offer (TestNodeProbeCellOffer).
+func TestStartDelayProbeOffer(t *testing.T) {
+	pr := newProbeRig(t, Config{AskOnOffer: true, StartDelay: 100 * time.Millisecond}, 2*time.Second)
+	pr.claim("a")
+	probed := false
+	for _, it := range pr.writes("a") {
+		if it.Ask != nil && isProbe(it) && it.Ask.Ask.Cell == (Projection{pr.g, 7}) {
+			probed = true
+		}
+	}
+	if !probed {
+		t.Fatal("a's claim: no probe of 7 at once")
+	}
+	var b Bits
+	b.Set(7)
+	pr.frame("c", Have{Group: pr.g, Bits: b, Offer: true})
+	plain := func() []EntryItem {
+		var out []EntryItem
+		for _, it := range pr.writes("c") {
+			if it.Ask != nil && !isProbe(it) {
+				out = append(out, it)
+			}
+		}
+		return out
+	}
+	if got := plain(); len(got) != 0 {
+		t.Fatalf("c's offer of the probed index within the delay: asked %v", got)
+	}
+	pr.at(100 * time.Millisecond)
+	if got := plain(); len(got) != 0 {
+		t.Fatalf("the delay's end, the pull stopped: asked c %v", got)
+	}
+}
+
+// TestStartDelayAskCap: with the ask cap at K = 2 and no headroom, B offers 0 to 3 within the delay.
+// At its end the first asks keep to the cap, as on_offer's would: B is asked for 0 and 1, and 2 and
+// 3 are held back for the cap's take-up.
+func TestStartDelayAskCap(t *testing.T) {
+	g := rigGroup(1)
+	r, counts, _ := startRig(t, 100*time.Millisecond, Config{AskCap: true})
+	r.threshold = 2
+	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1, 2, 3), Offer: true})
+	r.advance(100 * time.Millisecond)
+	if got := r.asked("B", g); !slices.Equal(got, []string{"0", "1"}) || counts["AskCapHeld"] != 2 {
+		t.Fatalf("at 100 ms asked B for %v, AskCapHeld %d; want 0 and 1, and 2", got, counts["AskCapHeld"])
+	}
+}
+
+// TestStartDelayKnown: the host's Known at t0 is known_at(g), as seacast-rs's open: B's offer at
+// 150 ms, past the delay, is asked at once. Known of an expired group records nothing.
+func TestStartDelayKnown(t *testing.T) {
+	g, h := rigGroup(1), rigGroup(2)
+	r, counts, whys := startRig(t, 100*time.Millisecond, Config{})
+	r.n.Known(r.now, g)
+	r.advance(150 * time.Millisecond)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	if got := r.asked("B", g); !slices.Equal(got, []string{"0"}) || counts["StartDeferred"] != 0 ||
+		!slices.Equal(*whys, []AskWhy{AskWhyOffer}) {
+		t.Fatalf("B's offer at 150 ms: asked %v, StartDeferred %d, reasons %v; want 0 at once, for the offer",
+			got, counts["StartDeferred"], *whys)
+	}
+	r.n.Expire(r.now, h)
+	r.n.Known(r.now, h)
+	if _, ok := r.n.knownAt[h]; ok {
+		t.Error("Known of an expired group recorded its known_at")
+	}
+}
+
+// TestStartDelayTie: with no room for a kept copy (PendingPerPeer 0), C's chunk 1 of g at t0 meets
+// its gate shut and leaves C's tie alone, which is known_at(g). The gate's opening at 50 ms turns the
+// tie into C's offer, which waits; at 100 ms C is asked for 1, for the start.
+func TestStartDelayTie(t *testing.T) {
+	g := rigGroup(1)
+	r, counts, _ := startRig(t, 100*time.Millisecond, Config{})
+	r.gateShut = true
+	c1 := rigChunk(g, 1)
+	if adm, _ := r.n.Admit(r.now, r.n.ends["C"], c1, r.ChunkID(c1)); adm != AdmitTiedOnly {
+		t.Fatalf("chunk 1 with its gate shut: %v, want tied only", adm)
+	}
+	r.advance(50 * time.Millisecond)
+	r.gateShut = false
+	if work := r.n.GroupKnown(r.now, g); work.Token != (GateToken{}) {
+		t.Fatalf("the gate's opening: token %v, want none, no copy kept", work.Token)
+	}
+	if got := r.asked("C", g); len(got) != 0 {
+		t.Fatalf("the gate's opening at 50 ms asked C for %v, within the delay", got)
+	}
+	r.advance(50 * time.Millisecond)
+	if got := r.asked("C", g); !slices.Equal(got, []string{"1"}) || counts["StartEnded"] != 1 {
+		t.Fatalf("at 100 ms asked C for %v, StartEnded %d; want 1, and 1", got, counts["StartEnded"])
+	}
+}
+
+// TestStartDelayOpening: B offers 0 and 1 of g at t0, its gate shut: deferred. C's copy of 0 at 10 ms
+// is kept for the host (PendingPerPeer 1). The gate opens at 90 ms and hands the host that copy; at
+// 100 ms, the opening still in progress, the delay's end asks nothing. With the copy resumed and the
+// opening finished at 110 ms, its release asks B for 1, the chunk not held.
+func TestStartDelayOpening(t *testing.T) {
+	g := rigGroup(1)
+	r, counts, _ := startRig(t, 100*time.Millisecond, Config{PendingPerPeer: 1})
+	r.gateShut = true
+	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+	r.advance(10 * time.Millisecond)
+	c0 := rigChunk(g, 0)
+	if adm, _ := r.n.Admit(r.now, r.n.ends["C"], c0, r.ChunkID(c0)); adm != AdmitKept {
+		t.Fatalf("C's chunk 0 with its gate shut: %v, want kept", adm)
+	}
+	r.advance(80 * time.Millisecond)
+	r.gateShut = false
+	work := r.n.GroupKnown(r.now, g)
+	if len(work.Copies) != 1 {
+		t.Fatalf("the gate's opening handed back %d copies, want C's", len(work.Copies))
+	}
+	r.advance(10 * time.Millisecond)
+	if got := r.asked("B", g); len(got) != 0 || counts["StartEnded"] != 0 {
+		t.Fatalf("at 100 ms, the opening in progress: asked B for %v, StartEnded %d", got, counts["StartEnded"])
+	}
+	r.advance(10 * time.Millisecond)
+	for _, k := range work.Copies {
+		if r.n.PreDeliver(r.now, k.Attempt, k.Chunk) {
+			r.n.Delivered(r.now, k.Attempt, k.Chunk)
+		}
+	}
+	r.n.FinishGate(r.now, work.Token)
+	if got := r.asked("B", g); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("the opening finished at 110 ms: asked B for %v, want 1", got)
+	}
+}
+
+// TestStartDelayIdleKnown: with no live window, B offers g, h and k at t0, and h's chunk 0 comes; C
+// offers k at 20 s. At 30 s B's offers have lapsed and the sweep takes them: known_at(g) goes, as
+// nothing of g is held or offered any more, but h's stays (a chunk held), and so does k's (C still
+// offers it).
+func TestStartDelayIdleKnown(t *testing.T) {
+	g, h, k := rigGroup(1), rigGroup(2), rigGroup(3)
+	r, _, _ := startRig(t, 100*time.Millisecond, Config{HostHeartbeat: true, OfferTTL: 30 * time.Second})
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true}, Have{Group: h, Bits: bitsOf(1), Offer: true},
+		Have{Group: k, Bits: bitsOf(0), Offer: true})
+	r.frame("B", rigChunk(h, 0))
+	r.advance(20 * time.Second)
+	r.frame("C", Have{Group: k, Bits: bitsOf(0), Offer: true})
+	r.advance(10 * time.Second)
+	r.n.Heartbeat(r.now, BeatSweep)
+	_, hasG := r.n.knownAt[g]
+	_, hasH := r.n.knownAt[h]
+	_, hasK := r.n.knownAt[k]
+	if hasG || !hasH || !hasK {
+		t.Errorf("after the sweep at 30 s: known_at of g %v, h %v, k %v; want false, true, true", hasG, hasH, hasK)
+	}
+
+	// Within the delay: B's offer of g at t0 lapses (OfferTTL 50 ms) while g's start timer waits, so
+	// the sweep at 60 ms keeps known_at(g), and C's offer at 70 ms is asked at 100 ms, not at 170 ms.
+	r, _, _ = startRig(t, 100*time.Millisecond, Config{HostHeartbeat: true, OfferTTL: 50 * time.Millisecond})
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	r.advance(60 * time.Millisecond)
+	r.n.Heartbeat(r.now, BeatSweep)
+	r.advance(10 * time.Millisecond)
+	r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	r.advance(30 * time.Millisecond)
+	if got := r.asked("C", g); !slices.Equal(got, []string{"1"}) {
+		t.Errorf("at 100 ms asked C for %v, want 1: the sweep within the delay keeps known_at", got)
+	}
+}
+
+// TestStartDelayDraw: with RarestAsks the delay's end asks the ledger in the order the node draws, the
+// rarest first: B alone offers 0 to 3 within the delay, and with each draw 0 the ledger 0, 1, 2, 3
+// goes 1, 2, 3, 0, in three draws. Without RarestAsks it draws nothing and goes in index order. With
+// no delay the same offer is drawn at once, in three draws, and nothing more is drawn up to 1 s on: a
+// node without the delay draws as before.
+func TestStartDelayDraw(t *testing.T) {
+	g := rigGroup(1)
+	want := []string{"1", "2", "3", "0"}
+	r, _, _ := startRig(t, 100*time.Millisecond, Config{RarestAsks: true})
+	r.drawFirst = true
+	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1, 2, 3), Offer: true})
+	if r.draws != 0 {
+		t.Fatalf("%d draws at the deferred offer, want 0", r.draws)
+	}
+	r.advance(100 * time.Millisecond)
+	if got := r.asked("B", g); !slices.Equal(got, want) || r.draws != 3 {
+		t.Fatalf("at 100 ms asked B for %v in %d draws, want %v in 3", got, r.draws, want)
+	}
+
+	rOff, _, _ := startRig(t, 100*time.Millisecond, Config{})
+	rOff.drawFirst = true
+	rOff.frame("B", Have{Group: g, Bits: bitsOf(0, 1, 2, 3), Offer: true})
+	rOff.advance(100 * time.Millisecond)
+	if got := rOff.asked("B", g); !slices.Equal(got, []string{"0", "1", "2", "3"}) || rOff.draws != 0 {
+		t.Fatalf("without RarestAsks, at 100 ms asked B for %v in %d draws, want 0 to 3 in none", got, rOff.draws)
+	}
+
+	r0, _, _ := startRig(t, 0, Config{})
+	r0.drawFirst = true
+	r0.frame("B", Have{Group: g, Bits: bitsOf(0, 1, 2, 3), Offer: true})
+	if got := r0.asked("B", g); !slices.Equal(got, want) || r0.draws != 3 {
+		t.Fatalf("without a delay asked B for %v in %d draws, want %v in 3", got, r0.draws, want)
+	}
+	r0.advance(time.Second)
+	if r0.draws != 3 {
+		t.Errorf("without a delay, %d draws by 1 s, want the offer's 3", r0.draws)
 	}
 }
 
