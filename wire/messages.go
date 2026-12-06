@@ -101,14 +101,14 @@ type Want struct {
 }
 
 // Chunk is one chunk of a group (ChunkMsg). Context is what the object type adds that §2's
-// ChunkMsg leaves to it: for the payload, its slot and beacon block root; only the object type
-// reads it. Ref is the binding's handle on the chunk as it arrived (the gossipsub binding's
-// message, so that forwarding sends the same bytes under the same id), valid while its group
-// lives; nil for a chunk the node rebuilt.
+// ChunkMsg leaves to it: for the payload, its slot and beacon block root; the encoding carries it,
+// and only the object type reads what it means. Ref is the binding's handle on the chunk as it
+// arrived (the gossipsub binding's message, so that forwarding sends the same bytes under the same
+// id), valid while its group lives; nil for a chunk the node rebuilt.
 //
-// A node given a chunk, in a frame or a publication, keeps its slices without copying them for as
-// long as it holds the chunk, and writes them to its peers from there: the caller doesn't change
-// their bytes after handing the chunk over.
+// A node given a chunk, in a frame or a publication, may keep it, in its own store or the host's
+// ChunkStore, without copying its slices, and its binding may send it on from them: the caller
+// doesn't change their bytes after handing the chunk over.
 type Chunk struct {
 	Group               GroupID
 	Index               uint32

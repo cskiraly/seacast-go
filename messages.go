@@ -12,29 +12,50 @@ type (
 	// Frame is one frame's messages, in order (§4's on_frame).
 	Frame = wire.Frame
 
-	// Join is a JOIN message. Join, Graft, Prune, Have, Want, Chunk and Evidence are the messages of
-	// seacast.md §2, each documented in package wire.
-	Join     = wire.Join
-	Graft    = wire.Graft
-	Prune    = wire.Prune
-	Have     = wire.Have
-	Want     = wire.Want
-	Chunk    = wire.Chunk
+	// The messages of seacast.md §2, each documented in package wire.
+
+	// Join is a JOIN: a node's declaration for one object type, per link (wire.Join).
+	Join = wire.Join
+	// Graft is a GRAFT: relation maintenance per family and colour, and the yes to one (wire.Graft).
+	Graft = wire.Graft
+	// Prune is a PRUNE: the no to a GRAFT, or the end of a relation (wire.Prune).
+	Prune = wire.Prune
+	// Have is a HAVE: what the sender holds, or with Offer an offer (wire.Have).
+	Have = wire.Have
+	// Want is a WANT: "send me these", to this peer only (wire.Want).
+	Want = wire.Want
+	// Chunk is a CHUNK: one chunk of a group (wire.Chunk). A node keeps a chunk's slices without
+	// copying them, so the caller doesn't change them after handing the chunk over.
+	Chunk = wire.Chunk
+	// Evidence is reserved: no object type defines one in this version (wire.Evidence).
 	Evidence = wire.Evidence
 
-	// GroupID to PeerID are the protocol's ids and the types of the messages' fields, each
-	// documented in package wire.
-	GroupID    = wire.GroupID
+	// The protocol's ids and the types of the messages' fields, each documented in package wire.
+
+	// GroupID names a group: its object type, its key and its index (wire.GroupID).
+	GroupID = wire.GroupID
+	// GroupIndex names one (group, index) pair by a binding's own name for the group; the node
+	// doesn't use it (wire.GroupIndex).
 	GroupIndex = wire.GroupIndex
-	TypeID     = wire.TypeID
-	FamilyID   = wire.FamilyID
-	Bits       = wire.Bits
-	Interest   = wire.Interest
-	Duty       = wire.Duty
-	Direction  = wire.Direction
-	Colour     = wire.Colour
-	NodeID     = wire.NodeID
-	PeerID     = wire.PeerID
+	// TypeID names an object type: the payload 0, columns 1, rows 2 (wire.TypeID).
+	TypeID = wire.TypeID
+	// FamilyID is a group's relation key: the payload 0, a column's index, a row's subnet
+	// (wire.FamilyID).
+	FamilyID = wire.FamilyID
+	// Bits is a bitmap over a group's indices (wire.Bits).
+	Bits = wire.Bits
+	// Interest is what a node is to receive of a group (wire.Interest).
+	Interest = wire.Interest
+	// Duty is what a node does for others (wire.Duty).
+	Duty = wire.Duty
+	// Direction is a relation's direction: out, in, or both (wire.Direction).
+	Direction = wire.Direction
+	// Colour is a relation's colour within its family (wire.Colour).
+	Colour = wire.Colour
+	// NodeID is the id derived interest is computed from, the ENR's node id (wire.NodeID).
+	NodeID = wire.NodeID
+	// PeerID is the binding's peer id, as the binding prints it (wire.PeerID).
+	PeerID = wire.PeerID
 )
 
 const (

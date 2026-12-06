@@ -45,9 +45,9 @@ const (
 type AskPurpose uint8
 
 const (
-	// AskOnOffer: an ask of a chunk a peer offered.
+	// AskOnOffer is an ask of a chunk a peer offered.
 	AskOnOffer AskPurpose = iota + 1
-	// AskWant: an ask by the node's own want, with no offer behind it.
+	// AskWant is an ask by the node's own want, with no offer behind it.
 	AskWant
 )
 
@@ -106,8 +106,9 @@ func (it EntryItem) relation() bool {
 
 // Entry is one entry: a logical one as the node hands it to Enqueue, or a physical one in a queue.
 type Entry struct {
-	// ID names the logical entry, and Fragment which of its physical entries this is.
-	ID       EntryID
+	// ID names the logical entry.
+	ID EntryID
+	// Fragment is which of the logical entry's physical entries this is.
 	Fragment FragmentID
 	// Lane is the entry's priority.
 	Lane Lane
@@ -176,7 +177,7 @@ const (
 type DropCause uint8
 
 const (
-	// CauseNone: the item was queued.
+	// CauseNone is no cause: the item was queued.
 	CauseNone DropCause = iota
 	// CauseMissingQueue: the end has no queue attached.
 	CauseMissingQueue
@@ -194,7 +195,7 @@ const (
 type Recovery uint8
 
 const (
-	// RecoverNone: nothing; the item was queued, or no recovery applies to it.
+	// RecoverNone is no recovery: the item was queued, or no recovery applies to it.
 	RecoverNone Recovery = iota
 	// RecoverOwedAnswer: a live answer, owed and queued again when there is room.
 	RecoverOwedAnswer

@@ -43,6 +43,6 @@ type Lane uint8
 const (
 	// LaneNormal is the lane of most entries.
 	LaneNormal Lane = iota
-	// LaneUrgent is written before LaneNormal.
+	// LaneUrgent's entries are taken from a queue before LaneNormal's.
 	LaneUrgent
 )

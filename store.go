@@ -1,8 +1,8 @@
 package seacast
 
-// CellStore is a store of chunks by group and index, filled at ACCEPT and with the node's own
-// chunks, and asked when a binding's cache has let a chunk go (§4.7). The node doesn't use it: a
-// host replaces the node's own store with a ChunkStore.
+// CellStore is a store of chunks by group and index, as the core was first meant to ask of an
+// object type's store (§4.7). Nothing in this module uses it: a host gives the node a store of its
+// own as a ChunkStore.
 type CellStore interface {
 	// Put keeps a chunk under its group and index: an accepted one, or the node's own.
 	Put(c Chunk)

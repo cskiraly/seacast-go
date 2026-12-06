@@ -78,11 +78,11 @@ const (
 type ObservedVerdict uint8
 
 const (
-	// ObservedAccept: the host's validation accepted the copy.
+	// ObservedAccept is the host's validation accepting the copy.
 	ObservedAccept ObservedVerdict = iota + 1
-	// ObservedReject: the host's validation rejected the copy.
+	// ObservedReject is the host's validation rejecting the copy.
 	ObservedReject
-	// ObservedIgnore: the host's validation ignored the copy.
+	// ObservedIgnore is the host's validation ignoring the copy.
 	ObservedIgnore
 	// ObservedThrottled: the host's validation was full, and the copy went unvalidated. The chunk is
 	// as if the copy had not come: the host forgets its id, which its seen cache marked before

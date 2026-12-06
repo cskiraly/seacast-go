@@ -23,15 +23,16 @@ import (
 type GroupState uint8
 
 const (
-	// Collecting: the group takes chunks until the node's interest in it is satisfied.
+	// Collecting is a group that takes chunks until the node's interest in it is satisfied.
 	Collecting GroupState = iota
-	// Complete: the node's interest is satisfied, and no decode runs; a later duty may still
-	// start one.
+	// Complete is a group whose node's interest is satisfied and that no decode runs for; a later
+	// duty may still start one.
 	Complete
-	// Decoding: the node waits for a decode of the group.
+	// Decoding is a group gone to its decode (decode_group). The Env's StartDecode may start none,
+	// for a type without a decode.
 	Decoding
-	// Invalid: the group failed to decode (drop_group): the node stops asking for it and serves
-	// none of its chunks.
+	// Invalid is a group that failed to decode (drop_group): the node stops asking for it and
+	// serves none of its chunks.
 	Invalid
 )
 
