@@ -6,9 +6,10 @@ import "slices"
 // predictive stop-pull. A node that decodes at K asks for no more of a coded group than it takes to
 // decode, K + h: the chunks it holds and the indices it asked less than a window ago and has not
 // received. An index offered past that is held back and stays offered. When a chunk of its group
-// arrives, and at each heartbeat, the held-back indices are asked in the order held, while there is
-// room, each of an announcer the retry picks. The retry of an index after its window is not capped:
-// it replaces an ask that did not come.
+// arrives, and at each heartbeat, the held-back indices are asked in the order held (with
+// RarestAsks, the fewest offered first: rarest.go), while there is room, each of an announcer the
+// retry picks. The retry of an index after its window is not capped: it replaces an ask that did
+// not come.
 
 // cappedGroup is a group's indices the cap held back, in the order held, once each.
 type cappedGroup struct {
@@ -67,8 +68,8 @@ func (n *Node[P]) askCapAllows(g GroupID, i uint32) bool {
 	return false
 }
 
-// askCapRefill asks g's indices held back, by the cap or by one ask per peer, in the order held
-// (with RarestAsks, those the fewest peers offered first), while the cap (if on) has room, each through RetryOffer, which passes over one held, in flight or
+// askCapRefill asks g's indices held back, by the cap or by one ask per peer, in the order held,
+// while the cap (if on) has room, each through RetryOffer, which passes over one held, in flight or
 // of a group whose pull stopped, and picks its announcer. An index leaves the list once RetryOffer
 // has run for it, unless, with OneAskPerPeer, it found no announcer free; the group leaves once its
 // list is empty, or when its pull stopped or it expired. It returns the asks made.
@@ -82,7 +83,6 @@ func (n *Node[P]) askCapRefill(g GroupID) int {
 		return 0
 	}
 	idx := n.capped[k].idx
-	n.rarestFirst(g, idx)
 	var keep []uint32
 	done, made := 0, 0
 	for _, i := range idx {

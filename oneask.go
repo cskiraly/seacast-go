@@ -19,7 +19,8 @@ import (
 // ask stays on its list. A peer comes free for a group when its chunk arrives, and when its ask's
 // window has run, at the ask's retry timer: the node then asks the group's waiting retries first,
 // uncapped as retries are, then its held-back indices while the ask cap has room, each of an
-// announcer with no ask of the group open. The heartbeat asks them too.
+// announcer with no ask of the group open (with RarestAsks, together, and with the retry whose
+// window ran, the fewest offered first: rarest.go). The heartbeat asks them too.
 
 // peerGroup names a peer's asks of one group.
 type peerGroup[P comparable] struct {
@@ -93,29 +94,30 @@ func (n *Node[P]) oneAskArrived(p P, g GroupID, i uint32) {
 	}
 }
 
-// oneAskFree is a peer come free for g, with OneAskPerPeer: g's waiting retries are asked, then its
-// held-back indices, each of an announcer with no ask of g open. The asks made count OneAskFreed.
-func (n *Node[P]) oneAskFree(g GroupID) {
+// oneAskFree is a peer come free for g, with OneAskPerPeer: due, the index whose ask's window has
+// run at its retry timer, if that freed the peer, is retried, and g's waiting retries and held-back
+// indices are asked (takeUp), each of an announcer with no ask of g open. The asks made of the
+// waiting retries and the held-back indices count OneAskFreed.
+func (n *Node[P]) oneAskFree(g GroupID, due ...uint32) {
 	if !n.cfg.OneAskPerPeer {
 		return
 	}
-	made := n.retryWaiting(g) + n.askCapRefill(g)
+	made := n.takeUp(g, due...)
 	for range made {
 		n.count(nrOneAskFreed)
 	}
 }
 
-// retryWaiting asks g's retries that found no announcer free, in the order they waited (with
-// RarestAsks, those the fewest peers offered first), through RetryOffer, which passes over one
-// held, in flight or of a group whose pull stopped or that expired, and drops it. A retry that
-// finds none free again keeps its place. It returns the asks made.
+// retryWaiting asks g's retries that found no announcer free, in the order they waited, through
+// RetryOffer, which passes over one held, in flight or of a group whose pull stopped or that
+// expired, and drops it. A retry that finds none free again keeps its place. It returns the asks
+// made.
 func (n *Node[P]) retryWaiting(g GroupID) int {
 	k := slices.IndexFunc(n.oneWait, func(c cappedGroup) bool { return c.g == g })
 	if k < 0 {
 		return 0
 	}
 	idx := n.oneWait[k].idx
-	n.rarestFirst(g, idx)
 	var keep []uint32
 	made := 0
 	for _, i := range idx {

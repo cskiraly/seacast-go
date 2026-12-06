@@ -35,9 +35,11 @@ func (n *Node[P]) Heartbeat(now time.Time, phase HeartbeatPhase) {
 	switch phase {
 	case BeatLimits:
 		n.count(nrHeartbeat)
+		if n.cfg.RarestAsks {
+			rarestWithin(n.heldBack.order, func(k chunkKey) chunkKey { return k }, n.offers.Count)
+		}
 		heartbeatLimits(&n.ihave, &n.heldBack, n.retryHeld)
-		n.oneAskBeat()
-		n.askCapRefillAll()
+		n.takeUpAll()
 		n.dropStaleWaits()
 	case BeatAge:
 		n.age()
