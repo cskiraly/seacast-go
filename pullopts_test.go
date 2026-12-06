@@ -3,6 +3,7 @@ package seacast
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -86,13 +87,15 @@ func TestJoinedByLink(t *testing.T) {
 	}
 }
 
-// TestOfferGroupsPerPeer: at one group per peer, B's offer of a second group is not kept until its
-// first group expires, and the offer not kept is counted (OfferUnadmitted), the one kept is not.
+// TestOfferGroupsPerPeer: at one group per peer, with both groups' gates shut (not yet bound to an
+// installed block), B's offer of a second group is not kept until its first group expires, and the
+// offer not kept is counted (OfferUnadmitted), the one kept is not.
 func TestOfferGroupsPerPeer(t *testing.T) {
 	g1, g2 := rigGroup(1), rigGroup(2)
 	cfg := askRigCfg()
 	cfg.OfferGroupsPerPeer = 1
 	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B")
+	r.gateShut = true
 	rules := countRules(r)
 	r.n.Known(r.now, g1)
 	r.n.Known(r.now, g2)
@@ -111,6 +114,58 @@ func TestOfferGroupsPerPeer(t *testing.T) {
 	}
 	if n := rules[nrOfferUnadmitted]; n != 1 {
 		t.Fatalf("OfferUnadmitted %d after g2's offer was kept, want still 1", n)
+	}
+}
+
+// TestOfferBoundOpenGate: the bound counts only groups whose gate is shut (seacast.md §4.3's
+// admitted, with seacast-lite.md §8.2's MAX_PENDING_GROUPS: "Every offer for an admitted group is
+// kept"). At one group per peer with every gate open, B's offers of two groups are both kept, g2's
+// chunk is asked of B, and nothing is counted as past the bound.
+func TestOfferBoundOpenGate(t *testing.T) {
+	g1, g2 := rigGroup(1), rigGroup(2)
+	cfg := askRigCfg()
+	cfg.OfferGroupsPerPeer = 1
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B")
+	rules := countRules(r)
+	r.n.Known(r.now, g1)
+	r.n.Known(r.now, g2)
+	r.frame("B", Have{Group: g1, Bits: bitsOf(0), Offer: true})
+	r.frame("B", Have{Group: g2, Bits: bitsOf(0), Offer: true})
+	if !r.n.offers.Offered("B", g1, 0) || !r.n.offers.Offered("B", g2, 0) {
+		t.Fatalf("kept: g1 %v, g2 %v; want both", r.n.offers.Offered("B", g1, 0), r.n.offers.Offered("B", g2, 0))
+	}
+	if q := r.queued("B"); !strings.Contains(q, "ask:"+string(g2)+"/0") {
+		t.Errorf("queued to B: %q, want an ask of g2's chunk 0", q)
+	}
+	if n := rules[nrOfferUnadmitted]; n != 0 {
+		t.Errorf("OfferUnadmitted %d, want 0", n)
+	}
+}
+
+// TestOfferBoundFreedAtGate: a group stops counting against the bound when its gate opens. At one
+// group per peer, B's offer of g1, gate shut, takes the place, and its offer of g2, gate shut too,
+// is not kept. Once g1's gate opens, B's next offer of g2 is kept, and g1's offer stays.
+func TestOfferBoundFreedAtGate(t *testing.T) {
+	g1, g2 := rigGroup(1), rigGroup(2)
+	cfg := askRigCfg()
+	cfg.OfferGroupsPerPeer = 1
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(64, nil) }, "B")
+	r.gateShut, r.gateOpen = true, map[GroupID]bool{}
+	rules := countRules(r)
+	r.n.Known(r.now, g1)
+	r.n.Known(r.now, g2)
+	r.frame("B", Have{Group: g1, Bits: bitsOf(0), Offer: true})
+	r.frame("B", Have{Group: g2, Bits: bitsOf(0), Offer: true})
+	if !r.n.offers.Offered("B", g1, 0) || r.n.offers.Offered("B", g2, 0) {
+		t.Fatalf("kept: g1 %v, g2 %v; want g1 alone", r.n.offers.Offered("B", g1, 0), r.n.offers.Offered("B", g2, 0))
+	}
+	r.gateOpen[g1] = true
+	r.frame("B", Have{Group: g2, Bits: bitsOf(0), Offer: true})
+	if !r.n.offers.Offered("B", g1, 0) || !r.n.offers.Offered("B", g2, 0) {
+		t.Fatalf("after g1's gate opened, kept: g1 %v, g2 %v; want both", r.n.offers.Offered("B", g1, 0), r.n.offers.Offered("B", g2, 0))
+	}
+	if n := rules[nrOfferUnadmitted]; n != 1 {
+		t.Errorf("OfferUnadmitted %d, want 1 (g2's first offer)", n)
 	}
 }
 

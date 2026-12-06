@@ -147,8 +147,11 @@ type Config struct {
 	// expires, for Asked: a binding that takes a chunk only as the answer to an ask reads it (seacast.md
 	// §6's sampler). ServeLimit keeps them too.
 	KeepAsked bool
-	// OfferGroupsPerPeer is the most groups whose offers are kept per peer: a further group's offers
-	// are not kept until one of the peer's ages out (OfferTTL) or expires. Zero: no bound.
+	// OfferGroupsPerPeer is the most groups not yet bound to an installed block (their gate shut,
+	// ObjectType.Authenticable false) whose offers are kept per peer (seacast.md §4.3's admitted, with
+	// seacast-lite.md §8.2's MAX_PENDING_GROUPS): a further such group's offers are not kept until
+	// one of the peer's ages out (OfferTTL), expires or binds. Offers of a group whose gate is open
+	// are always kept. Zero: no bound.
 	OfferGroupsPerPeer int
 	// WantGroupsPerPeer is the most groups not yet open that one peer's WANTs may name at a time
 	// (seacast.md §4.5's admitted_group, MAX_PENDING_GROUPS): a WANT of a further group is ignored. A

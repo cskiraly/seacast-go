@@ -30,9 +30,10 @@ type nodeRig struct {
 	// stockAsks counts the host's asks in the write reports the node was given, whose promises are
 	// the host's.
 	stockAsks int
-	// gateShut closes every group's gate: level 1 defers each chunk. threshold, when set, is the
-	// groups' threshold below their count.
+	// gateShut closes every group's gate but those in gateOpen: level 1 defers each chunk of a
+	// group whose gate is shut. threshold, when set, is the groups' threshold below their count.
 	gateShut  bool
+	gateOpen  map[GroupID]bool
 	threshold int
 	// types are the object types the registry runs besides the payload, alike. With cells they
 	// are cell types: a chunk fills its column and its row (rigCellType).
@@ -224,7 +225,7 @@ func (t rigType) Threshold(GroupID) int {
 	return t.r.count
 }
 func (t rigType) Verify(c Chunk) Verdict {
-	if t.r.gateShut {
+	if !t.Authenticable(c.Group) {
 		return VerdictDefer
 	}
 	if t.r.reject != nil && t.r.reject(c) {
@@ -235,7 +236,7 @@ func (t rigType) Verify(c Chunk) Verdict {
 	}
 	return VerdictAccept
 }
-func (t rigType) Authenticable(GroupID) bool { return !t.r.gateShut }
+func (t rigType) Authenticable(g GroupID) bool { return !t.r.gateShut || t.r.gateOpen[g] }
 
 func rigGroup(k byte) GroupID { return NewGroupID(TypePayload, [32]byte{k}, 0) }
 

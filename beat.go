@@ -147,15 +147,29 @@ func (n *Node[P]) addOffer(p P, g GroupID, i uint32) {
 	n.offers.Add(p, g, i)
 }
 
-// offerAdmitted says whether p's offers of g are kept: with OfferGroupsPerPeer, p's offers name g
-// already or fewer groups than the bound.
+// offerAdmitted says whether p's offers of g are kept: with OfferGroupsPerPeer, g's gate is open
+// (it is bound to an installed block), p's offers name g already, or fewer of the groups p's offers
+// name have their gate shut than the bound. That is seacast.md §4.3's admitted, a bound on p's
+// unknown groups, which takes MAX_PENDING_GROUPS from seacast-lite.md §8.2: it counts only the
+// groups not yet bound, and every offer for an admitted group is kept. A group stops counting when
+// its gate opens.
 func (n *Node[P]) offerAdmitted(p P, g GroupID) bool {
 	if n.cfg.OfferGroupsPerPeer <= 0 {
 		return true
 	}
 	byGroup := n.lastOffer[p]
-	_, known := byGroup[g]
-	return known || len(byGroup) < n.cfg.OfferGroupsPerPeer
+	if _, known := byGroup[g]; known || n.authenticable(g) {
+		return true
+	}
+	shut := 0
+	for h := range byGroup {
+		if !n.authenticable(h) {
+			if shut++; shut >= n.cfg.OfferGroupsPerPeer {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // offerLapsed says whether p's offers of g are past OfferTTL, not swept yet.

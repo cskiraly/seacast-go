@@ -132,7 +132,8 @@ var counterNames = [nrRules]string{
 	// group.
 	nrOneAskHeld:  "OneAskHeld",
 	nrOneAskFreed: "OneAskFreed",
-	// An offer ignored because its group is past the peer's bound (Config.OfferGroupsPerPeer), one per
-	// offer, whatever its indices: a diagnostic, which changes nothing the node does.
+	// An offer ignored because its group, its gate shut, is past the peer's bound
+	// (Config.OfferGroupsPerPeer), one per offer, whatever its indices: a diagnostic, which changes
+	// nothing the node does.
 	nrOfferUnadmitted: "OfferUnadmitted",
 }
