@@ -145,7 +145,7 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.7.1, 2026-12-07. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.7.1, 2026-12-06. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,

@@ -3,7 +3,7 @@
 This file says what each release of seacast-go changed. The bindings are modules of their own, tagged
 `bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release. The dates are the tags'.
 
-## v0.7.1
+## v0.7.1 (2026-12-06)
 
 v0.7.1 changes no library code and no API; it removes three unused test helpers (`hexBytes`, `le32` and `header`).
 It rewrites the README, moves the release history into this file, and corrects and adds documentation: the package
