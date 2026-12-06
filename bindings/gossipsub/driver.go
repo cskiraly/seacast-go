@@ -884,10 +884,10 @@ func (d *Driver) Grafted(p peer.ID, topic string, cause pubsub.GraftCause) {
 	})
 }
 
-// Pruned: the node reads the relations from the mesh.
+// Pruned does nothing: the node reads the relations from the mesh.
 func (d *Driver) Pruned(peer.ID, string) {}
 
-// Heartbeat: the node keeps its own heartbeat.
+// Heartbeat does nothing: the node keeps its own heartbeat.
 func (d *Driver) Heartbeat() {}
 
 // encode is a batch's RPC to p: its chunks as messages on their types' topics, its holdings in an

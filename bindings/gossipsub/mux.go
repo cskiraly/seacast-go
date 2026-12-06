@@ -131,6 +131,7 @@ func (m *Mux) add(d *Driver, running bool) error {
 // Remove stops the mux's dispatch to d, from any goroutine but the router's loop: d's links go
 // down, as at each peer's PeerDown, and d hears nothing more from the router. Its topics stay
 // claimed by the mux. A decode d's node started before is dropped when its result comes back.
+// Once the router runs, d can't be added again: Add would attach it a second time, which panics.
 func (m *Mux) Remove(ctx context.Context, d *Driver) error {
 	select {
 	case <-m.attached:
@@ -268,50 +269,56 @@ func cloneIDontWant(es []*pb.ControlIDontWant) []*pb.ControlIDontWant {
 	return out
 }
 
-// EndAsks, EndRPC, PeerUp, PeerDown and Heartbeat go to every driver.
+// EndAsks goes to every driver.
 func (m *Mux) EndAsks(from peer.ID) {
 	for _, d := range m.drivers {
 		d.EndAsks(from)
 	}
 }
 
+// EndRPC goes to every driver.
 func (m *Mux) EndRPC(from peer.ID) {
 	for _, d := range m.drivers {
 		d.EndRPC(from)
 	}
 }
 
+// PeerUp goes to every driver.
 func (m *Mux) PeerUp(p peer.ID, proto protocol.ID) {
 	for _, d := range m.drivers {
 		d.PeerUp(p, proto)
 	}
 }
 
+// PeerDown goes to every driver.
 func (m *Mux) PeerDown(p peer.ID) {
 	for _, d := range m.drivers {
 		d.PeerDown(p)
 	}
 }
 
+// Heartbeat goes to every driver.
 func (m *Mux) Heartbeat() {
 	for _, d := range m.drivers {
 		d.Heartbeat()
 	}
 }
 
-// Subscribed, Grafted and Pruned go to the driver of their topic.
+// Subscribed goes to the driver of its topic.
 func (m *Mux) Subscribed(p peer.ID, topic string, on bool) {
 	if d := m.topics[topic]; d != nil {
 		d.Subscribed(p, topic, on)
 	}
 }
 
+// Grafted goes to the driver of its topic.
 func (m *Mux) Grafted(p peer.ID, topic string, cause pubsub.GraftCause) {
 	if d := m.topics[topic]; d != nil {
 		d.Grafted(p, topic, cause)
 	}
 }
 
+// Pruned goes to the driver of its topic.
 func (m *Mux) Pruned(p peer.ID, topic string) {
 	if d := m.topics[topic]; d != nil {
 		d.Pruned(p, topic)

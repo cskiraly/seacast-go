@@ -13,6 +13,9 @@
 //
 //	replace github.com/libp2p/go-libp2p-pubsub => github.com/cskiraly/go-libp2p-pubsub v0.17.1-0.20261130221020-de8231cf19c3
 //
+// Without it, the build fails with errors such as "undefined: pubsub.RouterHooks" and "undefined:
+// pubsub.HookHandle".
+//
 // The strings' codec:
 //   - a [HaveBitmap] in an IDONTWANT is a holding, at version 1 or 4; in an IHAVE it is an offer, at
 //     version 1;
