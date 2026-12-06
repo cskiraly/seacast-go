@@ -269,8 +269,8 @@ func TestStartDelayStopPull(t *testing.T) {
 
 // TestStartDelayRarest: within the delay B offers 0 to 3, C 0 and 1, and D 0, in that order; one ask
 // per peer. At its end, with RarestAsks, the ledger goes 2, 3 (B's alone), 1, 0: B is asked for 2, 3
-// waits, C is asked for 1 and D for 0. Off, it goes in the order drawn, here index order (the rig's
-// draw keeps it; TestStartDelayDraw changes it): B for 0, C for 1, and 2 and 3 wait.
+// waits, C is asked for 1 and D for 0 (the rig's draw keeps the order; TestStartDelayDraw changes
+// it). Off, it goes in index order, with no draw: B for 0, C for 1, and 2 and 3 wait.
 func TestStartDelayRarest(t *testing.T) {
 	g := rigGroup(1)
 	for _, tc := range []struct {
@@ -353,6 +353,9 @@ func TestStartDelayProbeOffer(t *testing.T) {
 	}
 	if got := plain(); len(got) != 0 {
 		t.Fatalf("c's offer of the probed index within the delay: asked %v", got)
+	}
+	if !pr.n.offers.Offered("c", pr.g, 7) {
+		t.Fatal("c's offer of the probed index within the delay is not in the offer table")
 	}
 	pr.at(100 * time.Millisecond)
 	if got := plain(); len(got) != 0 {
@@ -492,7 +495,8 @@ func TestStartDelayIdleKnown(t *testing.T) {
 
 // TestStartDelayDraw: with RarestAsks the delay's end asks the ledger in the order the node draws, the
 // rarest first: B alone offers 0 to 3 within the delay, and with each draw 0 the ledger 0, 1, 2, 3
-// goes 1, 2, 3, 0, in three draws. Without RarestAsks it draws nothing and goes in index order. With
+// goes 1, 2, 3, 0, in three draws; the draw comes before the rarest first, as seacast-rs's shuffle
+// before rarest_first. Without RarestAsks it draws nothing and goes in index order. With
 // no delay the same offer is drawn at once, in three draws, and nothing more is drawn up to 1 s on: a
 // node without the delay draws as before.
 func TestStartDelayDraw(t *testing.T) {
@@ -507,6 +511,18 @@ func TestStartDelayDraw(t *testing.T) {
 	r.advance(100 * time.Millisecond)
 	if got := r.asked("B", g); !slices.Equal(got, want) || r.draws != 3 {
 		t.Fatalf("at 100 ms asked B for %v in %d draws, want %v in 3", got, r.draws, want)
+	}
+
+	// Unequal rarity: B offers 0 to 3 and C 0 and 1. The draw takes the ledger to 1, 2, 3, 0, and the
+	// rarest first then puts 2 and 3 (B's alone) ahead of 1 and 0, so B is asked for 2, 3, 1, 0.
+	// Sorting first and drawing after would ask 3, 0, 1, 2 (2, 3, 0, 1 drawn).
+	rU, _, _ := startRig(t, 100*time.Millisecond, Config{RarestAsks: true})
+	rU.drawFirst = true
+	rU.frame("B", Have{Group: g, Bits: bitsOf(0, 1, 2, 3), Offer: true})
+	rU.frame("C", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+	rU.advance(100 * time.Millisecond)
+	if b, c := rU.asked("B", g), rU.asked("C", g); !slices.Equal(b, []string{"2", "3", "1", "0"}) || len(c) != 0 {
+		t.Fatalf("unequal rarity: at 100 ms asked B for %v and C for %v, want 2, 3, 1, 0 and none", b, c)
 	}
 
 	rOff, _, _ := startRig(t, 100*time.Millisecond, Config{})
@@ -526,6 +542,95 @@ func TestStartDelayDraw(t *testing.T) {
 	r0.advance(time.Second)
 	if r0.draws != 3 {
 		t.Errorf("without a delay, %d draws by 1 s, want the offer's 3", r0.draws)
+	}
+}
+
+// phaseCellRig is cellRig's node (the cell types, forwarding on the columns, four indices per group,
+// complete at one; links p and q) with cfg's other options.
+func phaseCellRig(t *testing.T, cfg Config) *nodeRig {
+	cfg.Duties, cfg.RNode = map[TypeID]Duty{TypeColumn: DutyForward, TypeRow: DutyNone}, 2
+	r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p", "q")
+	r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 1
+	return r
+}
+
+// TestStartDelayTwinTie: both gates shut, p's cell 3 of row 1 is kept for the host (PendingPerPeer 1),
+// and q's copy of it as cell 1 of column 3, the same chunk, is tied to the kept one and meets no gate
+// of its own: the tie is known_at of the column, as meetGate is of the row.
+func TestStartDelayTwinTie(t *testing.T) {
+	r := phaseCellRig(t, Config{StartDelay: 100 * time.Millisecond, PendingPerPeer: 1})
+	r.gateShut = true
+	var key [32]byte
+	key[0] = 7
+	gc, gr := NewGroupID(TypeColumn, key, 3), NewGroupID(TypeRow, key, 1)
+	row := rigCell(gr, 3)
+	if adm, _ := r.n.Admit(r.now, r.n.ends["p"], row, r.ChunkID(row)); adm != AdmitKept {
+		t.Fatalf("p's row cell with its gate shut: %v, want kept", adm)
+	}
+	col := rigCell(gc, 1)
+	if adm, _ := r.n.Admit(r.now, r.n.ends["q"], col, r.ChunkID(col)); adm != AdmitTiedOnly {
+		t.Fatalf("q's column twin: %v, want tied only", adm)
+	}
+	_, hasR := r.n.knownAt[gr]
+	_, hasC := r.n.knownAt[gc]
+	if !hasR || !hasC {
+		t.Errorf("known_at of the row %v, of the column %v; want both", hasR, hasC)
+	}
+}
+
+// TestStartDelayKnownPassed: with a live window of 2 slots, the host's Known of g, placed at slot 10,
+// is known_at(g) at slot 10, with no traffic of g, so the node never registered it. known_at(g) stays
+// at slot 11 and goes at slot 12, when the window passes g's slot. h, which neither the type nor the
+// registry places, keeps its known_at.
+func TestStartDelayKnownPassed(t *testing.T) {
+	g, h := rigGroup(1), rigGroup(2)
+	r := newNodeRig(t, Config{Duty: DutyForward, RNode: 2, LiveWindow: 2, StartDelay: 100 * time.Millisecond},
+		func() Queue { return NewQueue(64, nil) }, "B", "C")
+	r.slots = map[GroupID]uint64{g: 10}
+	r.n.AdvanceSlot(r.now, 10)
+	r.n.Known(r.now, g)
+	r.n.Known(r.now, h)
+	if _, ok := r.n.regSlot[g]; ok {
+		t.Fatal("Known registered g")
+	}
+	for _, tc := range []struct {
+		slot uint64
+		g    bool
+	}{{10, true}, {11, true}, {12, false}} {
+		r.n.AdvanceSlot(r.now, tc.slot)
+		_, hasG := r.n.knownAt[g]
+		_, hasH := r.n.knownAt[h]
+		if hasG != tc.g || !hasH {
+			t.Errorf("slot %d: known_at of g %v, of h %v; want %v, true", tc.slot, hasG, hasH, tc.g)
+		}
+	}
+}
+
+// TestPushPhaseRowPassed: with a live window of 2 slots and both groups placed at slot 10, p's cell
+// 1 of column 3 is the node's first chunk of the column and, through its projection, of row 1, which
+// the node never registers. Both first chunks stay at slot 11 and go at slot 12: the column's with
+// its expiry, the row's when the window passes its slot.
+func TestPushPhaseRowPassed(t *testing.T) {
+	r := phaseCellRig(t, Config{PushPhase: time.Second, LiveWindow: 2})
+	var key [32]byte
+	key[0] = 7
+	gc, gr := NewGroupID(TypeColumn, key, 3), NewGroupID(TypeRow, key, 1)
+	r.slots = map[GroupID]uint64{gc: 10, gr: 10}
+	r.n.AdvanceSlot(r.now, 10)
+	r.frame("p", rigCell(gc, 1))
+	if _, ok := r.n.regSlot[gr]; ok {
+		t.Fatal("the row was registered")
+	}
+	for _, tc := range []struct {
+		slot uint64
+		has  bool
+	}{{10, true}, {11, true}, {12, false}} {
+		r.n.AdvanceSlot(r.now, tc.slot)
+		_, hasC := r.n.firstChunk[gc]
+		_, hasR := r.n.firstChunk[gr]
+		if hasC != tc.has || hasR != tc.has {
+			t.Errorf("slot %d: first chunk of the column %v, of the row %v; want %v", tc.slot, hasC, hasR, tc.has)
+		}
 	}
 }
 

@@ -215,7 +215,8 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 // beyond the budget (MeshBeyond), and offers it to the rest, less what offerBits drops; never to the
 // sender, which with SenderInForward may still take a place of the budget. Past the group's push
 // phase (Config.PushPhase) it pushes to none: the peers forward chooses from are offered it, and the
-// host's peers beyond the budget get nothing from the forward. c joins the gossip's history.
+// host's peers beyond the budget get no push from the forward (one that is also in the host's pool
+// is offered it, as a pool peer). c joins the gossip's history.
 func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
 	n := e.n
 	for _, x := range acting { // on each axis the arrival acts on, with its own type (R4)
@@ -300,6 +301,7 @@ func (e nodeChunkEnv[P]) ClosePromises(g GroupID, i uint32) {
 	}
 }
 func (e nodeChunkEnv[P]) Tie(p P, c Chunk) {
+	e.n.noteKnown(c.Group) // a twin tied ahead of its gate meets no meetGate: its group is known here
 	e.n.count(nrTieWait)
 	e.n.ties.Tie(nodeTieEnv[P](e), p, c, 0)
 }

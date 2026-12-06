@@ -157,8 +157,10 @@ type Config struct {
 	// index, without the IHAVE limits or the host's RequestPolicy. It asks nothing for a group that
 	// expired or whose pull stopped, nor for one whose gate is shut or whose gate's opening is still
 	// in progress: that opening asks its ledger. A claim's probe is not delayed. known_at goes with
-	// the group's expiry, or, for a group the node holds none of, at the OfferTTL sweep once no start
-	// timer waits for the group and no peer offers it any more. Zero: none.
+	// the group's expiry, or when the live window passes the group's slot, or, for a group the node
+	// holds none of, at the OfferTTL sweep once no start timer waits for the group and no peer offers
+	// it any more. A limit, with LiveWindow 0: a group whose last offer the sweep takes while its start
+	// timer waits keeps known_at, as the sweep doesn't visit it again. Zero: none.
 	StartDelay time.Duration
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).

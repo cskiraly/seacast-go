@@ -84,7 +84,9 @@ func (n *Node[P]) registrySlot(g GroupID) (uint64, bool) {
 // AdvanceSlot moves the node's current slot to slot, and says whether it moved: a lower slot is
 // ignored, as the window only moves forward. The tombstones the window has passed go; then each
 // group met whose slot has left the window expires (Expire), and its tombstone goes with it, the
-// window keeping it out. The groups whose tombstones went are forgotten, in the groups' order.
+// window keeping it out. The groups whose tombstones went are forgotten, in the groups' order. Last,
+// what the push phase and the start delay keep of a passed group no expiry reached goes
+// (forgetPassedPhase).
 func (n *Node[P]) AdvanceSlot(now time.Time, slot uint64) bool {
 	n.now = now
 	if n.slotKnown && slot < n.slot {
@@ -124,6 +126,7 @@ func (n *Node[P]) AdvanceSlot(now time.Time, slot uint64) bool {
 	for g := range passed {
 		delete(n.regSlot, g)
 	}
+	n.forgetPassedPhase(slot)
 	return true
 }
 

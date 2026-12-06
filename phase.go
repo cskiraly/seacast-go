@@ -144,3 +144,25 @@ func (n *Node[P]) forgetPhase(g GroupID) {
 	delete(n.knownAt, g)
 	delete(n.startArmed, g)
 }
+
+// forgetPassedPhase drops what PushPhase and StartDelay keep of each group whose slot the live
+// window has passed at slot (forgetPhase), where no expiry did: a group the node never registered,
+// which AdvanceSlot's expiry doesn't visit (the host's Known before any traffic of it, or a row the
+// node stored only through a column's projection). A group neither its type nor the registry places
+// keeps it. A start timer still armed for such a group asks nothing (startEnded finds it expired).
+func (n *Node[P]) forgetPassedPhase(slot uint64) {
+	passed := func(g GroupID) bool {
+		s, ok := n.registrySlot(g)
+		return ok && s+n.cfg.LiveWindow <= slot
+	}
+	for g := range n.knownAt {
+		if passed(g) {
+			n.forgetPhase(g)
+		}
+	}
+	for g := range n.firstChunk {
+		if passed(g) {
+			n.forgetPhase(g)
+		}
+	}
+}
