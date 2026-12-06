@@ -54,6 +54,14 @@
 //     a batch that Send was queueing when its link went down may still reach a newer stream.
 //   - The binding cannot reset a peer's Waggle stream. A violation is reported and the message
 //     dropped, but the stream stays, and a link that failed a write can come back on the same stream.
+//
+// This package's name is also go-waggle's, so a program that imports both names one of them, as
+// this package names go-waggle:
+//
+//	import (
+//		"github.com/cskiraly/seacast-go/bindings/waggle"
+//		gw "github.com/sukunrt/go-waggle/waggle"
+//	)
 package waggle
 
 import (
