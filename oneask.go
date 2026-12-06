@@ -105,16 +105,17 @@ func (n *Node[P]) oneAskFree(g GroupID) {
 	}
 }
 
-// retryWaiting asks g's retries that found no announcer free, in the order they waited, through
-// RetryOffer, which passes over one held, in flight or of a group whose pull stopped or that
-// expired, and drops it. A retry that finds none free again keeps its place. It returns the asks
-// made.
+// retryWaiting asks g's retries that found no announcer free, in the order they waited (with
+// RarestAsks, those the fewest peers offered first), through RetryOffer, which passes over one
+// held, in flight or of a group whose pull stopped or that expired, and drops it. A retry that
+// finds none free again keeps its place. It returns the asks made.
 func (n *Node[P]) retryWaiting(g GroupID) int {
 	k := slices.IndexFunc(n.oneWait, func(c cappedGroup) bool { return c.g == g })
 	if k < 0 {
 		return 0
 	}
 	idx := n.oneWait[k].idx
+	n.rarestFirst(g, idx)
 	var keep []uint32
 	made := 0
 	for _, i := range idx {

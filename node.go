@@ -488,6 +488,7 @@ func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 		}
 		idx := fr.recordOffer(h)
 		drawOrder(idx, nodeOfferEnv[P]{n})
+		n.rarestFirst(h.Group, idx)
 		for _, i := range idx {
 			fr.selectChunk(OfferCandidate{Cell: Projection{Group: h.Group, Index: i}})
 		}

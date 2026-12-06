@@ -110,6 +110,13 @@ type Config struct {
 	// retries are asked, then its held-back indices while the ask cap has room; the heartbeat asks
 	// them too.
 	OneAskPerPeer bool
+	// RarestAsks: of the indices of a group the node asks for together (an offer's candidates, the
+	// indices held back and taken up again, the retries that waited for a free announcer), those the
+	// fewest peers offered go first, and ties keep the order they had (EIP-8529's Request: "SHOULD
+	// first request the chunks that the fewest of its peers announced"). A chunk's count is the peers
+	// whose offer of it the node keeps (Offers.Count). Off: an offer's indices go in the order drawn,
+	// the others in the order held.
+	RarestAsks bool
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool

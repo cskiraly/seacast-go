@@ -67,8 +67,8 @@ func (n *Node[P]) askCapAllows(g GroupID, i uint32) bool {
 	return false
 }
 
-// askCapRefill asks g's indices held back, by the cap or by one ask per peer, in the order held,
-// while the cap (if on) has room, each through RetryOffer, which passes over one held, in flight or
+// askCapRefill asks g's indices held back, by the cap or by one ask per peer, in the order held
+// (with RarestAsks, those the fewest peers offered first), while the cap (if on) has room, each through RetryOffer, which passes over one held, in flight or
 // of a group whose pull stopped, and picks its announcer. An index leaves the list once RetryOffer
 // has run for it, unless, with OneAskPerPeer, it found no announcer free; the group leaves once its
 // list is empty, or when its pull stopped or it expired. It returns the asks made.
@@ -82,6 +82,7 @@ func (n *Node[P]) askCapRefill(g GroupID) int {
 		return 0
 	}
 	idx := n.capped[k].idx
+	n.rarestFirst(g, idx)
 	var keep []uint32
 	done, made := 0, 0
 	for _, i := range idx {

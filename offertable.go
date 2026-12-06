@@ -161,6 +161,18 @@ func (o *Offers[P]) Forget(p P) {
 	delete(o.listed, p)
 }
 
+// Count is the number of peers whose offer of chunk i of g is kept, in a chunk's ordered list or
+// not.
+func (o *Offers[P]) Count(g GroupID, i uint32) int {
+	k := 0
+	for _, byGroup := range o.offered {
+		if b := byGroup[g]; b != nil && b.Has(i) {
+			k++
+		}
+	}
+	return k
+}
+
 // Indices is offered[p][g]: the indices of g that p offered, in index order.
 func (o *Offers[P]) Indices(p P, g GroupID) []uint32 {
 	if b := o.offered[p][g]; b != nil {
