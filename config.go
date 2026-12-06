@@ -125,13 +125,18 @@ type Config struct {
 	RarestAsks bool
 	// HashRank: choose_push's tie-break (PushChoice.Rank) is the node's own, at the source and at a
 	// relay: the first 8 bytes, big-endian, of SHA-256 of the chunk's group id, its index (4 bytes,
-	// big-endian) and the peer's node id (the host's NodeIDs), larger first, so that peers tied on
-	// what they hold are taken in a different order for each chunk (seacast-lite.md §5.3's
-	// tiebreak; seacast-rs hashes the chunk id's bytes instead). It replaces a Draws authority's rank
-	// and keeps its draws. A peer whose node id the host doesn't know ranks 0; the driver knows one
-	// only after Driver.NodeIDs, which the Waggle binding always calls (its Config.NodeID, or
-	// DefaultNodeID). Off: the Draws authority's rank, or 0 without one (ties go to the larger peer).
-	// NewNode panics when the host has no NodeIDs.
+	// big-endian) and the peer's node id (the host's NodeIDs), larger first, so that the order of
+	// peers tied on what they hold may differ from chunk to chunk (seacast-lite.md §5.3's tiebreak;
+	// seacast-rs hashes the chunk id's bytes instead). It replaces a Draws authority's rank and keeps
+	// its draws. At the source, which doesn't draw, the rank decides which of the tied peers are
+	// pushed to. A relay draws its pushes among the peers at or below the median count, so with a
+	// uniform draw (the node's own) the rank orders only that draw's pool and the peers behind it.
+	// A peer whose node id the host doesn't know ranks 0. NewNode panics when the host has no
+	// NodeIDs. Of the bindings, Waggle's always gives node ids (it calls Driver.NodeIDs with its
+	// Config.NodeID, or DefaultNodeID); gossipsub's host has no NodeIDs, so its New panics; stream's
+	// driver has NodeIDs but knows no id unless the application calls Driver().NodeIDs before Run,
+	// and without that every rank is 0 (ties go to the larger peer, as off). Off: the Draws
+	// authority's rank, or 0 without one (ties go to the larger peer).
 	HashRank bool
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).

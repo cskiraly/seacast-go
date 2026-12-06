@@ -220,7 +220,8 @@ func offerBits[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g Gro
 }
 
 // pushChoice is choose_push's draws for chunk i of g, the Draws authority's or the node's own, with
-// HashRank's rank in place of theirs when it is set. Each peer's rank is hashed once per choice.
+// HashRank's rank in place of theirs when it is set. A peer's rank is hashed at most once per
+// choice, when the choice first asks for it.
 func (n *Node[P]) pushChoice(g GroupID, i uint32) PushChoice[P] {
 	c := n.draws.PushChoice(g, i)
 	if n.cfg.HashRank {
