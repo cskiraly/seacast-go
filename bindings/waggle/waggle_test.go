@@ -692,8 +692,9 @@ func (projectingCell) Project(c seacast.Chunk) []seacast.Projection {
 
 // TestBindingLoneColumn runs the column alone on nodes without relations, on a line of three libp2p
 // hosts over Waggle, with a column type that doesn't project: a column published at one end reaches
-// the other, each node completes it once, with no fault, and every link stays up. (New refuses a
-// column type that projects: its cells fill rows, which such a node has no topic for.)
+// the other, each node completes it once, with no fault, and each node has its peers linked at the
+// end (a link that went down and came back between the checks also passes). (New refuses a column
+// type that projects: its cells fill rows, which such a node has no topic for.)
 func TestBindingLoneColumn(t *testing.T) {
 	nt := newNetWith(t, 3, func(i int, cfg *waggle.Config) {
 		cfg.Types = []seacast.TypeID{seacast.TypeColumn}

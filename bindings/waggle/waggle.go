@@ -263,10 +263,10 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	cfg.Types, cfg.Attached = slices.Clone(cfg.Types), maps.Clone(cfg.Attached)
 	// A node runs the payload alone, as before it ran several types; several types with its own
 	// relations: it then sends a JOIN per type and counts a link joined per type, which a node without
-	// relations doesn't; or, without relations, one type other than the payload, the columns and the
-	// rows, which it takes every link as joined on (seacast.Config.LoneType) and its Registry must
-	// run. A cell of a type that projects (seacast.Projector) may fill the other cell type's groups,
-	// so such a type doesn't run without the other's topic; a cell type that doesn't project does. The
+	// relations doesn't; or, without relations, one type other than the payload, which it takes every
+	// link as joined on (seacast.Config.LoneType) and its Registry must run. A cell of a type that
+	// projects (seacast.Projector) may fill the other cell type's groups, so such a type doesn't run
+	// without the other's topic; a cell type that doesn't project does. The
 	// gate of a control topic, with relations, waits for one JOIN per peer, so it takes the payload
 	// alone; without relations there is no gate, and a lone type may have a control topic as the
 	// payload may.
