@@ -330,3 +330,41 @@ func TestNodeRefusesColours(t *testing.T) {
 		newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "B")
 	}
 }
+
+// TestNodeLoneType: a node without relations and without a host mesh takes every link as joined on
+// its LoneType and on no other type, keeps its relations' types as that one, and its heartbeat's
+// gossip goes to each link (a receiving node: one that forwards pushes to each instead). With
+// Relations, or on a host mesh, a LoneType other than the payload is refused.
+func TestNodeLoneType(t *testing.T) {
+	const aggregates TypeID = 3
+	refused := func(cfg Config, host Host) (r any) {
+		defer func() { r = recover() }()
+		NewNode[string](cfg, host, nil, nil)
+		return nil
+	}
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3}
+	if r := refused(Config{LoneType: aggregates, Relations: true, RelationParams: params}, nil); r == nil {
+		t.Error("a LoneType with relations was made")
+	}
+	if r := refused(Config{LoneType: aggregates}, &meshHost{}); r == nil {
+		t.Error("a LoneType on a host mesh was made")
+	}
+	if r := refused(Config{Relations: true, RelationParams: params}, nil); r != nil {
+		t.Errorf("the payload with relations was refused: %v", r)
+	}
+	for _, lone := range []TypeID{TypePayload, aggregates} {
+		r := newNodeRig(t, Config{LoneType: lone}, func() Queue { return NewQueue(8, nil) }, "B", "C")
+		n := r.n
+		for _, typ := range []TypeID{TypePayload, aggregates, TypeColumn} {
+			if got := n.joined("B", typ); got != (typ == lone) {
+				t.Errorf("LoneType %d: B joined on type %d: %v, want %v", lone, typ, got, typ == lone)
+			}
+		}
+		if got := n.relTypes(); !slices.Equal(got, []TypeID{lone}) {
+			t.Errorf("LoneType %d: the relations' types %v, want [%d]", lone, got, lone)
+		}
+		if got := (nodeGossipEnv[string]{n}).Eligible(); !slices.Equal(got, []string{"B", "C"}) {
+			t.Errorf("LoneType %d: the gossip's links %v, want [B C]", lone, got)
+		}
+	}
+}

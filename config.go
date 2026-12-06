@@ -26,6 +26,11 @@ type Config struct {
 	// JoinPush: on a host mesh, each relation the host's mesh opens (a GRAFT a frame carries that the
 	// mesh committed, or RelationOpened) runs join_push, as the node's own relations always do.
 	JoinPush bool
+	// LoneType is the type of a node that runs one type other than the payload, without relations and
+	// without a host mesh: every link counts as joined to it (§4.1's joined), as it would to the
+	// payload, and the heartbeat's gossip goes to the links joined to it. Zero: the payload, as
+	// before. NewNode panics on another type with Relations or on a host mesh.
+	LoneType TypeID
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
 	RelationParams RelationParams
 	ForkDigest     [4]byte
