@@ -5,12 +5,13 @@ This file says what each release of seacast-go changed. The bindings are modules
 
 ## v0.7.1
 
-v0.7.1 changes no code and no API. It rewrites the README, moves the release history into this file, and
-corrects and adds documentation: the package overview, comments that still described the go-libp2p-pubsub fork the
-core came from, comments on exported names that had none, and what a node keeps of a chunk it is given. CI now tests
-each module on its own and the bindings against the core in the same checkout, with the race detector and
-staticcheck; builds a program that imports every package as an importer would, with the README's `replace` line; and
-runs on pull requests and on tags too.
+v0.7.1 changes no library code and no API; it removes three unused test helpers (`hexBytes`, `le32` and `header`).
+It rewrites the README, moves the release history into this file, and corrects and adds documentation: the package
+overview, comments that still described the go-libp2p-pubsub fork the core came from, comments on exported names that
+had none, and what a node keeps of a chunk it is given. CI now tests each module on its own, with staticcheck and the
+race detector; tests the bindings against the core in the same checkout, with the race detector; and builds a program
+that imports the six public packages from the checkout as an importer would, with the README's `replace` line. It
+runs on every pull request, not only those to `main`, and on tags too.
 
 Bindings: `bindings/gossipsub/v0.3.1` and `bindings/waggle/v0.4.1` (comments only; each still requires v0.7.0).
 

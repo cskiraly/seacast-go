@@ -41,26 +41,37 @@ go-libp2p's requirements enter the builds of only the programs that use one.
 | Module | Binding (`seacast-bindings.md`) | What it does |
 |---|---|---|
 | `bindings/stream` | §2, the libp2p stream binding | Runs the protocol on a libp2p stream of its own, `/seacast/2.0.0`. |
-| `bindings/waggle` | §3, the Waggle binding | Carries SEACAST's encoding in Waggle's `ObjectPieces`, a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). Experimental: it runs the payload, or several types on a node with relations, and go-waggle's API limits its recovery from a failed write (see its package documentation). |
+| `bindings/waggle` | §3, the Waggle binding | Carries SEACAST's encoding in Waggle's `ObjectPieces`, by default a topic per object type, on [go-waggle](https://github.com/sukunrt/go-waggle). Experimental: it runs the payload, or several types on a node with relations and with no control topic (`SplitNone`), and go-waggle's API limits its recovery from a failed write (see its package documentation). |
 | `bindings/gossipsub` | §4, the gossipsub binding | Runs the node inside go-libp2p-pubsub's gossipsub router. Chunks travel as gossipsub messages, and holdings, offers and asks as message ids in gossipsub's control fields. Experimental, and it needs a fork of go-libp2p-pubsub (below). |
+
+Pick the binding by what your program runs already. The stream binding needs only a libp2p host. The Waggle binding
+is for a program that runs Waggle. The gossipsub binding is for a program that runs gossipsub and can take the fork.
+Add the one you pick:
 
 ```
 go get github.com/cskiraly/seacast-go/bindings/stream
 go get github.com/cskiraly/seacast-go/bindings/waggle
-go get github.com/cskiraly/seacast-go/bindings/gossipsub
 ```
 
 ### The gossipsub binding needs a `replace`
 
 The gossipsub binding runs the node through router hooks (`RouterHooks`) that no go-libp2p-pubsub release has yet.
 A fork adds them to upstream v0.19.0. Go applies a `replace` directive only in the main module, the one whose go.mod
-you build from, so the binding's own `replace` does not reach your build. Add the same line to your go.mod:
+you build from (or, in a workspace, the workspace's modules and its go.work), so the binding's own `replace` does not
+reach your build. Add the same line to your go.mod (or your go.work) first:
 
 ```
 replace github.com/libp2p/go-libp2p-pubsub => github.com/cskiraly/go-libp2p-pubsub v0.17.1-0.20261130221020-de8231cf19c3
 ```
 
-Without it, the build fails with errors such as `undefined: pubsub.RouterHooks` and `undefined: pubsub.HookHandle`.
+Then add the binding:
+
+```
+go get github.com/cskiraly/seacast-go/bindings/gossipsub
+```
+
+Without the `replace`, the build fails with errors such as `undefined: pubsub.RouterHooks` and `undefined:
+pubsub.HookHandle`.
 
 ## How the pieces fit
 
@@ -68,18 +79,25 @@ The root package `seacast` holds the node. It does no I/O and names no transport
 
 - **`Node`** (`NewNode`) holds the protocol's state for one node and applies its rules. The binding calls it from one
   goroutine, with what happened and when. Links come and go (`LinkUp`, `AttachQueue`, `LinkDown`), frames arrive
-  (`Frame`, or `Begin` for a binding that hands over a frame's parts one by one), the application publishes
-  (`Publish`), and the host's own validation reports back (`Admit`, `Validated`, `Delivered`). The node keeps its
-  timers itself: the binding calls `Tick` at `Deadline`.
-- **`Writer`** (`NewWriter`) is the node's outgoing side. It keeps one queue per link, applies the protocol's filter
-  at the write (a chunk the peer holds is not sent, a settled probe is not written), shares the room the writes
-  take, and reports each write's outcome, which the binding hands back to the node (`Written`). The binding's writer
-  goroutines take batches from it (`Poll` or `Dispatch`, then `Finalize` and `Done`).
+  (`Frame`, or `Begin` for a binding that hands over a frame's parts one by one), and the application publishes
+  (`Publish`). A host that validates chunks in a pipeline of its own, with its own seen cache, takes each chunk
+  through the node's checks around that pipeline (`Admit`, then `Validated`, `PreDeliver` and `Delivered`). The node
+  keeps its timers itself: the binding calls `Tick` at `Deadline`.
+- **`Writer`** (`NewWriter`) is the node's outgoing side. It keeps one queue per link, filters at the write (with
+  `WriterConfig.Cancel`, a chunk the peer has come to hold is not sent; a settled probe is not written), shares the
+  room the writes take, and reports each write's outcome, which the binding hands back to the node (`Written`). The
+  binding takes batches from it (`Poll`, or `Dispatch` on a writer goroutine of its own, then `Finalize` and
+  `Done`).
 - **`Host`** is the binding's side: where the node's events go (`Event`), and a chunk's id (`ChunkID`). A host may
   also provide its own seen cache, chunk store and random draws, which replace the node's defaults. With a
   `Validator` it runs level 1 off the node's goroutine (the verdicts come back through `Verified`), and with a
   `DecodeWorker` it runs the decode there (the results come back through `Decoded`). The host's methods answer at
   once and never call back into the node.
+
+The application gives the node its object types (a `Registry` of `ObjectType`s: each type's counts, how its chunks
+are checked and, with a `Decoder`, how its groups decode) and, to publish, a group's chunks in order
+(`PublishInput`). Cutting an object into chunks and committing to them is the application's; the node carries the
+chunks and has their type check them.
 
 Two more packages sit beside it. Package `wire` holds the messages, their ids and their byte encoding
 (`seacast-bindings.md` §1), with the libp2p stream binding's frame (§2.2); `seacast` names the messages through
@@ -87,10 +105,10 @@ aliases, so a `seacast.Chunk` is a `wire.Chunk`. Package `driver` runs a node an
 binding whose frames carry SEACAST's messages, as the stream and Waggle bindings do: it keeps the node's goroutine and
 timers, and a writer goroutine per link, and the binding gives it links and the messages it reads.
 
-The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
-needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
-specified and not yet implemented. The root's `sampling.go` holds what only sampling needs, and `payload.go` what the
-node runs for the payload alone.
+The node runs broadcast and sampling with one state machine, and most of its code serves both. A node keeps and
+answers standing requests, but most of a sampler's side (coverage, routed requests, the repair sample after a verified
+claim) is specified and not yet implemented, so what only sampling needs is small today; the root's `sampling.go`
+holds it.
 
 The [package documentation](https://pkg.go.dev/github.com/cskiraly/seacast-go) has the details.
 
