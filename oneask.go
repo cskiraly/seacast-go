@@ -11,16 +11,18 @@ import (
 // subject to the rule (on an offer, the retry, the IHAVE limits' and the ask cap's held-back asks,
 // a gate's opening, the last resort) but a claim's probe.
 //
-// On an offer, the peer is asked for the first index drawn that may be asked, if it has no ask of
-// the group open; the others are held back, on the ask cap's list (Node.capped). A retry, or a
-// held-back ask, goes to an announcer with no ask of the group open (RetryOffer's Outstanding),
-// the one Pick names: one not tried before it one that was, so the peer that failed comes last. A
-// retry with no announcer free waits for the next one to come free (Node.oneWait); a held-back
-// ask stays on its list. A peer comes free for a group when its chunk arrives, and when its ask's
-// window has run, at the ask's retry timer: the node then asks the group's waiting retries first,
-// uncapped as retries are, then its held-back indices while the ask cap has room, each of an
-// announcer with no ask of the group open (with RarestAsks, together, and with the retry whose
-// window ran, the fewest offered first: rarest.go). The heartbeat asks them too.
+// On an offer, the peer is asked for the first index drawn (with RarestAsks, the first in its
+// order) that may be asked, if it has no ask of the group open; the others are held back, on the
+// ask cap's list (Node.capped). A retry, or a held-back ask, goes to an announcer with no ask of the
+// group open (RetryOffer's Outstanding), the one Pick names: one not tried before it one that was,
+// so the peer that failed comes last. A retry with no announcer free waits for the next one to come
+// free (Node.oneWait); a held-back ask stays on its list. A peer comes free for a group when its
+// chunk arrives, and when its ask's window has run. At the chunk's arrival, and at the ask's retry
+// timer (RetrySlack after the window, by when the peer may have taken another ask of the group),
+// the node asks the group's waiting retries first, uncapped as retries are, then its held-back
+// indices while the ask cap has room, each of an announcer with no ask of the group open (with
+// RarestAsks, together, and with the timer's retry, the fewest offered first: rarest.go). The
+// heartbeat asks them too.
 
 // peerGroup names a peer's asks of one group.
 type peerGroup[P comparable] struct {
@@ -94,10 +96,11 @@ func (n *Node[P]) oneAskArrived(p P, g GroupID, i uint32) {
 	}
 }
 
-// oneAskFree is a peer come free for g, with OneAskPerPeer: due, the index whose ask's window has
-// run at its retry timer, if that freed the peer, is retried, and g's waiting retries and held-back
-// indices are asked (takeUp), each of an announcer with no ask of g open. The asks made of the
-// waiting retries and the held-back indices count OneAskFreed.
+// oneAskFree is a peer come free for g, with OneAskPerPeer, at its chunk's arrival or at its ask's
+// retry timer (where the peer may have taken another ask of g since the window ran): due, the index
+// whose retry timer this is, is retried, and g's waiting retries and held-back indices are asked
+// (takeUp), each of an announcer with no ask of g open. The asks made of the waiting retries and the
+// held-back indices count OneAskFreed.
 func (n *Node[P]) oneAskFree(g GroupID, due ...uint32) {
 	if !n.cfg.OneAskPerPeer {
 		return

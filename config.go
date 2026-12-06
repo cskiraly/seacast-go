@@ -103,22 +103,25 @@ type Config struct {
 	AskCapH int
 	// OneAskPerPeer keeps at most one ask of a group open at each peer: an ask is open from when it
 	// is made until its chunk arrives from that peer or Window has run since. Every ask is subject
-	// to it but a claim's probe. On an offer the peer is asked for one index, the first drawn that may
-	// be asked; the others are held back on the ask cap's list. A retry goes to an announcer with no
-	// ask of the group open, and with none waits for one to come free. When a peer comes free for a
-	// group (its chunk arrived, or its ask's window ran, at the ask's retry), the group's waiting
-	// retries are asked, then its held-back indices while the ask cap has room (with RarestAsks,
-	// together, and with the retry); the heartbeat asks them too.
+	// to it but a claim's probe. On an offer the peer is asked for one index, the first drawn (with
+	// RarestAsks, the first in its order) that may be asked; the others are held back on the ask
+	// cap's list. A retry goes to an announcer with no ask of the group open, and with none waits for
+	// one to come free. When a peer comes free for a group (its chunk arrived, or its ask's window
+	// ran, taken up at the ask's retry), the group's waiting retries are asked, then its held-back
+	// indices while the ask cap has room (with RarestAsks, together, and with the retry); the
+	// heartbeat asks them too.
 	OneAskPerPeer bool
 	// RarestAsks: of the indices of a group the node asks for together, those the fewest peers
 	// offered go first, and ties keep the order they had (EIP-8529's Request: "SHOULD first request
 	// the chunks that the fewest of its peers announced"). That is an offer's candidates (after their
 	// draw, or the host's order in SelectOffers), a gate's ledger, the IHAVE limits' held-back asks
-	// at the heartbeat, and, together, a retry whose ask's window ran, the retries waiting for a free
-	// announcer and the indices held back (rarest.go). A chunk's count is the peers whose offer of it
-	// the node keeps (Offers.Count). A list the node keeps stays in the order of its last sort, so
-	// later ties keep that order. Off: an offer's indices go in the order drawn, a ledger in index
-	// order, and the others in the order held, the retries before the held-back indices.
+	// at the heartbeat, and, together, the retries waiting for a free announcer and the indices held
+	// back, with OneAskPerPeer also with the retry whose ask's window ran (rarest.go). Without
+	// OneAskPerPeer that retry runs alone, and the retries of OfferTTL's sweep and the last resort's
+	// asks keep their own order. A chunk's count is the peers whose offer of it the node keeps
+	// (Offers.Count). A list the node keeps stays in the order of its last sort, so later ties keep
+	// that order. Off: an offer's indices go in the order drawn, a ledger in index order, and the
+	// others in the order held, the retries before the held-back indices.
 	RarestAsks bool
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).

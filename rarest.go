@@ -6,13 +6,14 @@ import (
 )
 
 // Rarest-first asks (Config.RarestAsks, EIP-8529's Request rule: "SHOULD first request the chunks
-// that the fewest of its peers announced"). Every request the node makes of a group goes in that
-// order: an offer's candidates (Frame, after their draw; SelectOffers, after the host's), the
-// indices a gate's opening retries (its ledger), the IHAVE limits' held-back asks at the heartbeat,
-// and, together, a retry whose ask's window has run, the retries waiting for an announcer free and
-// the indices held back (takeUpRarest). A chunk's count is how many peers' offers of it the node
-// keeps (Offers.Count). Ties keep the order they had, which for a list the node keeps is the order
-// of its last sort.
+// that the fewest of its peers announced"). These go in that order, within each group: an offer's
+// candidates (Frame, after their draw; SelectOffers, after the host's), the indices a gate's opening
+// retries (its ledger), the IHAVE limits' held-back asks at the heartbeat, and the indices held back
+// and the retries waiting for an announcer free, taken up together (takeUpRarest), with OneAskPerPeer
+// also with the retry whose ask's window has run. Without OneAskPerPeer that retry runs alone. The
+// retries of OfferTTL's sweep and the last resort's asks keep their own order. A chunk's count is how
+// many peers' offers of it the node keeps (Offers.Count). Ties keep the order they had, which for a
+// list the node keeps is the order of its last sort.
 
 // takeUp asks what the node keeps of g when a peer may have come free for it (a chunk of g arrived,
 // an ask's window ran) or room opened under the ask cap: due, the indices whose ask's window has
@@ -47,11 +48,13 @@ const (
 // takeUpRarest is takeUp with RarestAsks: due, g's waiting retries and its held-back indices go
 // together, those the fewest peers offered first; ties go due first, then waiting, then held back,
 // each list in its order. Each is asked as retry, retryWaiting or askCapRefill would ask it, and
-// kept as they would keep it: a retry (due or waiting) that finds no announcer free waits, one due
-// counting OneAskHeld and arming the heartbeat as RetryLater would; a held-back index with no
-// announcer free stays held, and so does every held-back index after the first that finds the ask
-// cap full. A group whose pull stopped or that expired has its held-back indices dropped, as
-// askCapRefill drops them. It returns the asks made of the waiting retries and held-back indices.
+// kept and counted as they would: a retry (due or waiting) that finds no announcer free waits, one
+// due counting OneAskHeld and arming the heartbeat as RetryLater would, and RetryDeferred twice, as
+// retry and then retryWaiting would, unless it was waiting already (then it is tried twice here
+// too); a held-back index with no announcer free stays held, and so does every held-back index
+// after the first that finds the ask cap full. A group whose pull stopped or that expired has its
+// held-back indices dropped, as askCapRefill drops them. It returns the asks made of the waiting
+// retries and held-back indices.
 func (n *Node[P]) takeUpRarest(g GroupID, due []uint32) int {
 	items := make([]takeUpItem, 0, len(due))
 	for _, i := range due {
@@ -101,6 +104,11 @@ func (n *Node[P]) takeUpRarest(g GroupID, due []uint32) int {
 		env := nodeRetryEnv[P]{n: n, why: AskWhyRetry, wait: &wait}
 		if _, ok := RetryOffer(env, &n.asks, g, it.i, n.now, n.cfg.Window); ok && it.from == fromWaiting {
 			made++
+		}
+		if wait && it.from == fromDue && (kw < 0 || !slices.Contains(n.oneWait[kw].idx, it.i)) {
+			// takeUp off retries it again at once among the waiting retries, where it waits again: the
+			// second deferral is counted here too, so that RetryDeferred is the same on and off.
+			n.count(nrRetryDeferred)
 		}
 		if wait && !slices.Contains(waiting, it.i) {
 			waiting = append(waiting, it.i)
@@ -154,7 +162,8 @@ func (n *Node[P]) takeUpAll() {
 
 // rarestWithin orders xs, each the chunk key names, so that within each group the chunks the fewest
 // peers offered (count) go first: a group's items take the places its items had, and ties keep
-// their order. It sorts xs in place, and counts each chunk once.
+// their order. It sorts xs in place. It counts each chunk of a group with two items or more once,
+// and no other.
 func rarestWithin[T any](xs []T, key func(T) chunkKey, count func(GroupID, uint32) int) {
 	if len(xs) < 2 {
 		return

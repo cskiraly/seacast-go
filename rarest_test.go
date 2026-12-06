@@ -190,14 +190,14 @@ func TestRarestWithin(t *testing.T) {
 func TestRarestAsksTimeout(t *testing.T) {
 	g := rigGroup(1)
 	for _, tc := range []struct {
-		on, offer6  bool
-		want        []string
-		wait        []uint32
-		held, freed int
+		on, offer6            bool
+		want                  []string
+		wait                  []uint32
+		held, freed, deferred int
 	}{
-		{true, true, []string{"6"}, []uint32{0}, 2, 1},
-		{false, true, []string{"0"}, nil, 1, 0},
-		{true, false, []string{"0"}, nil, 0, 0}, // the retry asked: not counted freed
+		{true, true, []string{"6"}, []uint32{0}, 2, 1, 2}, // the retry of 0 waits: deferred twice, as off would
+		{false, true, []string{"0"}, nil, 1, 0, 1},        // 6's refill waits for B
+		{true, false, []string{"0"}, nil, 0, 0, 0},        // the retry asked: not counted freed
 	} {
 		r, counts := rarestRig(t, tc.on, "B", "C")
 		r.n.cfg.Promise = r.n.cfg.Window
@@ -226,16 +226,57 @@ func TestRarestAsksTimeout(t *testing.T) {
 		if got := r.asked("C", g); len(got) != 0 {
 			t.Errorf("RarestAsks %v: asked C for %v while busy", tc.on, got)
 		}
-		var wait []uint32
-		if len(r.n.oneWait) == 1 {
-			wait = r.n.oneWait[0].idx
+		var want []cappedGroup
+		if tc.wait != nil {
+			want = []cappedGroup{{g, tc.wait}}
 		}
-		if !slices.Equal(wait, tc.wait) {
-			t.Errorf("RarestAsks %v: waiting %v, want %v", tc.on, wait, tc.wait)
+		if !waitingIs(r.n.oneWait, want) {
+			t.Errorf("RarestAsks %v, 6 offered %v: waiting %v, want %v", tc.on, tc.offer6, r.n.oneWait, want)
 		}
-		if counts["Retry"] != 1 || counts["OneAskHeld"] != tc.held || counts["OneAskFreed"] != tc.freed {
-			t.Errorf("RarestAsks %v, 6 offered %v: Retry %d, want 1; OneAskHeld %d, want %d; OneAskFreed %d, want %d",
-				tc.on, tc.offer6, counts["Retry"], counts["OneAskHeld"], tc.held, counts["OneAskFreed"], tc.freed)
+		if counts["Retry"] != 1 || counts["OneAskHeld"] != tc.held || counts["OneAskFreed"] != tc.freed ||
+			counts["RetryDeferred"] != tc.deferred {
+			t.Errorf("RarestAsks %v, 6 offered %v: Retry %d, want 1; OneAskHeld %d, want %d; OneAskFreed %d, want %d; "+
+				"RetryDeferred %d, want %d", tc.on, tc.offer6, counts["Retry"], counts["OneAskHeld"], tc.held,
+				counts["OneAskFreed"], tc.freed, counts["RetryDeferred"], tc.deferred)
+		}
+	}
+}
+
+// waitingIs says whether the waiting list l is want, groups and indices in order.
+func waitingIs(l, want []cappedGroup) bool {
+	return slices.EqualFunc(l, want, func(a, b cappedGroup) bool { return a.g == b.g && slices.Equal(a.idx, b.idx) })
+}
+
+// TestRarestAsksRetryDeferred: B, the only announcer of 0, was asked for it, and its promise is open
+// when the ask's retry runs (Promise longer than Window + RetrySlack), so the retry waits. Off, the
+// retry defers it and the waiting retries defer it again at once; with RarestAsks it is tried once
+// and counted the same, RetryDeferred 2, so the counter means the same on and off. When 0 was waiting
+// already, both try it twice, and count 2.
+func TestRarestAsksRetryDeferred(t *testing.T) {
+	g := rigGroup(1)
+	for _, tc := range []struct {
+		on, waiting bool
+	}{{true, false}, {false, false}, {true, true}, {false, true}} {
+		r, counts := rarestRig(t, tc.on, "B")
+		r.n.Known(r.now, g)
+		t0 := r.now
+		r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+		if got := r.asked("B", g); !slices.Equal(got, []string{"0"}) {
+			t.Fatalf("RarestAsks %v: asked B for %v, want [0]", tc.on, got)
+		}
+		if tc.waiting {
+			r.n.holdIndex(&r.n.oneWait, g, 0)
+		}
+		r.advance(t0.Add(r.n.cfg.Window + r.n.cfg.RetrySlack + time.Millisecond).Sub(r.now)) // the retry of 0
+		if got := r.asked("B", g); len(got) != 0 {
+			t.Errorf("RarestAsks %v, waiting %v: asked B for %v with its promise open", tc.on, tc.waiting, got)
+		}
+		if !waitingIs(r.n.oneWait, []cappedGroup{{g, []uint32{0}}}) {
+			t.Errorf("RarestAsks %v, waiting %v: waiting %v, want 0 once", tc.on, tc.waiting, r.n.oneWait)
+		}
+		if counts["RetryDeferred"] != 2 || counts["OneAskHeld"] != 1 {
+			t.Errorf("RarestAsks %v, waiting %v: RetryDeferred %d, want 2; OneAskHeld %d, want 1", tc.on, tc.waiting,
+				counts["RetryDeferred"], counts["OneAskHeld"])
 		}
 	}
 }

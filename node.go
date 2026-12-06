@@ -1534,8 +1534,9 @@ func (n *Node[P]) retryFor(g GroupID, i uint32, why AskWhy) {
 
 // retryIn is a retry timer of chunk i of tok's group: the retry runs only in the group's lifetime
 // the timer was armed in. A group that expired since, and came back or not, keeps none of an
-// earlier lifetime's retries. With OneAskPerPeer the ask's window has run, so its peer is free for
-// the group, and the retry goes with the group's waiting retries and held-back indices (oneAskFree).
+// earlier lifetime's retries. With OneAskPerPeer the ask's window has run, so its peer came free for
+// the group (it may have taken another ask of it since), and the retry goes with the group's waiting
+// retries and held-back indices (oneAskFree).
 func (n *Node[P]) retryIn(tok GroupToken, i uint32) {
 	if tok != n.groupToken(tok.Group) {
 		return
