@@ -102,6 +102,23 @@ written for v0.5.0 changes its `Decode` to the new signature. `DecodeJob` change
 `Work` returns the result, which the worker hands to `Decoded` as it is. The gossipsub binding drops a decode's result
 that comes back after a mux removed its driver.
 
+v0.7.0 changes three things a node does by default. With the node's own relations (the stream and Waggle bindings),
+a source offers its chunks to its relation, seacast.md §4.7's `source_pool`, and to every link only when that
+relation is empty; before, it offered each chunk to every link. `Config.SourcePoolLinks` keeps the old pool for
+comparisons. `NewNode` panics on a config with relations and `RelationParams.M` above 1, which its pools, reading
+colour 0 only, would have run wrongly. And `Config.OfferGroupsPerPeer` bounds only a peer's groups whose gate is
+still shut, as §4.3's admitted does: an offer of a group whose gate is open is always kept.
+
+v0.7.0 also adds, each off unless set: a type's custody (`Custody`, `Config.CustodyCounts` and
+`Config.ZeroCustody`), so that a peer's interest in a family's group is derived from its node id (seacast.md §1.1,
+§1.2); a striping source (`Config.Stripe`, §4.7's `candidates_for_source`); a paced source that offers at publish
+(`Config.SourceOffersPublish`); a cap on a group's new asks (`Config.AskCap`); one open ask of a group per peer
+(`Config.OneAskPerPeer`); and the cancel of every chunk queued to a peer that claims the whole group
+(`Config.CancelClaimed`). For measurements: `Config.Trace`, `Node.Relation`, `FamiliesWithDuty`, `JoinOf`, the
+driver's `OnWritten`, the writer's `Popped`, and five counters (`AskCapHeld`, `AskCapRefill`, `OneAskHeld`,
+`OneAskFreed`, `OfferUnadmitted`). The gossipsub binding gains `Config.Stripe`, and the Waggle binding `Config.Read`
+and `Config.Written`.
+
 The node runs broadcast and sampling with one state machine, and most of its code serves both. What only sampling
 needs is small today, since most of sampling (standing WANTs, coverage, routed requests, the repair sample) is
 specified and not yet implemented. Its policy is meant for a package of its own when it lands.
@@ -160,13 +177,13 @@ https://ethresear.ch/t/seacast-fast-lean-sampled-broadcast-for-ethereum-with-an-
 
 To cite this code, give its version:
 
-Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.6.0, 2026-12-01. https://github.com/cskiraly/seacast-go
+Csaba Kiraly. “seacast-go: the core of SEACAST in Go.” v0.7.0, 2026-12-06. https://github.com/cskiraly/seacast-go
 
 ```bibtex
 @software{kiraly2026seacastgo,
   author  = {Csaba Kiraly},
   title   = {seacast-go: the core of {SEACAST} in Go},
-  version = {0.6.0},
+  version = {0.7.0},
   year    = {2026},
   month   = dec,
   url     = {https://github.com/cskiraly/seacast-go}

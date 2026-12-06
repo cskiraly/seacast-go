@@ -2,8 +2,8 @@ cff-version: 1.2.0
 message: "If you use or refer to seacast-go, please cite it as below."
 type: software
 title: "seacast-go: the core of SEACAST in Go"
-version: 0.6.0
-date-released: 2026-12-01
+version: 0.7.0
+date-released: 2026-12-06
 abstract: >-
   SEACAST (Segmented, Encoded, Availability-sampled broadCAST) is a protocol for
   getting Ethereum's objects to many nodes fast, from an execution payload to a
