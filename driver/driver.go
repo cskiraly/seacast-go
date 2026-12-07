@@ -124,9 +124,11 @@ type Driver[P cmp.Ordered] struct {
 	cfg   Config
 	node  *seacast.Node[P]
 	w     *seacast.Writer
-	calls chan func(now time.Time)
+	calls chan *call[P]
 	wake  chan struct{}
 	done  chan struct{}
+	// pool keeps the calls their callers are done with (getCall, putCall).
+	pool sync.Pool
 
 	mu      sync.Mutex
 	reports []report
@@ -147,6 +149,20 @@ type Driver[P cmp.Ordered] struct {
 type report struct {
 	end seacast.End
 	r   seacast.Report
+}
+
+// call is one hand-over to the node's goroutine: f, or, with recv, the frame p sent (Receive). The
+// driver keeps calls in its pool, so that a hand-over makes no closure and no channel. A caller puts
+// its call back only once the node's goroutine has acknowledged it on ran, and the node's goroutine
+// touches the call no more after that: so no call is used by two hand-overs at once.
+type call[P cmp.Ordered] struct {
+	ctx   context.Context
+	f     func(now time.Time)
+	recv  bool
+	p     P
+	frame seacast.Frame
+	late  error         // ctx's error when the node's goroutine came to the call, which then did nothing
+	ran   chan struct{} // room for one: the node's goroutine's acknowledgement
 }
 
 // link is one peer's link at the node: its end, its queue and its writer.
@@ -178,7 +194,7 @@ func New[P cmp.Ordered](cfg Config) *Driver[P] {
 	}
 	d := &Driver[P]{
 		cfg:   cfg,
-		calls: make(chan func(time.Time)),
+		calls: make(chan *call[P]),
 		wake:  make(chan struct{}, 1),
 		done:  make(chan struct{}),
 		links: map[P]*link[P]{},
@@ -225,8 +241,8 @@ func (d *Driver[P]) Run(ctx context.Context) error {
 		}
 		d.arm(timer)
 		select {
-		case f := <-d.calls:
-			f(time.Now())
+		case c := <-d.calls:
+			d.serve(c, time.Now())
 		case <-d.wake:
 		case <-timer.C:
 			now := time.Now()
@@ -310,25 +326,62 @@ func (d *Driver[P]) drain() {
 // goroutine looks at ctx again before it starts f, since a select that finds both the hand-over and
 // ctx's end ready may take either.
 func (d *Driver[P]) call(ctx context.Context, f func(now time.Time)) error {
-	if err := ctx.Err(); err != nil {
+	c := d.getCall()
+	c.ctx, c.f = ctx, f
+	return d.hand(c)
+}
+
+// getCall takes a call from the pool, or makes one. Its fields are zero but ran.
+func (d *Driver[P]) getCall() *call[P] {
+	if c, ok := d.pool.Get().(*call[P]); ok {
+		return c
+	}
+	return &call[P]{ran: make(chan struct{}, 1)}
+}
+
+// putCall gives c back to the pool, its fields zero but ran, which holds no acknowledgement: a call
+// handed over is put back only after its caller took the acknowledgement, and one not handed over
+// had none.
+func (d *Driver[P]) putCall(c *call[P]) {
+	var none P
+	c.ctx, c.f, c.recv, c.p, c.frame, c.late = nil, nil, false, none, nil, nil
+	d.pool.Put(c)
+}
+
+// hand is call's work on c: it hands c to the node's goroutine, waits for the acknowledgement, and
+// puts c back.
+func (d *Driver[P]) hand(c *call[P]) error {
+	if err := c.ctx.Err(); err != nil {
+		d.putCall(c)
 		return err
 	}
-	var late error
-	ran := make(chan struct{})
 	select {
-	case d.calls <- func(now time.Time) {
-		if late = ctx.Err(); late == nil {
-			f(now)
-		}
-		close(ran)
-	}:
+	case d.calls <- c:
 	case <-d.done:
+		d.putCall(c)
 		return ErrStopped
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-c.ctx.Done():
+		err := c.ctx.Err()
+		d.putCall(c)
+		return err
 	}
-	<-ran
+	<-c.ran
+	late := c.late
+	d.putCall(c)
 	return late
+}
+
+// serve runs c, unless its ctx has ended, and acknowledges it, whether it ran or not: the
+// acknowledgement is its last touch of c. Node's goroutine.
+func (d *Driver[P]) serve(c *call[P], now time.Time) {
+	if c.late = c.ctx.Err(); c.late == nil {
+		if c.recv {
+			d.receive(now, c.p, c.frame)
+		} else {
+			c.f(now)
+		}
+	}
+	c.ran <- struct{}{}
 }
 
 // Do runs f with the node on the node's goroutine and waits for it: for what the driver doesn't
@@ -392,17 +445,22 @@ func (d *Driver[P]) down(now time.Time, p P, lk *link[P]) {
 // starts writing once its own side is up: such a frame is kept until LinkUp, within EarlyFrames
 // and EarlyPeers, and LinkDown drops what is kept.
 func (d *Driver[P]) Receive(p P, f seacast.Frame) error {
-	return d.call(context.Background(), func(now time.Time) {
-		if lk := d.links[p]; lk != nil {
-			d.node.Frame(now, lk.l.End(), f)
-			return
-		}
-		kept, ok := d.early[p]
-		if (!ok && len(d.early) >= EarlyPeers) || len(kept) >= EarlyFrames {
-			return
-		}
-		d.early[p] = append(kept, f)
-	})
+	c := d.getCall()
+	c.ctx, c.recv, c.p, c.frame = context.Background(), true, p, f
+	return d.hand(c)
+}
+
+// receive is Receive's work. Node's goroutine.
+func (d *Driver[P]) receive(now time.Time, p P, f seacast.Frame) {
+	if lk := d.links[p]; lk != nil {
+		d.node.Frame(now, lk.l.End(), f)
+		return
+	}
+	kept, ok := d.early[p]
+	if (!ok && len(d.early) >= EarlyPeers) || len(kept) >= EarlyFrames {
+		return
+	}
+	d.early[p] = append(kept, f)
 }
 
 // Publish publishes one group's chunks (seacast.md §4.7). If ctx has ended when the node's goroutine
