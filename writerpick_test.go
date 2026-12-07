@@ -94,12 +94,17 @@ func randBits(rng *rand.Rand) Bits {
 // MaxHaveBytes' bound), forgotten holdings, expiries, and ends closed and opened, and checks after
 // each change that the holder counts equal a scan of the records, and now and then that pick, over a
 // random queue, gives the entry pickScan gives: with ties, entries no peer holds, indices past a
-// bitmap's end, and without card 9.
+// bitmap's end, and without card 9. Under the race detector, which makes it about five times slower,
+// and under -short it runs a fifth of the trials; a plain run checks them all.
 func TestPickMatchesScan(t *testing.T) {
 	rng := rand.New(rand.NewPCG(649, 1))
 	clock := func() time.Time { return time.Unix(100, 0) }
+	trials := 300
+	if raceOn || testing.Short() {
+		trials = 60
+	}
 	calls, zero, some, ties := 0, 0, 0, 0 // some: the rarest held by a peer or more
-	for trial := range 300 {
+	for trial := range trials {
 		cfg := WriterConfig{Pick: PickRarest}
 		switch trial % 10 {
 		case 0:
@@ -200,7 +205,7 @@ func TestPickMatchesScan(t *testing.T) {
 	}
 	// The draw must reach the cases it names, or the test checks less than it says.
 	t.Logf("%d picks; under card 9, %d pick an entry no peer holds, %d one a peer or more holds, %d with a tie", calls, zero, some, ties)
-	if zero < 300 || some < 300 || ties < 300 {
+	if zero < trials || some < trials || ties < trials {
 		t.Fatalf("the draw reached %d picks; %d no peer holds, %d a peer holds, %d with a tie: too few", calls, zero, some, ties)
 	}
 }
