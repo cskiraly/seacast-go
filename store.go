@@ -1,15 +1,5 @@
 package seacast
 
-// CellStore is a store of chunks by group and index, as the core was first meant to ask of an
-// object type's store (§4.7). Nothing in this module uses it: a host gives the node a store of its
-// own as a ChunkStore.
-type CellStore interface {
-	// Put keeps a chunk under its group and index: an accepted one, or the node's own.
-	Put(c Chunk)
-	// Get is the chunk held under (g, index), if any.
-	Get(g GroupID, index uint32) (Chunk, bool)
-}
-
 // Decoder is an object type's level 2 (§4.6's T.decode). Decode is called on the core's goroutine
 // with the chunks the node holds, in index order, takes there whatever it needs of its own state,
 // and returns the work, run off that goroutine. The work decodes the group from the held chunks.
