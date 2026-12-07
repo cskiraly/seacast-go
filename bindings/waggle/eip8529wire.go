@@ -109,13 +109,18 @@ type EIP8529Counts struct {
 	Unwritten uint64
 	// SentBefore is the chunks not written to a peer because they were written to it before.
 	SentBefore uint64
-	// ShrunkAcross is the haves that lacked a chunk the peer announced on an earlier connection.
-	ShrunkAcross uint64
-	// RepeatedAcross is the chunks a peer had sent on an earlier connection: dropped.
-	RepeatedAcross uint64
-	// RequestedAcross is the requests that named a chunk the peer announced or sent on an earlier
-	// connection.
-	RequestedAcross uint64
+	// Shrunk is the haves that lacked a chunk the peer announced on the same connection, as far as
+	// the binding can tell (eipPeer), and ShrunkAcross those that lacked one it announced only on an
+	// earlier connection. Each is a violation instead with Config.EIP8529Rejects.
+	Shrunk, ShrunkAcross uint64
+	// Repeated is the chunks the peer had sent on the same connection, and RepeatedAcross those it
+	// had sent only on an earlier one: dropped, or a violation with Config.EIP8529Rejects.
+	Repeated, RepeatedAcross uint64
+	// Requested is the requests that named a chunk the peer announced or sent on the same
+	// connection, and RequestedAcross those that named one only of an earlier connection. Each is a
+	// violation instead with Config.EIP8529Rejects. A request of a chunk the same message announces
+	// or carries is a violation either way.
+	Requested, RequestedAcross uint64
 }
 
 // EIP8529Counts is what b counted of WireEIP8529; zero with another format.
@@ -125,28 +130,40 @@ func (b *Binding) EIP8529Counts() EIP8529Counts {
 		return EIP8529Counts{}
 	}
 	return EIP8529Counts{Unwritten: e.unwritten.Load(), SentBefore: e.sentBefore.Load(),
-		ShrunkAcross: e.shrunkAcross.Load(), RepeatedAcross: e.repeatedAcross.Load(),
-		RequestedAcross: e.requestedAcross.Load()}
+		Shrunk: e.shrunk.Load(), ShrunkAcross: e.shrunkAcross.Load(),
+		Repeated: e.repeated.Load(), RepeatedAcross: e.repeatedAcross.Load(),
+		Requested: e.requested.Load(), RequestedAcross: e.requestedAcross.Load()}
 }
 
 // eipWire is a binding's EIP-8529 state: per peer and group, what it told and sent the peer and what
 // the peer told and sent it, and the union of what it told every peer.
 type eipWire struct {
-	t            seacast.TypeID
-	ids          ObjectIDs
-	rejectAcross bool // Config.RejectAcrossReconnects
+	t       seacast.TypeID
+	ids     ObjectIDs
+	rejects bool // Config.EIP8529Rejects
 
 	// hand is held around each hand-off to Waggle (handoff), so that the hand-offs to a peer are in
-	// the order Waggle writes them: go-waggle's Topic.SendMessage passes each message to the topic's
-	// loop, one at a time. It is taken before mu, and the readers never take it.
+	// the order Waggle takes them: go-waggle's Topic.SendMessage passes each message to the topic's
+	// loop, one at a time, and the loop writes them on the peer's stream in that order. Across a
+	// stream that replaces another (a new connection), the peer can still read some of the old
+	// stream's after the new one's first: go-waggle resets the old stream without waiting for its
+	// writer. hand is taken before mu, and the readers never take it. The sweep takes it too, so that
+	// it never drops a group's records while a hand-off of the group is between its Live check and
+	// its send.
 	hand  sync.Mutex
 	mu    sync.Mutex
 	peers map[peer.ID]*eipPeer
 	// ours is what the node is known to hold: every have and chunk it wrote, to any peer, and every
 	// chunk of a group it decoded, until the group expires in the core (EventExpired).
 	ours map[seacast.GroupID]uint64
+	// gone is the groups the core expired that the sweep hasn't dropped yet: ours doesn't take them
+	// again, so that a chunk of one written after the core's expiry (its writer popped it before)
+	// doesn't announce the group again.
+	gone map[seacast.GroupID]bool
 
-	unwritten, sentBefore, shrunkAcross, repeatedAcross, requestedAcross atomic.Uint64
+	unwritten, sentBefore                         atomic.Uint64
+	shrunk, repeated, requested                   atomic.Uint64
+	shrunkAcross, repeatedAcross, requestedAcross atomic.Uint64
 }
 
 // eipPeer is what eipWire keeps of one peer.
@@ -158,21 +175,24 @@ type eipWire struct {
 //
 // What the peer told and sent the node is kept twice: across connections (heard, got) and since the
 // last connection event of the peer's (heardConn, gotConn). A have that drops a chunk, a repeated
-// chunk, and a request of a chunk the peer announced or sent are violations against the second.
-// Against the first alone, they are counted, and the repeated chunk is dropped, unless
-// Config.RejectAcrossReconnects makes them violations too. EIP-8529 doesn't say whether its rules
-// per sender span connections; gattaca-com/pq-silver resets what it keeps of a peer at each close
-// (Store::peer_gone), so its next have can lack chunks it announced before, while sukunrt's woof
-// package keeps everything per peer. The main session decided per connection (2026-12-07).
+// chunk, and a request of a chunk the peer announced or sent are EIP-8529's REJECTs. By default the
+// binding counts them, as within the connection or only across (EIP8529Counts), and drops the
+// repeated chunk; Config.EIP8529Rejects makes them violations. A request of a chunk the same
+// message announces or carries needs no history, and is a violation either way.
 //
-// The Conn sets start again at each of libp2p's reports that a connection to the peer opened or
+// They are not REJECTs by default because the binding can't tell which connection a message came
+// on, and an honest peer would be REJECTed for what the binding guessed. EIP-8529 doesn't say
+// whether its rules per sender span connections: gattaca-com/pq-silver resets what it keeps of a
+// peer at each close (Store::peer_gone), so its next have can lack chunks it announced before, while
+// sukunrt's woof package keeps everything per peer. So the binding keeps the rules per connection,
+// and the Conn sets start again at each of libp2p's reports that a connection to the peer opened or
 // closed (Binding.Run's notifiee), whatever connections are left: go-waggle's ReceiveMessage gives
-// the peer alone, and the binding's links follow its own sending side. So a replacement that comes
-// up before the old connection closes, and overlapping connections, start a new record too. Starting
-// again too often only turns a REJECT into a count. Whether a message of the peer's next connection
-// can be read before its report is handled is not checked: such a message is judged against the old
-// connection's sets. go-waggle's ReceiveMessageFrom (the lab's W-2) names the connection a message
-// came on and would make this exact.
+// the peer alone, and the binding's links follow its own sending side. A replacement that comes up
+// before the old connection closes, and overlapping connections, start a new record too. But
+// go-waggle resets a peer's old receive stream only when the peer's new stream arrives
+// (handleReceiveStreamLoop), so after the report the old stream can still deliver: an old have read
+// then would make the peer's first have on the new connection look like a shrink within it. A
+// ReceiveMessage that named the stream a message came on would make the Conn sets exact.
 //
 // handed is the part of sent that was handed to Waggle (handoff): it is never released.
 type eipPeer struct {
@@ -180,9 +200,9 @@ type eipPeer struct {
 	heard, got, heardConn, gotConn map[seacast.GroupID]uint64
 }
 
-func newEIPWire(t seacast.TypeID, ids ObjectIDs, rejectAcross bool) *eipWire {
-	return &eipWire{t: t, ids: ids, rejectAcross: rejectAcross, peers: map[peer.ID]*eipPeer{},
-		ours: map[seacast.GroupID]uint64{}}
+func newEIPWire(t seacast.TypeID, ids ObjectIDs, rejects bool) *eipWire {
+	return &eipWire{t: t, ids: ids, rejects: rejects, peers: map[peer.ID]*eipPeer{},
+		ours: map[seacast.GroupID]uint64{}, gone: map[seacast.GroupID]bool{}}
 }
 
 // peer is p's state, made if new. e.mu is held.
@@ -223,6 +243,12 @@ func (e *eipWire) sweep() {
 		}
 	}
 	add(e.ours)
+	for g := range e.gone {
+		if !seen[g] {
+			seen[g] = true
+			groups = append(groups, g)
+		}
+	}
 	for _, pe := range e.peers {
 		add(pe.told)
 		add(pe.sent)
@@ -239,10 +265,13 @@ func (e *eipWire) sweep() {
 	if len(gone) == 0 {
 		return
 	}
+	e.hand.Lock() // a hand-off past its Live check sends with the records it found
+	defer e.hand.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, g := range gone {
 		delete(e.ours, g)
+		delete(e.gone, g)
 		for _, pe := range e.peers {
 			for _, m := range []map[seacast.GroupID]uint64{pe.told, pe.sent, pe.handed, pe.heard, pe.got, pe.heardConn, pe.gotConn} {
 				delete(m, g)
@@ -283,7 +312,9 @@ func (e *eipWire) encode(p peer.ID, m wire.Message) (*pb.ObjectPieces, error) {
 			return nil, nil // it adds nothing to what p was told
 		}
 		pe.told[m.Group] = have
-		e.ours[m.Group] |= have
+		if !e.gone[m.Group] {
+			e.ours[m.Group] |= have
+		}
 		e.mu.Unlock()
 		return &pb.ObjectPieces{ObjectID: id, PiecesMetadata: Metadata{Have: have}.Bytes()}, nil
 	case wire.Want:
@@ -320,7 +351,7 @@ func (e *eipWire) encode(p peer.ID, m wire.Message) (*pb.ObjectPieces, error) {
 		// core's writer, because the binding hands each message to Waggle itself (sender.queue,
 		// through handoff) and so knows which chunks it handed to go-waggle's Topic.SendMessage, which
 		// reports nothing back. The writer's record is per link, and a per-peer one there would need
-		// three fixes (Codex's round on the woof-wire plan): its record outlives the link end it was
+		// three fixes: its record outlives the link end it was
 		// made on, which Unwritten then can't find; forgetGroup sweeps only live ends; and on an error
 		// the driver drops the skipped positions without reporting them Unwritten, so a chunk never
 		// handed to Waggle would stay recorded. The writer's per-link SendOnce
@@ -352,7 +383,9 @@ func (e *eipWire) encode(p peer.ID, m wire.Message) (*pb.ObjectPieces, error) {
 			return nil, nil
 		}
 		e.mu.Lock()
-		e.ours[m.Group] |= bit // the node holds what it writes
+		if !e.gone[m.Group] {
+			e.ours[m.Group] |= bit // the node holds what it writes
+		}
 		e.mu.Unlock()
 		return &pb.ObjectPieces{ObjectID: id, Pieces: pieces}, nil
 	default: // JOIN, GRAFT, PRUNE
@@ -369,14 +402,18 @@ func (e *eipWire) decoded(g seacast.GroupID, n int) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.ours[g] |= all
+	if !e.gone[g] {
+		e.ours[g] |= all
+	}
 }
 
-// expired is the core's report that g expired: the node no longer holds its chunks.
+// expired is the core's report that g expired: the node no longer holds its chunks, and ours takes
+// none of g's again.
 func (e *eipWire) expired(g seacast.GroupID) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.ours, g)
+	e.gone[g] = true
 }
 
 // release takes chunk i of g out of what was sent to p: its ObjectPieces never reached Waggle. A
@@ -390,7 +427,8 @@ func (e *eipWire) release(p peer.ID, g seacast.GroupID, i uint32) {
 }
 
 // forget takes chunk i of g out of what p sent: the node read it but never had it, since the binding
-// dropped it before the driver (a link not up yet, with its peer's early frames full).
+// dropped it before the driver (a link not up yet, with its peer's early frames full). p sending it
+// again is then no fault, and nor is p requesting it, though p holds it.
 func (e *eipWire) forget(p peer.ID, g seacast.GroupID, i uint32) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -415,7 +453,7 @@ func groupOf(m wire.Message) seacast.GroupID {
 
 // handoff hands op, m's form to p, to Waggle with send, unless m's group is no longer Live, since a
 // message can wait in its sender's queue past the group's deadline; it reports whether send ran. It
-// runs under e.hand, so the hand-offs to p are in the order Waggle writes them, and it writes into
+// runs under e.hand, so the hand-offs to p are in the order Waggle takes them, and it writes into
 // op's metadata what p was told by then: the have is the union told p at the hand-off, and the
 // request leaves out what was told or sent p since its encode. So a have encoded on an old link's
 // sender and handed after a larger one of the new link's never reaches p smaller, nor a request of a
@@ -447,8 +485,7 @@ type announced struct {
 	op *pb.ObjectPieces
 }
 
-// announcement is what a new link to p carries first (finding 9 of the woof-wire plan): for every
-// Live group in ours, what it told p and ours together. EIP-8529 says a node MUST send its have to
+// announcement is what a new link to p carries first: for every Live group in ours, what it told p and ours together. EIP-8529 says a node MUST send its have to
 // each peer whenever it changed since it last told the peer, and a peer that connects after the
 // node completed a group, or that forgot us, would otherwise not hear of it: the core announces
 // nothing to a new link. ours misses the chunks the node holds but neither wrote nor decoded, such as
@@ -538,23 +575,26 @@ func (e *eipWire) decode(p peer.ID, op *pb.ObjectPieces) ([]wire.Message, error)
 	pe := e.peer(p)
 	heard, got := pe.heard[g], pe.got[g]
 	heardConn, gotConn := pe.heardConn[g], pe.gotConn[g]
-	// EIP-8529's REJECTs, sukunrt's check among them (md.Request&(md.Have|pa.announced|pa.sentBy)):
-	// on this connection, and with rejectAcross on any.
+	// EIP-8529's REJECTs, sukunrt's check among them (md.Request&(md.Have|pa.announced|pa.sentBy)).
+	// A request of a chunk this message announces or carries is a violation. The others are with
+	// rejects, on this connection or across; otherwise they are counted, each once, as on this
+	// connection or only across (eipPeer says why).
+	selfRequested := meta.Request&(meta.Have|bit) != 0
 	repeated, shrunk, requested := bit&gotConn != 0, heardConn&^meta.Have != 0,
-		meta.Request&(meta.Have|heardConn|gotConn|bit) != 0
-	repeatedAcross, shrunkAcross, requestedAcross := bit&got != 0, heard&^meta.Have != 0,
-		meta.Request&(heard|got) != 0
-	if len(md) == 0 {
-		shrunk, requested, shrunkAcross, requestedAcross = false, false, false, false
+		meta.Request&(heardConn|gotConn) != 0
+	repeatedAcross, shrunkAcross, requestedAcross := !repeated && bit&got != 0,
+		!shrunk && heard&^meta.Have != 0, !requested && meta.Request&(heard|got) != 0
+	if len(md) == 0 { // a message with no metadata leaves the have as it was
+		shrunk, shrunkAcross = false, false
 	}
 	switch {
-	case repeated || e.rejectAcross && repeatedAcross:
+	case e.rejects && (repeated || repeatedAcross):
 		e.mu.Unlock()
 		return nil, fmt.Errorf("%w: waggle: chunk %d of a group sent before", wire.ErrViolation, chunk.Index)
-	case shrunk || e.rejectAcross && shrunkAcross:
+	case e.rejects && (shrunk || shrunkAcross):
 		e.mu.Unlock()
 		return nil, fmt.Errorf("%w: waggle: a have without a chunk announced before", wire.ErrViolation)
-	case requested || e.rejectAcross && requestedAcross:
+	case selfRequested || e.rejects && (requested || requestedAcross):
 		e.mu.Unlock()
 		return nil, fmt.Errorf("%w: waggle: a request of a chunk announced or sent", wire.ErrViolation)
 	}
@@ -563,15 +603,17 @@ func (e *eipWire) decode(p peer.ID, op *pb.ObjectPieces) ([]wire.Message, error)
 	pe.heard[g] |= meta.Have
 	pe.heardConn[g] |= meta.Have
 	e.mu.Unlock()
-	if repeatedAcross {
-		e.repeatedAcross.Add(1)
-		chunk = nil // had on an earlier connection
+	for _, f := range []struct {
+		fault bool
+		n     *atomic.Uint64
+	}{{repeated, &e.repeated}, {repeatedAcross, &e.repeatedAcross}, {shrunk, &e.shrunk},
+		{shrunkAcross, &e.shrunkAcross}, {requested, &e.requested}, {requestedAcross, &e.requestedAcross}} {
+		if f.fault {
+			f.n.Add(1)
+		}
 	}
-	if shrunkAcross {
-		e.shrunkAcross.Add(1)
-	}
-	if requestedAcross {
-		e.requestedAcross.Add(1)
+	if repeated || repeatedAcross {
+		chunk = nil // the peer sent it before
 	}
 	var msgs []wire.Message
 	if chunk != nil {

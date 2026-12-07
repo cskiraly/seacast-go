@@ -152,6 +152,16 @@ func Release(b *Binding, p peer.ID, c seacast.Chunk) { b.eip.release(p, c.Group,
 // ReadEIP is b's reader with op, read from p, in EIP-8529's format.
 func ReadEIP(b *Binding, p peer.ID, op *pb.ObjectPieces) error { return b.readEIP(p, op) }
 
+// SendLive sends msgs to p on a link of b's that is up, with no topic to write to: for messages
+// that never reach Waggle.
+func SendLive(b *Binding, p peer.ID, msgs []wire.Message) ([]int, error) {
+	n := len(b.topicTypes)
+	s := &sender{b: b, p: p, sent: make([]int, n), done: make([]int, n), streams: make([]context.Context, n),
+		progress: make(chan struct{}, 1), dead: make(chan struct{})}
+	s.die = sync.OnceFunc(func() { close(s.dead) })
+	return s.SendSkipping(context.Background(), msgs)
+}
+
 // SendDead sends msgs to p on a link whose sender failed before Waggle took anything: what a batch
 // meets when its link dies while it queues.
 func SendDead(b *Binding, p peer.ID, msgs []wire.Message) ([]int, error) {

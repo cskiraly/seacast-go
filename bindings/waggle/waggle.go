@@ -154,11 +154,12 @@ type Config struct {
 	Trace func(seacast.TraceEvent[peer.ID])
 	// Wire is the message format on the topics. Zero: WireSEACAST.
 	Wire WireFormat
-	// RejectAcrossReconnects, with WireEIP8529, makes a violation of a have that lacks a chunk the
-	// peer announced on an earlier connection, of a chunk it sent on one, and of a request of such a
-	// chunk, as on the same connection. False: they are counted (EIP8529Counts), and such a chunk is
-	// dropped (eipPeer).
-	RejectAcrossReconnects bool
+	// EIP8529Rejects, with WireEIP8529, makes EIP-8529's REJECTs that depend on what the peer told
+	// and sent before violations, on the same connection or across: a have that lacks a chunk the
+	// peer announced, a chunk it sent before, and a request of a chunk it announced or sent. False,
+	// the default: they are counted (EIP8529Counts) and such a chunk is dropped, since the binding
+	// can't tell which connection a message came on (eipPeer).
+	EIP8529Rejects bool
 }
 
 // Validate returns the faults of c that New returns: ErrSplit, ErrTypes or ErrWire for the first of
@@ -349,7 +350,7 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		case !ok:
 			return nil, fmt.Errorf("%w: type %d is not attached as ObjectIDs", ErrWire, cfg.Types[0])
 		}
-		eip = newEIPWire(cfg.Types[0], ids, cfg.RejectAcrossReconnects)
+		eip = newEIPWire(cfg.Types[0], ids, cfg.EIP8529Rejects)
 		// A group the node decoded is held whole, and one that expired not at all: a new link
 		// announces what is held (eipWire.announcement).
 		inner, reg := cfg.Driver.Events, cfg.Driver.Registry
@@ -945,6 +946,8 @@ var (
 	errTimeout = errors.New("waggle: messages not written in time")
 	errNoTopic = errors.New("waggle: a message of a type the binding has no topic for")
 	errFailed  = errors.New("waggle: the link failed")
+	// errPastDeadline is a message whose group ended while it waited for room (eipWire.handoff).
+	errPastDeadline = errors.New("waggle: the message's group is past its deadline")
 )
 
 // Send queues msgs, each as one ObjectPieces on its type's topic, and returns once Waggle has
@@ -994,7 +997,18 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped, sizes 
 			continue
 		}
 		sizes[k] = max(len(op.GetPiecesMetadata())-1, 0) + len(op.GetPieces())
-		if err := s.queue(ctx, m, t, op); err != nil {
+		err = s.queue(ctx, m, t, op)
+		if errors.Is(err, errPastDeadline) {
+			// Its group ended while it waited for room: the peer no longer takes it, and it is
+			// not written to the peer now.
+			if c, ok := m.(wire.Chunk); ok {
+				s.b.eip.release(s.p, c.Group, c.Index)
+			}
+			sizes[k] = 0
+			skipped = append(skipped, k)
+			continue
+		}
+		if err != nil {
 			// The peer never gets op, on this link or on one that came up meanwhile. A type that
 			// wrote it takes it as written, so a claim it carried must go with the type's next
 			// write; for any other message the notice costs at most a claim written again.
@@ -1040,7 +1054,9 @@ func (s *sender) queue(ctx context.Context, m wire.Message, t seacast.TypeID, op
 		s.b.topics[i].SendMessage(s.p, op)
 	}
 	if s.b.eip != nil {
-		s.b.eip.handoff(s.p, m, op, send) // in order, with what p was told by then
+		if !s.b.eip.handoff(s.p, m, op, send) { // in order, with what p was told by then
+			return errPastDeadline
+		}
 		return nil
 	}
 	send()

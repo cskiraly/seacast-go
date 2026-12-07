@@ -123,12 +123,12 @@ func woofConfig(cfg *waggle.Config, w *woofType) {
 }
 
 // woofBinding is a binding in EIP-8529's format that isn't run: its encode and decode alone.
-func woofBinding(t *testing.T, rejectAcross bool) (*waggle.Binding, *woofType) {
+func woofBinding(t *testing.T, rejects bool) (*waggle.Binding, *woofType) {
 	t.Helper()
 	w := newWoofType()
 	cfg := waggle.Config{Driver: driver.Config{Node: seacasttest.NodeConfig()}}
 	woofConfig(&cfg, w)
-	cfg.RejectAcrossReconnects = rejectAcross
+	cfg.EIP8529Rejects = rejects
 	b, err := waggle.New(nil, nil, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -291,44 +291,72 @@ func TestEIP8529Shape(t *testing.T) {
 // TestEIP8529Rejects: EIP-8529's REJECTs on one connection, each with its pass case: a have that
 // drops a chunk announced before; a chunk the peer sent before; a request of a chunk in the same
 // message's have, in an earlier have, sent before, or carried by the same message (sukunrt's
-// md.Request&(md.Have|pa.announced|pa.sentBy)).
+// md.Request&(md.Have|pa.announced|pa.sentBy)). With EIP8529Rejects each is a violation. By default
+// those that depend on what came before are counted instead, and a repeated chunk is dropped; a
+// request of a chunk the same message announces or carries is a violation either way.
 func TestEIP8529Rejects(t *testing.T) {
 	g := aggregate(1)[0].Group
+	type counts struct{ shrunk, repeated, requested uint64 }
 	for _, c := range []struct {
 		name     string
 		before   []*pb.ObjectPieces
 		op       *pb.ObjectPieces
-		violates bool
+		violates bool   // with EIP8529Rejects
+		self     bool   // a violation by default too
+		counted  counts // by default
 	}{
-		{"a have that keeps every chunk", []*pb.ObjectPieces{md(g, 0b011, 0)}, md(g, 0b111, 0), false},
-		{"a have that drops a chunk", []*pb.ObjectPieces{md(g, 0b011, 0)}, md(g, 0b101, 0), true},
-		{"a have-less chunk keeps the have", []*pb.ObjectPieces{md(g, 0b011, 0)}, piece(g, 5), false},
-		{"a new chunk", []*pb.ObjectPieces{piece(g, 1)}, piece(g, 2), false},
-		{"a chunk sent before", []*pb.ObjectPieces{piece(g, 1)}, piece(g, 1), true},
-		{"a request of chunks never named", []*pb.ObjectPieces{md(g, 0b1, 0, 1)}, md(g, 0b1, 0b100), false},
-		{"a request in its own have", nil, md(g, 0b11, 0b10), true},
-		{"a request of a chunk announced before", []*pb.ObjectPieces{md(g, 0b100, 0)}, md(g, 0b100|0b1, 0b100), true},
-		{"a request of a chunk sent before", []*pb.ObjectPieces{piece(g, 2)}, md(g, 0, 0b100), true},
-		{"a request of the chunk it carries", nil, md(g, 0, 0b1000, 3), true},
+		{"a have that keeps every chunk", []*pb.ObjectPieces{md(g, 0b011, 0)}, md(g, 0b111, 0), false, false, counts{}},
+		{"a have that drops a chunk", []*pb.ObjectPieces{md(g, 0b011, 0)}, md(g, 0b101, 0), true, false, counts{shrunk: 1}},
+		{"a have-less chunk keeps the have", []*pb.ObjectPieces{md(g, 0b011, 0)}, piece(g, 5), false, false, counts{}},
+		{"a new chunk", []*pb.ObjectPieces{piece(g, 1)}, piece(g, 2), false, false, counts{}},
+		{"a chunk sent before", []*pb.ObjectPieces{piece(g, 1)}, piece(g, 1), true, false, counts{repeated: 1}},
+		{"a request of chunks never named", []*pb.ObjectPieces{md(g, 0b1, 0, 1)}, md(g, 0b1, 0b100), false, false, counts{}},
+		{"a request in its own have", nil, md(g, 0b11, 0b10), true, true, counts{}},
+		{"a request of a chunk announced before, in its own have", []*pb.ObjectPieces{md(g, 0b100, 0)}, md(g, 0b100|0b1, 0b100), true, true, counts{}},
+		{"a request of a chunk announced before, which its have drops", []*pb.ObjectPieces{md(g, 0b100, 0)}, md(g, 0b1, 0b100), true, false, counts{shrunk: 1, requested: 1}},
+		{"a request of a chunk sent before", []*pb.ObjectPieces{piece(g, 2)}, md(g, 0, 0b100), true, false, counts{requested: 1}},
+		{"a request of the chunk it carries", nil, md(g, 0, 0b1000, 3), true, true, counts{}},
 	} {
-		b, _ := woofBinding(t, false)
-		for _, op := range c.before {
-			if _, err := waggle.DecodeEIP(b, peerP, op); err != nil {
-				t.Fatalf("%s: before: %v", c.name, err)
+		for _, rejects := range []bool{true, false} {
+			b, _ := woofBinding(t, rejects)
+			for _, op := range c.before {
+				if _, err := waggle.DecodeEIP(b, peerP, op); err != nil {
+					t.Fatalf("%s: before: %v", c.name, err)
+				}
 			}
-		}
-		_, err := waggle.DecodeEIP(b, peerP, c.op)
-		if got := errors.Is(err, wire.ErrViolation); got != c.violates {
-			t.Errorf("%s: %v, want a violation %v", c.name, err, c.violates)
+			msgs, err := waggle.DecodeEIP(b, peerP, c.op)
+			want := c.violates
+			if !rejects {
+				want = c.self
+			}
+			if got := errors.Is(err, wire.ErrViolation); got != want {
+				t.Errorf("%s, EIP8529Rejects %t: %v, want a violation %t", c.name, rejects, err, want)
+			}
+			n := b.EIP8529Counts()
+			got := counts{n.Shrunk, n.Repeated, n.Requested}
+			if rejects || err != nil {
+				if got != (counts{}) {
+					t.Errorf("%s, EIP8529Rejects %t: counted %+v, want none", c.name, rejects, got)
+				}
+				continue
+			}
+			if got != c.counted || n.ShrunkAcross+n.RepeatedAcross+n.RequestedAcross != 0 {
+				t.Errorf("%s: counted %+v (%+v), want %+v on this connection", c.name, got, n, c.counted)
+			}
+			for _, m := range msgs {
+				if _, ok := m.(seacast.Chunk); ok && c.counted.repeated != 0 {
+					t.Errorf("%s: the repeated chunk was handed on", c.name)
+				}
+			}
 		}
 	}
 }
 
 // TestEIP8529AcrossReconnects: what a peer told and sent the node on an earlier connection is kept,
 // but by default a have that drops a chunk of it, a chunk sent on it and a request of a chunk it
-// named are counted, not violations: the main session's decision (gattaca-com/pq-silver forgets a
-// peer at each close). Such a chunk is dropped and the rest of the message stands. With
-// RejectAcrossReconnects they are violations, as on one connection.
+// named are counted as across, not violations (gattaca-com/pq-silver forgets a peer at each close).
+// Such a chunk is dropped and the rest of the message stands. With EIP8529Rejects they are
+// violations, as on one connection.
 func TestEIP8529AcrossReconnects(t *testing.T) {
 	g := aggregate(1)[0].Group
 	for _, reject := range []bool{false, true} {
@@ -371,15 +399,18 @@ func TestEIP8529AcrossReconnects(t *testing.T) {
 		if reject {
 			continue
 		}
-		if n := b.EIP8529Counts(); n.ShrunkAcross != 1 || n.RepeatedAcross != 1 || n.RequestedAcross != 1 {
+		if n := b.EIP8529Counts(); n != (waggle.EIP8529Counts{ShrunkAcross: 1, RepeatedAcross: 1, RequestedAcross: 1}) {
 			t.Errorf("counts %+v, want one of each across", n)
 		}
-		// On the same connection the rules hold.
+		// On the same connection, the shrink is counted as on it.
 		if _, err := waggle.DecodeEIP(b, peerP, md(g, 0b0110, 0)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := waggle.DecodeEIP(b, peerP, md(g, 0b0100, 0)); !errors.Is(err, wire.ErrViolation) {
-			t.Errorf("a have that drops a chunk on its own connection: %v, want a violation", err)
+		if _, err := waggle.DecodeEIP(b, peerP, md(g, 0b0100, 0)); err != nil {
+			t.Errorf("a have that drops a chunk on its own connection: %v, want no violation", err)
+		}
+		if n := b.EIP8529Counts(); n.Shrunk != 1 || n.ShrunkAcross != 1 {
+			t.Errorf("counts %+v, want the second shrink on its own connection", n)
 		}
 	}
 }
@@ -394,7 +425,8 @@ func (c connTo) RemotePeer() peer.ID { return c.p }
 
 // TestEIP8529ConnectionNotices: each of libp2p's notices that a connection to p opened or closed
 // starts p's next connection, whatever connections are left (a replacement that came up before the
-// old one closed, or overlapping ones); a notice about another peer changes nothing of p's.
+// old one closed, or overlapping ones); a notice about another peer changes nothing of p's. The
+// counts tell the two apart: a chunk p sent again is counted as on its connection, or as across.
 func TestEIP8529ConnectionNotices(t *testing.T) {
 	g := aggregate(1)[0].Group
 	for _, c := range []struct {
@@ -409,15 +441,18 @@ func TestEIP8529ConnectionNotices(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.notice(waggle.EIPNotifee(b), nil, connTo{p: "q"})
-		if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); !errors.Is(err, wire.ErrViolation) {
-			t.Errorf("a connection to q %s, then p's chunk 1 again: %v, want a violation", c.name, err)
+		if msgs, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil || len(msgs) != 0 {
+			t.Errorf("a connection to q %s, then p's chunk 1 again: %v, %v; want it dropped, with no violation", c.name, msgs, err)
+		}
+		if n := b.EIP8529Counts(); n.Repeated != 1 || n.RepeatedAcross != 0 {
+			t.Errorf("a connection to q %s, then p's chunk 1 again: counted %+v, want repeated on p's connection", c.name, n)
 		}
 		c.notice(waggle.EIPNotifee(b), nil, connTo{p: peerP})
 		if msgs, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil || len(msgs) != 0 {
 			t.Errorf("a connection to p %s, then chunk 1 again: %v, %v; want it dropped, with no violation", c.name, msgs, err)
 		}
-		if n := b.EIP8529Counts().RepeatedAcross; n != 1 {
-			t.Errorf("a connection to p %s: %d counted repeated across, want 1", c.name, n)
+		if n := b.EIP8529Counts(); n.Repeated != 1 || n.RepeatedAcross != 1 {
+			t.Errorf("a connection to p %s, then chunk 1 again: counted %+v, want repeated across", c.name, n)
 		}
 	}
 }
@@ -460,8 +495,8 @@ func TestEIP8529HandOff(t *testing.T) {
 	if md := handed(wire.Have{Group: g}, small); md != (waggle.Metadata{Have: 0b111}) {
 		t.Errorf("the smaller have, handed last: %+v, want it no smaller than the one handed before", md)
 	}
-	// A want of chunks 6 and 7, and then chunk 6 sent to p (the node came to hold it meanwhile): the
-	// want, handed after, no longer requests 6.
+	// A want of chunks 6 and 7, and then chunk 6 encoded to p, which reserves it (the node came to
+	// hold it meanwhile): the want, handed after, no longer requests 6.
 	want67 := enc(wire.Want{Group: g, Bits: wire.Bits{0b1100_0000}})
 	enc(seacast.Chunk{Group: g, Index: 6, Data: []byte("x")})
 	if md := handed(wire.Want{Group: g}, want67); md != (waggle.Metadata{Have: 0b111, Request: 0b1000_0000}) {
@@ -510,7 +545,9 @@ func TestEIP8529HandOffOrder(t *testing.T) {
 	done := make(chan struct{})
 	waggle.HandOffSending(b, peerP, wire.Have{Group: g}, small, func() {
 		// While the first is in Waggle's SendMessage, another sender writes a larger have and
-		// hands it off. It has to wait; this one waits for it 100 ms at most.
+		// hands it off. It has to wait; this one waits for it 100 ms at most. On a busy machine the
+		// second can start later than that, and a hand-off without the lock then passes too; the
+		// lock's code never fails here.
 		big, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g, Bits: wire.Bits{0b10}})
 		go func() {
 			waggle.HandOffSending(b, peerP, wire.Have{Group: g}, big, sending(big))
@@ -525,6 +562,54 @@ func TestEIP8529HandOffOrder(t *testing.T) {
 	<-done
 	if want := []uint64{0b1, 0b11}; !slices.Equal(order, want) {
 		t.Errorf("the haves reached Waggle as %b, want %b", order, want)
+	}
+}
+
+// TestEIP8529SweepWaitsForHandOff: the sweep waits for a hand-off that passed its Live check, so it
+// never drops a group's records while a message of the group goes to Waggle stamped from them; a
+// later hand-off finds the group past its deadline.
+func TestEIP8529SweepWaitsForHandOff(t *testing.T) {
+	b, w := woofBinding(t, false)
+	g := aggregate(1)[0].Group
+	op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g, Bits: wire.Bits{0b11}})
+	swept := make(chan struct{})
+	early := false
+	waggle.HandOffSending(b, peerP, wire.Have{Group: g}, op, func() {
+		w.kill(g, true) // the deadline passes while the have is in Waggle's SendMessage
+		go func() {
+			waggle.Sweep(b)
+			close(swept)
+		}()
+		select {
+		case <-swept:
+			early = true
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+	<-swept
+	if early {
+		t.Error("the sweep dropped g's records while its have was being handed to Waggle")
+	}
+	if waggle.HandOff(b, peerP, wire.Have{Group: g}, op) {
+		t.Error("a have of g was handed after the sweep")
+	}
+}
+
+// TestEIP8529PastDeadlineAtHandOff: a chunk whose group ends while it waits for room is not written:
+// its batch reports it skipped, and its reservation goes.
+func TestEIP8529PastDeadlineAtHandOff(t *testing.T) {
+	b, w := woofBinding(t, false)
+	g := aggregate(1)[0].Group
+	c := seacast.Chunk{Group: g, Index: 2, Data: []byte("x")}
+	end := func() { w.kill(g, true) } // during the type's Write, after encode's own Live check
+	w.onWrite.Store(&end)
+	skipped, err := waggle.SendLive(b, peerP, []wire.Message{c})
+	if err != nil || !slices.Equal(skipped, []int{0}) {
+		t.Errorf("a chunk past its deadline at the hand-off: skipped %v, %v; want it skipped with no error", skipped, err)
+	}
+	w.kill(g, false)
+	if op, _, _ := waggle.EncodeTo(b, peerP, c); op == nil {
+		t.Error("the chunk stayed reserved after its hand-off was declined")
 	}
 }
 
@@ -544,8 +629,8 @@ func TestEIP8529DroppedChunk(t *testing.T) {
 	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 7)); err != nil {
 		t.Errorf("chunk 7 again, after the first copy was dropped: %v, want no violation", err)
 	}
-	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 7)); !errors.Is(err, wire.ErrViolation) {
-		t.Errorf("chunk 7 a third time: %v, want a violation", err)
+	if msgs, err := waggle.DecodeEIP(b, peerP, piece(g, 7)); err != nil || len(msgs) != 0 || b.EIP8529Counts().Repeated != 1 {
+		t.Errorf("chunk 7 a third time: %v, %v, counted %+v; want it dropped and counted repeated", msgs, err, b.EIP8529Counts())
 	}
 }
 
@@ -708,7 +793,8 @@ func TestEIP8529SendOnce(t *testing.T) {
 
 // TestEIP8529Announcement: a new link to p first carries, for every Live group the node holds some of,
 // what it holds: every have it told any peer, every chunk it wrote, and the whole of a group it
-// decoded (finding 9 of the woof-wire plan). Once told, a have that adds nothing to it isn't written.
+// decoded. Once told, a have that adds nothing to it isn't written. A group the core expired is not
+// announced again.
 func TestEIP8529Announcement(t *testing.T) {
 	b, w := woofBinding(t, false)
 	g1, g2, g3 := aggregate(1)[0].Group, aggregate(2)[0].Group, aggregate(3)[0].Group
@@ -751,13 +837,13 @@ func TestEIP8529Announcement(t *testing.T) {
 	if got, want := announced("r"), map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101, g5: 0b100}; !maps.Equal(got, want) {
 		t.Errorf("after g4 expired, announced to a new peer %v, want %v", got, want)
 	}
-	// A chunk of g4 written after the core expired it (one its writer popped before): an
-	// announcement to p still carries all p was told of g4.
+	// A chunk of g4 written after the core expired it (one its writer popped before) doesn't bring
+	// g4 back.
 	if op, _, _ := waggle.EncodeTo(b, q, seacast.Chunk{Group: g4, Index: 3, Data: []byte("x")}); op == nil {
 		t.Fatal("g4's chunk 3 to q not written")
 	}
-	if got := announced(peerP)[g4]; got != 1<<chunks-1 {
-		t.Errorf("after g4 expired and its chunk 3 was written, announced to p as %b, want all p was told of it", got)
+	if got, ok := announced(peerP)[g4]; ok {
+		t.Errorf("after g4 expired and its chunk 3 was written, announced to p as %b, want it not announced", got)
 	}
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g1, Bits: wire.Bits{0b10}}); op != nil {
 		t.Error("a have the announcement already told was written again")
