@@ -39,6 +39,8 @@ type woofType struct {
 	told        atomic.Int32 // Told calls
 	parses      atomic.Int32 // Parse calls
 	groups      atomic.Int32 // Group calls: a type's per-sender rules record there
+	// onWrite, when set, runs once, inside the next Write: what another writer does meanwhile.
+	onWrite atomic.Pointer[func()]
 }
 
 func newWoofType() *woofType { return &woofType{dead: map[seacast.GroupID]bool{}} }
@@ -86,6 +88,9 @@ func (w *woofType) kill(g seacast.GroupID, dead bool) {
 
 func (w *woofType) Write(_ peer.ID, c seacast.Chunk) (attachment, pieces []byte, ok bool) {
 	w.writes.Add(1)
+	if f := w.onWrite.Swap(nil); f != nil {
+		(*f)()
+	}
 	if w.refuse.Load() {
 		return nil, nil, false
 	}
@@ -455,6 +460,13 @@ func TestEIP8529HandOff(t *testing.T) {
 	if md := handed(wire.Have{Group: g}, small); md != (waggle.Metadata{Have: 0b111}) {
 		t.Errorf("the smaller have, handed last: %+v, want it no smaller than the one handed before", md)
 	}
+	// A want of chunks 6 and 7, and then chunk 6 sent to p (the node came to hold it meanwhile): the
+	// want, handed after, no longer requests 6.
+	want67 := enc(wire.Want{Group: g, Bits: wire.Bits{0b1100_0000}})
+	enc(seacast.Chunk{Group: g, Index: 6, Data: []byte("x")})
+	if md := handed(wire.Want{Group: g}, want67); md != (waggle.Metadata{Have: 0b111, Request: 0b1000_0000}) {
+		t.Errorf("the want, handed after chunk 6 was sent: %+v, want chunk 6 no longer requested", md)
+	}
 	c := seacast.Chunk{Group: g, Index: 4, Data: []byte("x")}
 	if !waggle.HandOff(b, peerP, c, enc(c)) {
 		t.Fatal("chunk 4 not handed")
@@ -468,6 +480,51 @@ func TestEIP8529HandOff(t *testing.T) {
 	w.kill(g, true)
 	if waggle.HandOff(b, peerP, late, op) {
 		t.Error("chunk 5 was handed after its group's deadline")
+	}
+	enc(wire.Have{Group: aggregate(2)[0].Group, Bits: wire.Bits{0b1}}) // p's record outlives g
+	waggle.Sweep(b)
+	if h := waggle.Handed(b, peerP, g); h != 0 {
+		t.Errorf("chunks %b of g still recorded as handed after g's end", h)
+	}
+}
+
+// TestEIP8529HandOffOrder: a hand-off to p waits until the one before it has reached Waggle, so a have
+// another sender writes meanwhile, larger, reaches Waggle after it, and p never sees a have shrink.
+func TestEIP8529HandOffOrder(t *testing.T) {
+	b, _ := woofBinding(t, false)
+	g := aggregate(1)[0].Group
+	var mu sync.Mutex
+	var order []uint64 // the haves, in the order they reached Waggle
+	sending := func(op *pb.ObjectPieces) func() {
+		return func() {
+			md, err := waggle.ParseMetadata(op.GetPiecesMetadata())
+			if err != nil {
+				t.Error(err)
+			}
+			mu.Lock()
+			order = append(order, md.Have)
+			mu.Unlock()
+		}
+	}
+	small, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g, Bits: wire.Bits{0b1}})
+	done := make(chan struct{})
+	waggle.HandOffSending(b, peerP, wire.Have{Group: g}, small, func() {
+		// While the first is in Waggle's SendMessage, another sender writes a larger have and
+		// hands it off. It has to wait; this one waits for it 100 ms at most.
+		big, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g, Bits: wire.Bits{0b10}})
+		go func() {
+			waggle.HandOffSending(b, peerP, wire.Have{Group: g}, big, sending(big))
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(100 * time.Millisecond):
+		}
+		sending(small)()
+	})
+	<-done
+	if want := []uint64{0b1, 0b11}; !slices.Equal(order, want) {
+		t.Errorf("the haves reached Waggle as %b, want %b", order, want)
 	}
 }
 
@@ -603,6 +660,15 @@ func TestEIP8529SendOnce(t *testing.T) {
 	if written.Load() != 1 {
 		t.Errorf("two writers of chunk 1 wrote it %d times, want once", written.Load())
 	}
+	// The same, in a set order: a second writer of chunk 5 comes while the first is in the type's
+	// Write, and finds the chunk taken.
+	var second *pb.ObjectPieces
+	during := func() { second, _, _ = waggle.EncodeTo(b, peerP, c(5)) }
+	w.onWrite.Store(&during)
+	if first, _, _ := waggle.EncodeTo(b, peerP, c(5)); first == nil || second != nil {
+		t.Errorf("chunk 5 written by the first writer: %t, by a second during the first's Write: %t; want the first only",
+			first != nil, second != nil)
+	}
 	if _, err := waggle.SendDead(b, peerP, []wire.Message{c(2)}); err == nil {
 		t.Fatal("a send on a dead link succeeded")
 	}
@@ -684,6 +750,14 @@ func TestEIP8529Announcement(t *testing.T) {
 	waggle.Event(b, seacast.EventExpired, g4)
 	if got, want := announced("r"), map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101, g5: 0b100}; !maps.Equal(got, want) {
 		t.Errorf("after g4 expired, announced to a new peer %v, want %v", got, want)
+	}
+	// A chunk of g4 written after the core expired it (one its writer popped before): an
+	// announcement to p still carries all p was told of g4.
+	if op, _, _ := waggle.EncodeTo(b, q, seacast.Chunk{Group: g4, Index: 3, Data: []byte("x")}); op == nil {
+		t.Fatal("g4's chunk 3 to q not written")
+	}
+	if got := announced(peerP)[g4]; got != 1<<chunks-1 {
+		t.Errorf("after g4 expired and its chunk 3 was written, announced to p as %b, want all p was told of it", got)
 	}
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g1, Bits: wire.Bits{0b10}}); op != nil {
 		t.Error("a have the announcement already told was written again")

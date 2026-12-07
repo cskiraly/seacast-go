@@ -330,8 +330,9 @@ func (e *eipWire) encode(p peer.ID, m wire.Message) (*pb.ObjectPieces, error) {
 		// still be sending to p while the new link's has started. A chunk handed to Waggle stays
 		// reserved whatever happens to its batch: p may have it, and nothing the binding reads can
 		// show it doesn't. The new link's writer skips a chunk the old one's holds; if the old one's
-		// hand-off then fails, the chunk is released but not written again by itself: it goes to p
-		// when the core writes it again, for one at p's request (the node announced it).
+		// hand-off then fails, the chunk is released but not written again by itself. p gets it from
+		// another peer, or from the node at p's request once a have told p names it (an offer, a
+		// later link's announcement); a chunk the node pushed need not be in any.
 		bit := uint64(1) << m.Index
 		e.mu.Lock()
 		pe := e.peer(p)

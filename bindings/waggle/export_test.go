@@ -127,7 +127,13 @@ func Announcement(b *Binding, p peer.ID) []*pb.ObjectPieces {
 
 // HandOff hands op, m's form to p, to a Waggle that drops it; false if it wasn't handed.
 func HandOff(b *Binding, p peer.ID, m wire.Message, op *pb.ObjectPieces) bool {
-	return b.eip.handoff(p, m, op, func() {})
+	return HandOffSending(b, p, m, op, func() {})
+}
+
+// HandOffSending hands op, m's form to p, to Waggle, with send standing for Topic.SendMessage; false
+// if it wasn't handed.
+func HandOffSending(b *Binding, p peer.ID, m wire.Message, op *pb.ObjectPieces, send func()) bool {
+	return b.eip.handoff(p, m, op, send)
 }
 
 // Handed is the chunks of g that b handed to Waggle for p.
