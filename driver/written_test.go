@@ -83,7 +83,7 @@ func TestOnWritten(t *testing.T) {
 		}
 		defer func() { cancel(); wg.Wait() }()
 		up := func(a, b int, s driver.Sender) {
-			if err := ds[a].LinkUp(b, s); err != nil {
+			if err := ds[a].LinkUp(context.Background(), b, s); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -174,10 +174,10 @@ func TestOnWrittenSizes(t *testing.T) {
 			wg.Go(func() { d.Run(ctx) })
 		}
 		defer func() { cancel(); wg.Wait() }()
-		if err := ds[0].LinkUp(1, sizingSender{memSender{from: 0, to: ds[1]}}); err != nil {
+		if err := ds[0].LinkUp(context.Background(), 1, sizingSender{memSender{from: 0, to: ds[1]}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := ds[1].LinkUp(0, memSender{from: 1, to: ds[0]}); err != nil {
+		if err := ds[1].LinkUp(context.Background(), 0, memSender{from: 1, to: ds[0]}); err != nil {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Second) // the JOINs and the relations settle

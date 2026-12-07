@@ -40,7 +40,7 @@ func TestCallsReuseAfterAck(t *testing.T) {
 					case 2:
 						errs[i][j] = ds[0].Do(cancelled, f)
 					default:
-						errs[i][j] = ds[0].Receive(1, seacast.Frame{})
+						errs[i][j] = ds[0].Receive(context.Background(), 1, seacast.Frame{})
 					}
 				}
 			})

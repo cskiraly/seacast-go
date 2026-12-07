@@ -58,7 +58,7 @@ func TestSkippedChunksFreeRoom(t *testing.T) {
 		}
 		defer func() { cancel(); wg.Wait() }()
 		up := func(a, b int, s driver.Sender) {
-			if err := ds[a].LinkUp(b, s); err != nil {
+			if err := ds[a].LinkUp(context.Background(), b, s); err != nil {
 				t.Fatal(err)
 			}
 		}

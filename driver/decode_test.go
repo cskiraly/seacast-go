@@ -143,10 +143,10 @@ func runDecode(t *testing.T, n int, links [][2]int, published int, decode bool) 
 	defer func() { cancel(); wg.Wait() }()
 	for _, l := range links {
 		a, b := l[0], l[1]
-		if err := ds[a].LinkUp(b, slowSender{memSender{from: a, to: ds[b]}, time.Millisecond, &past}); err != nil {
+		if err := ds[a].LinkUp(context.Background(), b, slowSender{memSender{from: a, to: ds[b]}, time.Millisecond, &past}); err != nil {
 			t.Fatal(err)
 		}
-		if err := ds[b].LinkUp(a, slowSender{memSender{from: b, to: ds[a]}, time.Millisecond, &past}); err != nil {
+		if err := ds[b].LinkUp(context.Background(), a, slowSender{memSender{from: b, to: ds[a]}, time.Millisecond, &past}); err != nil {
 			t.Fatal(err)
 		}
 	}

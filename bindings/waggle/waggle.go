@@ -202,6 +202,9 @@ type Binding struct {
 	w      *gw.Waggle
 	d      *driver.Driver[peer.ID]
 	topics []*gw.Topic // Run's; topicTypes[i] is topic i's type
+	// ctx is Run's, set before any goroutine of the binding starts: the driver's calls take it, so
+	// a call waits for the node no longer than the binding lives.
+	ctx context.Context
 
 	// topicTypes, topicNames and controls list the topics in cfg.Types' order: per type its topic
 	// and then, unless cfg.Split is SplitNone, its control topic, the one controls marks.
@@ -457,6 +460,7 @@ func (b *Binding) Peers() []peer.ID {
 // node stops at once, so the driver's calls return driver.ErrStopped, and Run returns the error.
 // Run is called once.
 func (b *Binding) Run(ctx context.Context) error {
+	b.ctx = ctx
 	for i, name := range b.topicNames {
 		topic, err := b.w.NewTopic(name, b.cfg.SendQueue, func(ctx context.Context, p peer.ID) {
 			b.written(i, ctx, p)
@@ -584,7 +588,7 @@ func (b *Binding) drop(p peer.ID) {
 		b.mu.Unlock()
 		if retired {
 			delete(b.linked, p)
-			b.d.LinkDown(p)
+			b.d.LinkDown(b.ctx, p)
 		}
 	}
 	if b.h.Network().Connectedness(p) != network.Connected {
@@ -618,7 +622,7 @@ func (b *Binding) linkUp(p peer.ID) {
 	b.tellLinked(p) // before the link's first write
 	b.jmu.Lock()
 	defer b.jmu.Unlock()
-	if b.d.LinkUp(p, s) != nil {
+	if b.d.LinkUp(b.ctx, p, s) != nil {
 		b.mu.Lock()
 		if b.senders[p] == s {
 			delete(b.senders, p)
@@ -653,7 +657,7 @@ func (b *Binding) linkDown(p peer.ID, s *sender) {
 	b.jmu.Lock()
 	defer b.jmu.Unlock()
 	delete(b.linked, p)
-	b.d.LinkDown(p)
+	b.d.LinkDown(b.ctx, p)
 }
 
 // unlink ends s's link in the binding's view, before the driver takes it down after a failed Send:
@@ -700,7 +704,7 @@ func (b *Binding) hand(p peer.ID, m wire.Message) error {
 	if f := b.onHand.Load(); f != nil {
 		(*f)(p, m)
 	}
-	return b.d.Receive(p, seacast.Frame{m})
+	return b.d.Receive(b.ctx, p, seacast.Frame{m})
 }
 
 // takes reports whether the node would take j, as the node's Relations.OnJoin checks: a JOIN for one

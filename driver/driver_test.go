@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -43,7 +45,7 @@ func (s memSender) Send(_ context.Context, msgs []wire.Message) error {
 		if err != nil {
 			return err
 		}
-		if err := s.to.Receive(s.from, seacast.Frame{m}); err != nil {
+		if err := s.to.Receive(context.Background(), s.from, seacast.Frame{m}); err != nil {
 			return err
 		}
 	}
@@ -81,10 +83,10 @@ func newNetWith(t *testing.T, n, chunks int, links [][2]int,
 	t.Cleanup(func() { cancel(); wg.Wait() })
 	for _, l := range links {
 		a, b := l[0], l[1]
-		if err := ds[a].LinkUp(b, memSender{from: a, to: ds[b]}); err != nil {
+		if err := ds[a].LinkUp(context.Background(), b, memSender{from: a, to: ds[b]}); err != nil {
 			t.Fatal(err)
 		}
-		if err := ds[b].LinkUp(a, memSender{from: b, to: ds[a]}); err != nil {
+		if err := ds[b].LinkUp(context.Background(), a, memSender{from: b, to: ds[a]}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -210,9 +212,9 @@ func TestCallsGiveUp(t *testing.T) {
 }
 
 // TestCallEndedAtHandOver: a context that ends after the caller's look but before the node's
-// goroutine comes to the call runs nothing. Here its Err says nil at the first look and its Done
-// never closes, so the hand-over is taken: Do's function doesn't run, the publish puts nothing out,
-// and both return the context's error.
+// goroutine comes to the call runs nothing. Here its Err says nil to the caller's goroutine and
+// "ended" to the node's, and its Done never closes, so the hand-over is taken: Do's function doesn't
+// run, the publish puts nothing out, and both return the context's error.
 func TestCallEndedAtHandOver(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const chunks = 4
@@ -236,11 +238,13 @@ func TestCallEndedAtHandOver(t *testing.T) {
 	})
 }
 
-// endsAtHandOver is a context whose Err says nil at its first look, the caller's, and that its
-// deadline passed at every later one; its Done never closes.
+// endsAtHandOver is a context whose Err says nil to the goroutine that looks first, the caller's,
+// at that look and every later one, and that its deadline passed to every other goroutine, the
+// node's: it ends once the call is handed over, so the call holds only if the node's goroutine
+// looks before it runs the work. Its Done never closes.
 type endsAtHandOver struct {
 	context.Context
-	looks atomic.Int32
+	caller atomic.Uint64 // the id of the goroutine that looked first; 0 before any look
 }
 
 func newEndsAtHandOver() *endsAtHandOver {
@@ -248,10 +252,24 @@ func newEndsAtHandOver() *endsAtHandOver {
 }
 
 func (c *endsAtHandOver) Err() error {
-	if c.looks.Add(1) == 1 {
+	g := goroutineID()
+	if c.caller.CompareAndSwap(0, g) || c.caller.Load() == g {
 		return nil
 	}
 	return context.DeadlineExceeded
+}
+
+// goroutineID is the calling goroutine's id, from the first line of its stack ("goroutine 18
+// [running]:"). Ids start at 1.
+func goroutineID() uint64 {
+	var buf [64]byte
+	line := buf[:runtime.Stack(buf[:], false)]
+	line = bytes.TrimPrefix(line, []byte("goroutine "))
+	id, err := strconv.ParseUint(string(line[:bytes.IndexByte(line, ' ')]), 10, 64)
+	if err != nil {
+		panic("driver_test: no goroutine id in the stack: " + err.Error())
+	}
+	return id
 }
 
 func (c *endsAtHandOver) Done() <-chan struct{} { return nil }

@@ -255,7 +255,7 @@ func (b *Binding) connect(p peer.ID) {
 	o := &sender{b: b, p: p, s: s}
 	b.outs[p] = o
 	b.mu.Unlock()
-	if b.d.LinkUp(p, o) != nil {
+	if b.d.LinkUp(b.ctx, p, o) != nil {
 		b.mu.Lock()
 		delete(b.outs, p)
 		b.mu.Unlock()
@@ -272,7 +272,7 @@ func (b *Binding) endLink(p peer.ID) {
 	delete(b.ins, p)
 	b.ends[p]++
 	b.mu.Unlock()
-	b.d.LinkDown(p)
+	b.d.LinkDown(b.ctx, p)
 	if o != nil {
 		o.s.Reset()
 	}
@@ -384,7 +384,7 @@ func (b *Binding) deliver(p peer.ID, s network.Stream, m wire.Message) error {
 	if !current {
 		return errSuperseded
 	}
-	return b.d.Receive(p, seacast.Frame{m})
+	return b.d.Receive(b.ctx, p, seacast.Frame{m})
 }
 
 // ended ends p's link after s, its current stream, ended, and brings it back after RelinkDelay.

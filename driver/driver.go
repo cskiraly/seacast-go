@@ -115,11 +115,13 @@ const (
 var ErrStopped = errors.New("driver: stopped")
 
 // Driver runs one node. Do, LinkUp, LinkDown, Receive and Publish are safe for concurrent use: each
-// runs its work on the node's goroutine, which Run keeps, and waits for it. Called before Run
-// starts, they wait until it does (Do and Publish only until their context ends); once Run has
-// stopped, they return ErrStopped, or for Do and Publish their context's error if it has ended too.
-// Work the node's goroutine has started runs to its end, and the call waits for it. NodeIDs and
-// OnWritten are called before Run.
+// runs its work on the node's goroutine, which Run keeps, and waits for it. Each takes a context,
+// which bounds only that wait: called before Run starts, a call waits until it does or its context
+// ends, and if the context has ended when the node's goroutine comes to the work, the work doesn't
+// run and the call returns the context's error. Once Run has stopped, a call returns ErrStopped; if
+// its context has ended too, it may return the context's error instead. Work the node's goroutine
+// has started runs to its end, and the call waits for it. NodeIDs and OnWritten are called before
+// Run.
 type Driver[P cmp.Ordered] struct {
 	cfg   Config
 	node  *seacast.Node[P]
@@ -307,7 +309,8 @@ func (d *Driver[P]) Run(ctx context.Context) error {
 }
 
 // stop takes every link down, refuses further calls, waits for the writers, and gives the node the
-// reports they and the closed queues posted. Node's goroutine.
+// reports they and the closed queues posted. The frames kept for peers with no link (Receive) stay
+// with the Driver, unread: Run runs once. Node's goroutine.
 func (d *Driver[P]) stop() {
 	now := time.Now()
 	for p, lk := range d.links {
@@ -443,19 +446,20 @@ func (d *Driver[P]) Do(ctx context.Context, f func(n *seacast.Node[P], now time.
 }
 
 // LinkUp brings p's link up, with s its outgoing side: the node opens the link and attaches its
-// queue, and a writer starts for it. A link p already has is taken down first.
-func (d *Driver[P]) LinkUp(p P, s Sender) error {
-	return d.call(context.Background(), func(now time.Time) {
+// queue, and a writer starts for it. A link p already has is taken down first. If ctx has ended when
+// the node's goroutine comes to it, none of this happens and LinkUp returns ctx's error.
+func (d *Driver[P]) LinkUp(ctx context.Context, p P, s Sender) error {
+	return d.call(ctx, func(now time.Time) {
 		if old := d.links[p]; old != nil {
 			d.down(now, p, old)
 		}
 		l := d.node.LinkUp(now, p, seacast.ConnUnknown, nil)
 		ref := d.node.AttachQueue(now, l.End(), seacast.NewQueue(d.cfg.QueueCap, d.cfg.WireSize))
-		ctx, cancel := context.WithCancel(d.run)
+		wctx, cancel := context.WithCancel(d.run) // the writer's: Run's, not the call's
 		lk := &link[P]{p: p, l: l, ref: ref, sender: s, cancel: cancel}
 		d.links[p] = lk
 		d.writers.Add(1)
-		go d.write(ctx, lk)
+		go d.write(wctx, lk)
 		for _, f := range d.early[p] {
 			d.node.Frame(now, l.End(), f)
 		}
@@ -463,9 +467,14 @@ func (d *Driver[P]) LinkUp(p P, s Sender) error {
 	})
 }
 
-// LinkDown takes p's link down: its writer stops, its queue goes, then the link.
-func (d *Driver[P]) LinkDown(p P) error {
-	return d.call(context.Background(), func(now time.Time) {
+// LinkDown takes p's link down: its writer is told to stop, which LinkDown doesn't wait for, its
+// queue goes, then the link, and the frames kept for p's link (Receive) are dropped. If ctx has ended
+// when the node's goroutine comes to it, none of this happens and LinkDown returns ctx's error: the
+// link stays up until a later LinkDown or LinkUp of p, its sender's failure, or Run's end, which
+// takes every link down, and the frames kept for p stay kept. A binding that drops its own record of
+// the link first gives it a context that lives as long as the binding.
+func (d *Driver[P]) LinkDown(ctx context.Context, p P) error {
+	return d.call(ctx, func(now time.Time) {
 		if lk := d.links[p]; lk != nil {
 			d.down(now, p, lk)
 		}
@@ -493,10 +502,11 @@ func (d *Driver[P]) down(now time.Time, p P, lk *link[P]) {
 // Receive hands the node a frame p sent: its messages, in order (seacast.md §4's on_frame). A
 // binding may read a peer's first frames before it brings the peer's link up, since the peer
 // starts writing once its own side is up: such a frame is kept until LinkUp, within EarlyFrames
-// and EarlyPeers, and LinkDown drops what is kept.
-func (d *Driver[P]) Receive(p P, f seacast.Frame) error {
+// and EarlyPeers, and LinkDown drops what is kept. If ctx has ended when the node's goroutine comes
+// to the frame, the node never sees it and Receive returns ctx's error.
+func (d *Driver[P]) Receive(ctx context.Context, p P, f seacast.Frame) error {
 	c := d.getCall()
-	c.ctx, c.recv, c.p, c.frame = context.Background(), true, p, f
+	c.ctx, c.recv, c.p, c.frame = ctx, true, p, f
 	return d.hand(c)
 }
 

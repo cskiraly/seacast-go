@@ -101,7 +101,7 @@ func newSilverPeer(t *testing.T, ctx context.Context, rec *seacasttest.Record, c
 	h.SetStreamHandler(protocol.ID(wconn.WaggleProtocolID), sp.handle)
 	h.Network().Notify(&network.NotifyBundle{ConnectedF: func(_ network.Network, c network.Conn) {
 		p := c.RemotePeer()
-		go sp.d.LinkUp(p, silverSender{sp: sp, p: p})
+		go sp.d.LinkUp(context.Background(), p, silverSender{sp: sp, p: p})
 	}, DisconnectedF: func(n network.Network, c network.Conn) {
 		if n.Connectedness(c.RemotePeer()) != network.Connected {
 			sp.mu.Lock()
@@ -269,7 +269,7 @@ func (sp *silverPeer) handle(st network.Stream) {
 	for {
 		op := &pb.ObjectPieces{}
 		if err := readFrame(r, op); err != nil {
-			sp.d.LinkDown(p)
+			sp.d.LinkDown(context.Background(), p)
 			return
 		}
 		m, err := waggle.Decode(seacast.TypePayload, op)
@@ -280,7 +280,7 @@ func (sp *silverPeer) handle(st network.Stream) {
 		sp.mu.Lock()
 		sp.frames = append(sp.frames, silverFrame{topic: topic, msg: m})
 		sp.mu.Unlock()
-		sp.d.Receive(p, seacast.Frame{m})
+		sp.d.Receive(context.Background(), p, seacast.Frame{m})
 	}
 }
 
