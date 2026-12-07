@@ -307,6 +307,41 @@ func TestAskedRebuild(t *testing.T) {
 	}
 }
 
+// TestForgetExpiredTakesNoEndLock checks that the window's end of a group's expiry waits for no
+// end's lock: a dispatch paused under an end's lock does not hold up the node's goroutine there, so
+// the holding the node takes next can still reach the dispatch's filter. The end's queue holds an
+// ask of the group, which put the group in its asked.
+func TestForgetExpiredTakesNoEndLock(t *testing.T) {
+	clock := func() time.Time { return time.Unix(100, 0) }
+	w := NewWriter(wideRoom(clock), clock, func(End, Report) {}, WriterConfig{})
+	end := End{kind: ExchangeLink, number: 1, generation: 1}
+	w.attach(end, NewQueue(10, nil))
+	g := NewGroupID(TypePayload, [32]byte{7}, 0)
+	w.Enqueue(end, Entry{ID: 1, Lane: LaneNormal, Items: []EntryItem{{ID: 1,
+		Ask: &AskItem{Item: 1, Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: 1}}, Purpose: AskOnOffer}}}})
+	w.noteExpired(g)
+	we := w.endOfEnd(end)
+	we.mu.Lock() // a dispatch paused under the end's lock
+	done := make(chan struct{})
+	go func() {
+		w.forgetExpired(g)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		we.mu.Unlock()
+		<-done
+		t.Fatal("forgetExpired waited for the end's lock")
+	}
+	we.mu.Unlock()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.expired[g] {
+		t.Fatal("forgetExpired kept the expiry")
+	}
+}
+
 // randAsk is a node's ask of a random cell of groups, with id: one in six the host's stock ask, one
 // in five a probe.
 func randAsk(rng *rand.Rand, groups []GroupID, id ItemID) EntryItem {
