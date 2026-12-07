@@ -30,7 +30,7 @@ go get github.com/cskiraly/seacast-go
 import "github.com/cskiraly/seacast-go" // package seacast
 ```
 
-The module needs Go 1.26.6 or later. Outside the standard library, the core imports only `github.com/golang/snappy`,
+The module needs Go 1.26.0 or later. Outside the standard library, the core imports only `github.com/golang/snappy`,
 and its tests also import `github.com/multiformats/go-varint`.
 
 ## Bindings

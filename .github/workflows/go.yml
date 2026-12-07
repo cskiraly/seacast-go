@@ -10,10 +10,16 @@ on:
 permissions:
   contents: read
 
+# Each job runs the Go that setup-go installs and never switches to another, so a go line above
+# that Go fails the job, as it would fail an importer's build on that Go.
+env:
+  GOTOOLCHAIN: local
+
 jobs:
   # Each module on its own: a binding builds against the seacast-go version its go.mod requires,
   # not against the core in this checkout. Each module is its own build's main module here, so its
-  # own replace lines apply, which in an importer's build they don't (the importer job).
+  # own replace lines apply, which in an importer's build they don't (the importer job). Each runs
+  # at its go line, the oldest Go it claims to build with.
   released:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
@@ -58,6 +64,12 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
+      # TestHotPathAllocs skips itself under the race detector, whose instrumentation allocates, so
+      # the allocation baseline (testdata/allocs.txt) is checked here, without it.
+      - name: Allocations
+        if: matrix.name == 'core'
+        run: go test -count=1 -run '^TestHotPathAllocs$' .
+
   # The bindings against the core in this checkout, through a go.work made here and never
   # committed: a change to the core that breaks a binding fails before the binding's require moves.
   workspace:
@@ -69,10 +81,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # The gossipsub binding's go line is the highest of the four modules, and the workspace
+      # builds them all.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version-file: bindings/gossipsub/go.mod
           cache-dependency-path: '**/go.sum'
 
       - name: Workspace
@@ -98,10 +112,11 @@ jobs:
         with:
           persist-credentials: false
 
+      # The program imports all four modules, so it needs the highest go line, the gossipsub binding's.
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version-file: bindings/gossipsub/go.mod
           cache-dependency-path: '**/go.sum'
 
       - name: The README's replace line is the gossipsub binding's
