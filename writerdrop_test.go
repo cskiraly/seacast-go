@@ -5,22 +5,78 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
 
+// splitPusher is a FragmentPusher that puts each item of an entry as a fragment of its own.
+type splitPusher struct{ Queue }
+
+func (q *splitPusher) PushParts(e Entry, put func(Entry) Admitted) Admitted {
+	out := Admitted{RPCOK: true}
+	for _, it := range e.Items {
+		a := put(Entry{Lane: e.Lane, Items: []EntryItem{it}})
+		out.Items = append(out.Items, a.Items...)
+		out.RPCOK = out.RPCOK && a.RPCOK
+	}
+	return out
+}
+
+// dropEvictQueue is a queue of capacity places that, full, makes room for a normal entry by evicting
+// its oldest normal entry, and refuses an urgent one.
+type dropEvictQueue struct {
+	sync.Mutex
+	capacity int
+	lanes    [2][]Entry
+}
+
+func (q *dropEvictQueue) Len(lane Lane) int         { return len(q.lanes[lane]) }
+func (q *dropEvictQueue) At(lane Lane, i int) Entry { return q.lanes[lane][i] }
+func (q *dropEvictQueue) Push(e Entry) PushResult {
+	var res PushResult
+	if len(q.lanes[LaneNormal])+len(q.lanes[LaneUrgent]) >= q.capacity {
+		if e.Lane != LaneNormal || len(q.lanes[LaneNormal]) == 0 {
+			return res
+		}
+		res.Evicted = []Entry{q.Remove(LaneNormal, 0)}
+	}
+	q.lanes[e.Lane] = append(q.lanes[e.Lane], e)
+	res.Stored = true
+	return res
+}
+func (q *dropEvictQueue) Remove(lane Lane, i int) Entry {
+	e := q.lanes[lane][i]
+	q.lanes[lane] = slices.Delete(q.lanes[lane], i, i+1)
+	return e
+}
+func (q *dropEvictQueue) Replace(lane Lane, i int, e Entry) { q.lanes[lane][i] = e }
+func (q *dropEvictQueue) WireSize(End, Entry) int           { return 0 }
+
+// testQueue is a queue of kind 0 (the library's), 1 (splitPusher over it) or 2 (dropEvictQueue).
+func testQueue(kind, capacity int) Queue {
+	switch kind {
+	case 1:
+		return &splitPusher{NewQueue(capacity, nil)}
+	case 2:
+		return &dropEvictQueue{capacity: capacity}
+	}
+	return NewQueue(capacity, nil)
+}
+
 // TestDropStopAsksMatchesScan runs two writers through the same random operations: sends of asks
-// (the host's stock asks and probes among them), chunks and relations; pops; the drops of a group's
-// and of a cell's asks, and of a tie's; queues attached (some with entries already), detached and
+// (the host's stock asks and probes among them), chunks and relations, on both lanes; pops; the
+// drops of a group's and of a cell's asks, and of a tie's; queues attached (the library's, one
+// that splits entries itself, and one that evicts; some with entries already), detached and
 // closed; expiries and their window's end. One writer drops a group's and a cell's asks by asked,
 // the other by scanning every queue, as dropQueuedAsks and dropCellAsks did before asked
 // (dropAsks with their old predicates). Each drop must take the same asks, and after each operation
 // the two writers' queues must hold the same items. Each queue's asked must hold the group of every
-// ask it holds that stop-pull drops, and lose a group at its window's end once it holds none of it.
+// ask it holds that stop-pull drops, and lose a group at its expiry when it holds no such ask of it.
 func TestDropStopAsksMatchesScan(t *testing.T) {
 	rng := rand.New(rand.NewPCG(649, 2))
 	clock := func() time.Time { return time.Unix(100, 0) }
-	var stats struct{ drops, took, passed, prefilled, pruned, kept int }
+	var stats struct{ drops, took, passed, prefilled, pruned, kept, split, evicting int }
 	for trial := range 300 {
 		ws := [2]*Writer{} // 0 by asked, 1 by the scan
 		for k := range ws {
@@ -42,9 +98,15 @@ func TestDropStopAsksMatchesScan(t *testing.T) {
 				}
 				stats.prefilled++
 			}
-			capacity := 2 + rng.IntN(8)
+			capacity, kind := 2+rng.IntN(8), rng.IntN(3)
+			switch kind {
+			case 1:
+				stats.split++
+			case 2:
+				stats.evicting++
+			}
 			for k, w := range ws {
-				q := NewQueue(capacity, nil)
+				q := testQueue(kind, capacity)
 				if prefill {
 					q.Push(Entry{ID: EntryID(it.ID), Lane: prefillLane, Items: ownItems([]EntryItem{it})})
 				}
@@ -132,14 +194,15 @@ func TestDropStopAsksMatchesScan(t *testing.T) {
 				}
 			case r < 96:
 				what = "expire"
+				had := map[End]bool{}
+				for _, we := range ws[0].endList() {
+					we.mu.Lock()
+					_, had[we.end] = we.asked[g]
+					we.mu.Unlock()
+				}
 				for _, w := range ws {
 					w.noteExpired(g)
 					w.forgetGroup(g)
-				}
-			default:
-				what = "the window passes"
-				for _, w := range ws {
-					w.forgetExpired(g)
 				}
 				// asked keeps g only where the queue still holds an ask of g that stop-pull drops.
 				for _, we := range ws[0].endList() {
@@ -148,13 +211,19 @@ func TestDropStopAsksMatchesScan(t *testing.T) {
 					holds := holdsStopAsk(we.q, g)
 					we.mu.Unlock()
 					if in && !holds {
-						t.Fatalf("trial %d op %d: end %d's asked keeps %x past the window with no ask of it queued", trial, op, we.end.number, g)
+						t.Fatalf("trial %d op %d: end %d's asked keeps %x past its expiry with no ask of it queued", trial, op, we.end.number, g)
 					}
-					if in {
+					switch {
+					case in:
 						stats.kept++
-					} else {
+					case had[we.end]:
 						stats.pruned++
 					}
+				}
+			default:
+				what = "the window passes"
+				for _, w := range ws {
+					w.forgetExpired(g)
 				}
 			}
 			// The same items queued at both writers, and asked holding every group asked.
@@ -182,10 +251,59 @@ func TestDropStopAsksMatchesScan(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("drops %d, asks they took %d; queue-groups asked lacks (passed by) %d; prefilled queues %d; at the window's end, groups taken out %d, kept %d",
-		stats.drops, stats.took, stats.passed, stats.prefilled, stats.pruned, stats.kept)
-	if stats.drops < 1000 || stats.took < 1000 || stats.passed < 1000 || stats.prefilled < 100 || stats.pruned < 100 || stats.kept < 10 {
+	t.Logf("drops %d, asks they took %d; queue-groups asked lacks (passed by) %d; queues attached prefilled %d, splitting %d, evicting %d; at an expiry, groups asked had taken out %d, kept %d",
+		stats.drops, stats.took, stats.passed, stats.prefilled, stats.split, stats.evicting, stats.pruned, stats.kept)
+	if stats.drops < 1000 || stats.took < 1000 || stats.passed < 1000 || stats.prefilled < 100 || stats.split < 100 ||
+		stats.evicting < 100 || stats.pruned < 100 || stats.kept < 10 {
 		t.Fatalf("the draw reached too few of the cases it names: %+v", stats)
+	}
+}
+
+// TestAskedRebuild checks that an end's asked, full of groups whose asks a pop took out, is made
+// again from its queue at an expiry once it holds more than askedRebuild groups, keeping the groups
+// of the asks still queued, and that below that size an expiry takes out only its own group.
+func TestAskedRebuild(t *testing.T) {
+	clock := func() time.Time { return time.Unix(100, 0) }
+	w := NewWriter(wideRoom(clock), clock, func(End, Report) {}, WriterConfig{})
+	end := End{kind: ExchangeLink, number: 1, generation: 1}
+	ref := w.attach(end, NewQueue(1000, nil))
+	group := func(k int) GroupID { return NewGroupID(TypePayload, [32]byte{byte(k), byte(k >> 8)}, 0) }
+	ask := func(id ItemID, g GroupID) Entry {
+		return Entry{ID: EntryID(id), Lane: LaneNormal, Items: []EntryItem{{ID: id,
+			Ask: &AskItem{Item: id, Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: 1}}, Purpose: AskOnOffer}}}}
+	}
+	size := func() int {
+		we := w.endOfEnd(end)
+		we.mu.Lock()
+		defer we.mu.Unlock()
+		return len(we.asked)
+	}
+	for k := range askedRebuild { // asks that pops take out
+		w.Enqueue(end, ask(ItemID(k+1), group(k)))
+	}
+	for {
+		if _, ok, err := w.Poll(ref); err != nil || !ok {
+			break
+		}
+	}
+	if n := size(); n != askedRebuild {
+		t.Fatalf("after the pops asked holds %d groups, want %d (the drops alone take groups out)", n, askedRebuild)
+	}
+	w.forgetGroup(group(5000)) // an expiry at the bound: only its own group would go
+	if n := size(); n != askedRebuild {
+		t.Fatalf("an expiry at the bound left %d groups, want %d", n, askedRebuild)
+	}
+	w.Enqueue(end, ask(5001, group(5001))) // one more popped, and one left queued
+	w.Poll(ref)
+	w.Enqueue(end, ask(5002, group(5002)))
+	w.forgetGroup(group(5000))
+	we := w.endOfEnd(end)
+	we.mu.Lock()
+	_, kept := we.asked[group(5002)]
+	n := len(we.asked)
+	we.mu.Unlock()
+	if n != 1 || !kept {
+		t.Fatalf("past the bound, an expiry left %d groups (the queued ask's kept: %v), want 1 and true", n, kept)
 	}
 }
 

@@ -243,12 +243,19 @@ type writerEnd struct {
 	// queuedAt is when each chunk item in the queue entered it, with WriterConfig.Popped only.
 	queuedAt map[ItemID]time.Time
 	// asked is the groups of which the queue may hold a node's ask that stop-pull drops
-	// (stopAskGroup). It holds every such group and may hold more: pushFragment adds the group of each
-	// such ask it stores, the drop of a group's asks takes the group out once it has taken them, the
-	// expiry takes out a group the queue holds none of, and a queue attached starts it over from
-	// what that queue holds. The drops pass by a queue whose asked lacks the group.
+	// (stopAskGroup). It holds every such group and may hold more. pushFragment adds the group of
+	// each such ask it stores, the one way an ask enters the queue (AttachQueue's and Enqueue's
+	// contract). The drop of a group's asks takes the group out once it has taken them. At a group's
+	// expiry the group goes if the queue holds no such ask of it, and the set is made again from the
+	// queue once it holds more than askedRebuild groups. A queue attached starts it over from what
+	// that queue holds. The drops pass by a queue whose asked lacks the group.
 	asked map[GroupID]struct{}
 }
+
+// askedRebuild is the size past which an end's asked is made again from its queue at a group's
+// expiry: groups whose asks left the queue by a pop, which no drop takes out, stay in asked until
+// then.
+const askedRebuild = 256
 
 // stopAskGroup is the group of it when it is a node's ask that stop-pull drops (seacast.md §4.6):
 // not the host's stock ask, nor a probe's.
@@ -736,25 +743,23 @@ func (w *Writer) noteExpired(g GroupID) {
 	delete(w.mine, g)
 }
 
-// forgetExpired drops g's expiry, which the window has passed: the node keeps g out. A queue's
-// asked loses g once the queue holds no ask of g, which an ask queued at the expiry kept there.
+// forgetExpired drops g's expiry, which the window has passed: the node keeps g out.
 func (w *Writer) forgetExpired(g GroupID) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	delete(w.expired, g)
-	w.mu.Unlock()
-	for _, we := range w.endList() {
-		we.mu.Lock()
-		pruneAsked(we, g)
-		we.mu.Unlock()
-	}
 }
 
-// pruneAsked takes g out of we.asked when the queue holds no ask of g that stop-pull drops: g
-// expired, so no drop of its asks will take it out. One the queue still holds (the writer drops it
-// unwritten at its pop) keeps g there. Under we's lock.
+// pruneAsked is g's expiry at we.asked: g goes when the queue holds no ask of g that stop-pull
+// drops, since no drop of g's asks may come to take it out, and stays while the queue holds one.
+// Groups left there by asks that a pop took out are cleared by making the set again from the queue
+// once it holds more than askedRebuild groups. Under we's lock.
 func pruneAsked(we *writerEnd, g GroupID) {
 	if _, ok := we.asked[g]; ok && !holdsStopAsk(we.q, g) {
 		delete(we.asked, g)
+	}
+	if len(we.asked) > askedRebuild {
+		startAsked(we)
 	}
 }
 
@@ -802,6 +807,8 @@ func (w *Writer) Joined(end End, t TypeID) bool {
 // a live answer is owed, a push unpushed and owed as an offer where its marks say so, a relation
 // owed in order, an offer owed, and an ask dropped, opening no promise. With no queue attached,
 // every item is discarded and nothing is owed: the node keeps what it must send once a queue comes.
+// e's items are the writer's once admitted: the caller changes none of them, nor what an item's Ask
+// points to, which the writer's goroutines read under the end's lock.
 func (w *Writer) Enqueue(end End, e Entry) Admitted {
 	w.mu.Lock()
 	we := w.ends[end]

@@ -387,7 +387,9 @@ func (n *Node[P]) LinkUp(now time.Time, p P, _ ConnDirection, _ *OpenRequest) Li
 }
 
 // AttachQueue gives end its storage: the writer takes entries for it from q, and what the node owes
-// the peer is queued, the answers of its kept probes among it.
+// the peer is queued, the answers of its kept probes among it. q serves end alone, and while it is
+// attached only the writer puts entries into it: the writer keeps, beside q, which groups' asks q
+// may hold.
 func (n *Node[P]) AttachQueue(now time.Time, end End, q Queue) QueueRef {
 	n.now = now
 	ref := n.w.attach(end, q)
