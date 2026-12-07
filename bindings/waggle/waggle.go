@@ -152,10 +152,17 @@ type Config struct {
 	// makes and each chunk a peer's message carries, on the node's goroutine. It must not block or
 	// call the binding. Driver.Node.Trace must then be nil.
 	Trace func(seacast.TraceEvent[peer.ID])
+	// Wire is the message format on the topics. Zero: WireSEACAST.
+	Wire WireFormat
+	// RejectAcrossReconnects, with WireEIP8529, makes a violation of a have that lacks a chunk the
+	// peer announced on an earlier connection, of a chunk it sent on one, and of a request of such a
+	// chunk, as on the same connection. False: they are counted (EIP8529Counts), and such a chunk is
+	// dropped (eipPeer).
+	RejectAcrossReconnects bool
 }
 
-// Validate returns the faults of c that New returns: ErrSplit or ErrTypes for the first of the
-// binding's own, else every fault of Driver.Writer (seacast.WriterConfig.Validate) and then every
+// Validate returns the faults of c that New returns: ErrSplit, ErrTypes or ErrWire for the first of
+// the binding's own, else every fault of Driver.Writer (seacast.WriterConfig.Validate) and then every
 // fault the node finds in the node's settings and the trace, joined (seacast.NewNodeWith), the trace
 // given both as Trace and as Driver.Node.Trace among them.
 func (c Config) Validate() error {
@@ -212,7 +219,8 @@ type Binding struct {
 	topicNames []string
 	controls   []bool
 
-	gate *gate // nil with SplitNone
+	gate *gate    // nil with SplitNone
+	eip  *eipWire // nil but with WireEIP8529
 
 	// The watch alone changes links. mu guards the maps and is never held across a driver call, so
 	// Peers and Waggle's callbacks never wait for the node.
@@ -326,6 +334,37 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 			return nil, fmt.Errorf("%w: attached type %d not among the types", ErrTypes, t)
 		}
 	}
+	// EIP-8529's format names one object type by its topic, with no JOIN to send: one attached type,
+	// run alone on a node without relations, with no control topic.
+	var eip *eipWire
+	switch cfg.Wire {
+	case WireSEACAST:
+	case WireEIP8529:
+		ids, ok := cfg.Attached[cfg.Types[0]].(ObjectIDs)
+		switch { // a lone type runs without relations, which the types' check above holds to
+		case !lone:
+			return nil, fmt.Errorf("%w: EIP-8529's format runs one type other than the payload", ErrWire)
+		case cfg.Split != SplitNone:
+			return nil, fmt.Errorf("%w: EIP-8529's format with a control topic", ErrWire)
+		case !ok:
+			return nil, fmt.Errorf("%w: type %d is not attached as ObjectIDs", ErrWire, cfg.Types[0])
+		}
+		eip = newEIPWire(cfg.Types[0], ids, cfg.RejectAcrossReconnects)
+		// A group the node decoded is held whole: a new link announces it (eipWire.announcement).
+		inner, reg := cfg.Driver.Events, cfg.Driver.Registry
+		cfg.Driver.Events = func(ev seacast.NodeEvent) {
+			if ev.Kind == seacast.EventDecoded && ev.Group.Type() == eip.t {
+				if ot, ok := reg.Type(eip.t); ok {
+					eip.decoded(ev.Group, ot.IndexCount(ev.Group))
+				}
+			}
+			if inner != nil {
+				inner(ev)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown value %d", ErrWire, cfg.Wire)
+	}
 	if len(cfg.Attached) > 0 {
 		cfg.Driver.ChunkID = chunkIDs(cfg.Attached, cfg.Driver.ChunkID)
 	}
@@ -398,6 +437,7 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 		topicNames: names,
 		controls:   controls,
 		gate:       g,
+		eip:        eip,
 		senders:    map[peer.ID]*sender{},
 		resting:    map[peer.ID]time.Time{},
 		linked:     map[peer.ID]*sender{},
@@ -489,6 +529,13 @@ func (b *Binding) Run(ctx context.Context) error {
 		defer b.h.Network().StopNotify(nb)
 		wg.Go(func() { b.pruneGate(ctx, gone) })
 	}
+	if b.eip != nil {
+		nb := &network.NotifyBundle{DisconnectedF: func(n network.Network, c network.Conn) {
+			b.eip.closed(n, c.RemotePeer())
+		}}
+		b.h.Network().Notify(nb)
+		defer b.h.Network().StopNotify(nb)
+	}
 	for i, t := range b.topics {
 		t.Subscribe()
 		wg.Go(func() { b.read(i, t) })
@@ -523,6 +570,7 @@ func (b *Binding) watch(ctx context.Context) {
 	tick := time.NewTicker(b.cfg.Poll)
 	defer tick.Stop()
 	due := map[peer.ID]bool{} // peers for drop
+	var swept time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -530,6 +578,10 @@ func (b *Binding) watch(ctx context.Context) {
 		case <-tick.C:
 		}
 		now := time.Now()
+		if b.eip != nil && now.Sub(swept) >= time.Second {
+			b.eip.sweep() // what the binding keeps of a group goes once it is no longer Live
+			swept = now
+		}
 		peers := b.h.Network().Peers()
 		for _, p := range peers {
 			sub := b.subscribed(p)
@@ -620,6 +672,9 @@ func (b *Binding) linkUp(p peer.ID) {
 	b.senders[p] = s // before LinkUp, so the link's first writes report to s; before jmu, for Peers
 	b.mu.Unlock()
 	b.tellLinked(p) // before the link's first write
+	if b.eip != nil {
+		s.announce(b.eip.announcement(p)) // before the driver's first batch
+	}
 	b.jmu.Lock()
 	defer b.jmu.Unlock()
 	if b.d.LinkUp(b.ctx, p, s) != nil {
@@ -748,6 +803,24 @@ func (b *Binding) read(i int, t *gw.Topic) {
 		if op == nil {
 			return // the topic closed
 		}
+		if b.eip != nil { // one topic, no gate: each message the ObjectPieces stands for, in order
+			msgs, err := b.eip.decode(p, op)
+			if err != nil {
+				if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
+					b.cfg.Violation(p, err)
+				}
+				continue
+			}
+			for _, m := range msgs {
+				if b.cfg.Read != nil {
+					b.cfg.Read(p, m, op)
+				}
+				if b.deliver(p, m) != nil {
+					return
+				}
+			}
+			continue
+		}
 		m, skip, err := b.decode(p, b.topicTypes[i], op)
 		if err != nil {
 			if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
@@ -780,6 +853,7 @@ var _ driver.SizingSender = (*sender)(nil)
 type sender struct {
 	b        *Binding
 	p        peer.ID
+	sendMu   sync.Mutex // held by a batch, and by the link's announcement until it is queued
 	mu       sync.Mutex
 	sent     []int
 	done     []int
@@ -870,6 +944,8 @@ func (s *sender) SendSized(ctx context.Context, msgs []wire.Message) ([]int, []i
 }
 
 func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped, sizes []int, err error) {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
 	sizes = make([]int, len(msgs))
 	for k, m := range msgs {
 		if err := ctx.Err(); err != nil {
@@ -889,6 +965,9 @@ func (s *sender) send(ctx context.Context, msgs []wire.Message) (skipped, sizes 
 			// wrote it takes it as written, so a claim it carried must go with the type's next
 			// write; for any other message the notice costs at most a claim written again.
 			s.b.tellLinked(s.p)
+			if c, ok := m.(wire.Chunk); ok && s.b.eip != nil {
+				s.b.eip.release(s.p, c.Group, c.Index) // not sent to the peer: it may go later
+			}
 			return skipped, sizes, err
 		}
 	}
@@ -925,6 +1004,31 @@ func (s *sender) queue(ctx context.Context, m wire.Message, t seacast.TypeID, op
 	s.mu.Unlock()
 	s.b.topics[i].SendMessage(s.p, op)
 	return nil
+}
+
+// announce hands Waggle ops, a new link's first messages (eipWire.announcement), before any batch
+// of the driver's: sendMu is taken here and held until they are queued, so the link's first Send
+// waits for them. It stops once s is no longer p's sender, and fails s if one can't be queued.
+func (s *sender) announce(ops []*pb.ObjectPieces) {
+	if len(ops) == 0 {
+		return
+	}
+	s.sendMu.Lock()
+	go func() {
+		defer s.sendMu.Unlock()
+		for _, op := range ops {
+			s.b.mu.Lock()
+			current := s.b.senders[s.p] == s
+			s.b.mu.Unlock()
+			if !current {
+				return
+			}
+			if err := s.queue(s.b.ctx, wire.Have{}, s.b.eip.t, op); err != nil {
+				s.b.failed(s.p, s)
+				return
+			}
+		}
+	}()
 }
 
 // await waits until ok holds, ctx ends, or WriteTimeout passes with no message written.

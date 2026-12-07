@@ -79,6 +79,10 @@ var errOtherGroup = errors.New("waggle: an attached type read a chunk of another
 // a chunk of an attached type what its Write gives. A nil ObjectPieces with a nil error is a message
 // not written to p: a chunk its type does not write, or an offer its type refuses.
 func (b *Binding) encode(p peer.ID, m wire.Message) (*pb.ObjectPieces, seacast.TypeID, error) {
+	if b.eip != nil {
+		op, err := b.eip.encode(p, m)
+		return op, b.eip.t, err
+	}
 	switch m := m.(type) {
 	case wire.Chunk:
 		if a := b.cfg.Attached[m.Group.Type()]; a != nil {

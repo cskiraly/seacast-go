@@ -3,6 +3,7 @@ package waggle
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/sukunrt/go-waggle/pb"
@@ -93,4 +94,33 @@ func SendOn(ctx context.Context, b *Binding, p peer.ID, msgs []wire.Message) (sk
 	}
 	skipped, err = s.SendSkipping(ctx, msgs)
 	return skipped, err, true
+}
+
+// DecodeEIP is what b's reader makes of op, read from p, in EIP-8529's format.
+func DecodeEIP(b *Binding, p peer.ID, op *pb.ObjectPieces) ([]wire.Message, error) {
+	return b.eip.decode(p, op)
+}
+
+// Closed has b take p's last connection as closed, as libp2p reports it.
+func Closed(b *Binding, p peer.ID) {
+	b.eip.mu.Lock()
+	defer b.eip.mu.Unlock()
+	b.eip.closes[p]++
+}
+
+// Sweep has b forget the groups that are no longer Live.
+func Sweep(b *Binding) { b.eip.sweep() }
+
+// Announcement is what a new link to p would carry first.
+func Announcement(b *Binding, p peer.ID) []*pb.ObjectPieces { return b.eip.announcement(p) }
+
+// SendDead sends msgs to p on a link whose sender failed before Waggle took anything: what a batch
+// meets when its link dies while it queues.
+func SendDead(b *Binding, p peer.ID, msgs []wire.Message) ([]int, error) {
+	n := len(b.topicTypes)
+	s := &sender{b: b, p: p, sent: make([]int, n), done: make([]int, n), streams: make([]context.Context, n),
+		progress: make(chan struct{}, 1), dead: make(chan struct{})}
+	s.die = sync.OnceFunc(func() { close(s.dead) })
+	s.die()
+	return s.SendSkipping(context.Background(), msgs)
 }
