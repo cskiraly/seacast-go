@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/sukunrt/go-waggle/pb"
 
@@ -106,6 +107,14 @@ func Closed(b *Binding, p peer.ID) {
 	b.eip.mu.Lock()
 	defer b.eip.mu.Unlock()
 	b.eip.closes[p]++
+}
+
+// ClosedOn has b hear libp2p's notice that a connection to p closed, n saying what is left of p's.
+func ClosedOn(b *Binding, n network.Network, p peer.ID) { b.eip.closed(n, p) }
+
+// EventDecoded has b's driver report that the node decoded g.
+func EventDecoded(b *Binding, g seacast.GroupID) {
+	b.cfg.Driver.Events(seacast.NodeEvent{Kind: seacast.EventDecoded, Group: g})
 }
 
 // Sweep has b forget the groups that are no longer Live.

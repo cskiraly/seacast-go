@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/sukunrt/go-waggle/pb"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -29,11 +31,13 @@ type woofType struct {
 	mu   sync.Mutex
 	dead map[seacast.GroupID]bool // groups no longer Live
 
-	ignore atomic.Bool  // Group answers ErrIgnore
-	attach atomic.Bool  // Write gives an attachment
-	refuse atomic.Bool  // Write writes nothing
-	writes atomic.Int32 // chunks written
-	told   atomic.Int32 // Told calls
+	ignore      atomic.Bool  // Group answers ErrIgnore
+	attach      atomic.Bool  // Write gives an attachment
+	refuse      atomic.Bool  // Write writes nothing
+	unofferable atomic.Bool  // Offerable answers false
+	writes      atomic.Int32 // chunks written
+	told        atomic.Int32 // Told calls
+	parses      atomic.Int32 // Parse calls
 }
 
 func newWoofType() *woofType { return &woofType{dead: map[seacast.GroupID]bool{}} }
@@ -48,6 +52,7 @@ func objectIDOf(g seacast.GroupID) []byte {
 func (w *woofType) ObjectID(g seacast.GroupID) ([]byte, bool) { return objectIDOf(g), g.Valid() }
 
 func (w *woofType) Parse(id, pieces []byte) error {
+	w.parses.Add(1)
 	if len(id) != objectIDLen || id[0] != 0xa6 || len(pieces) > 1024 {
 		return wire.ErrViolation
 	}
@@ -95,7 +100,7 @@ func (w *woofType) Read(_ peer.ID, g seacast.GroupID, attachment, pieces []byte)
 	return seacast.Chunk{Group: g, Index: binary.BigEndian.Uint32(pieces), Data: slices.Clone(pieces[4:])}, true, nil
 }
 
-func (w *woofType) Offerable(seacast.GroupID) bool { return true }
+func (w *woofType) Offerable(seacast.GroupID) bool { return !w.unofferable.Load() }
 func (w *woofType) Told(seacast.GroupID, peer.ID)  { w.told.Add(1) }
 func (w *woofType) ChunkID(c seacast.Chunk) (string, error) {
 	return string(c.Group) + string(binary.BigEndian.AppendUint32(nil, c.Index)), nil
@@ -228,25 +233,37 @@ func equalMessage(a, b wire.Message) bool {
 }
 
 // TestEIP8529Shape: the whole message's shape is checked before anything is recorded. No objectID,
-// metadata of other than 16 bytes, or what the type's Parse refuses is a violation, an id the type's
-// Group ignores is dropped without one, and none of them counts as the peer's have or chunk.
+// metadata of other than 16 bytes, what the type's Parse refuses, or a group of another type is a
+// violation, an id the type's Group ignores is dropped without one, and none of them counts as the
+// peer's have or chunk. A message with no objectID never reaches the type, and a malformed one
+// reaches neither its Told nor its Read.
 func TestEIP8529Shape(t *testing.T) {
 	b, w := woofBinding(t, false)
 	g := aggregate(1)[0].Group
+	other := seacast.NewGroupID(seacast.TypePayload, [32]byte{0xa9, 1}, 0)
+	if _, err := waggle.DecodeEIP(b, peerP, &pb.ObjectPieces{PiecesMetadata: waggle.Metadata{Have: 1}.Bytes()}); !errors.Is(err, wire.ErrViolation) || w.parses.Load() != 0 {
+		t.Errorf("no objectID: %v and %d Parse calls, want a violation and none", err, w.parses.Load())
+	}
 	for _, c := range []struct {
 		name string
 		op   *pb.ObjectPieces
 	}{
-		{"no objectID", &pb.ObjectPieces{PiecesMetadata: waggle.Metadata{Have: 1}.Bytes()}},
 		{"17 metadata bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 17)}},
 		{"15 metadata bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 15)}},
+		{"17 metadata bytes with a chunk", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 17), Pieces: []byte{0, 0, 0, 1}}},
 		{"an objectID of 47 bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g)[:47], Pieces: []byte{0, 0, 0, 1}}},
 		{"pieces past the bound", &pb.ObjectPieces{ObjectID: objectIDOf(g), Pieces: make([]byte, 1025)}},
-		{"chunk 64", piece(g, 64)},
+		{"a group of another type", md(other, 0b1, 0)},
 	} {
 		if _, err := waggle.DecodeEIP(b, peerP, c.op); !errors.Is(err, wire.ErrViolation) {
 			t.Errorf("%s: %v, want a violation", c.name, err)
 		}
+	}
+	if n := w.told.Load(); n != 0 {
+		t.Errorf("%d Told calls for malformed messages, want none", n)
+	}
+	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 64)); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("chunk 64: %v, want a violation", err)
 	}
 	w.ignore.Store(true)
 	if _, err := waggle.DecodeEIP(b, peerP, md(g, 0b1, 0, 0)); !errors.Is(err, waggle.ErrIgnore) {
@@ -355,11 +372,41 @@ func TestEIP8529AcrossReconnects(t *testing.T) {
 	}
 }
 
+// connectedness is a network.Network that answers Connectedness alone, with c.
+type connectedness struct {
+	network.Network
+	c network.Connectedness
+}
+
+func (n connectedness) Connectedness(peer.ID) network.Connectedness { return n.c }
+
+// TestEIP8529CloseNotice: libp2p's notice that a connection to p closed starts p's next connection
+// only when p has no connection left; while one stays, the rules of the connection still hold.
+func TestEIP8529CloseNotice(t *testing.T) {
+	b, _ := woofBinding(t, false)
+	g := aggregate(1)[0].Group
+	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil {
+		t.Fatal(err)
+	}
+	waggle.ClosedOn(b, connectedness{c: network.Connected}, peerP)
+	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("chunk 1 again while another connection stays: %v, want a violation", err)
+	}
+	waggle.ClosedOn(b, connectedness{c: network.NotConnected}, peerP)
+	if msgs, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil || len(msgs) != 0 {
+		t.Errorf("chunk 1 again after the last connection closed: %v, %v; want it dropped, with no violation", msgs, err)
+	}
+	if n := b.EIP8529Counts().RepeatedAcross; n != 1 {
+		t.Errorf("%d counted repeated across, want 1", n)
+	}
+}
+
 // TestEIP8529Writes: a HAVE, offer or holding alike, is the union of every have told to the peer,
 // and one that adds nothing isn't written. A WANT carries that union and requests what the node
 // neither told nor sent the peer; with nothing left, it isn't written. A chunk is its pieces, with no
 // metadata. JOIN, GRAFT, PRUNE, a standing WANT, a probe and an index past 63 have no form, and
-// are counted. Nothing of a group that is no longer Live is written.
+// are counted. An offer of a group the type can't offer isn't written, and isn't counted; its
+// holding is written. Nothing of a group that is no longer Live is written.
 func TestEIP8529Writes(t *testing.T) {
 	b, w := woofBinding(t, false)
 	g := aggregate(1)[0].Group
@@ -413,6 +460,15 @@ func TestEIP8529Writes(t *testing.T) {
 			t.Errorf("%T %+v was written: %+v", m, m, op)
 		}
 	}
+	w.unofferable.Store(true)
+	g2 := aggregate(2)[0].Group
+	if op := enc(wire.Have{Group: g2, Bits: wire.Bits{0b1}, Offer: true}); op != nil {
+		t.Errorf("an offer of a group its type can't offer was written: %+v", op)
+	}
+	if op := enc(wire.Have{Group: g2, Bits: wire.Bits{0b1}}); op == nil {
+		t.Error("a holding of a group its type can't offer wasn't written")
+	}
+	w.unofferable.Store(false)
 	if n := b.EIP8529Counts().Unwritten; n != 7 {
 		t.Errorf("%d counted unwritten, want 7", n)
 	}
@@ -493,9 +549,9 @@ func TestEIP8529SendOnce(t *testing.T) {
 	}
 }
 
-// TestEIP8529Announcement: a new link to p first carries, for every Live group the node told some
-// peer of, the union of what it told p and every peer (finding 9 of the woof-wire plan). Once told,
-// a have that adds nothing to it isn't written.
+// TestEIP8529Announcement: a new link to p first carries, for every Live group the node holds some of,
+// what it holds: every have it told any peer, every chunk it wrote, and the whole of a group it
+// decoded (finding 9 of the woof-wire plan). Once told, a have that adds nothing to it isn't written.
 func TestEIP8529Announcement(t *testing.T) {
 	b, w := woofBinding(t, false)
 	g1, g2, g3 := aggregate(1)[0].Group, aggregate(2)[0].Group, aggregate(3)[0].Group
@@ -509,6 +565,13 @@ func TestEIP8529Announcement(t *testing.T) {
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g2, Bits: wire.Bits{0b100}}); op == nil {
 		t.Fatal("g2's have to p not written")
 	}
+	// g4 decoded and g5's chunk 2 written, with no have written of either: the node holds them all
+	// the same.
+	g4, g5 := aggregate(4)[0].Group, aggregate(5)[0].Group
+	waggle.EventDecoded(b, g4)
+	if op, _, _ := waggle.EncodeTo(b, q, seacast.Chunk{Group: g5, Index: 2, Data: []byte("x")}); op == nil {
+		t.Fatal("g5's chunk 2 to q not written")
+	}
 	w.kill(g3, true)
 	got := map[seacast.GroupID]uint64{}
 	for _, op := range waggle.Announcement(b, peerP) {
@@ -519,7 +582,7 @@ func TestEIP8529Announcement(t *testing.T) {
 		g, _ := newWoofType().Group(peerP, op.GetObjectID())
 		got[g] = m.Have
 	}
-	if want := map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101}; len(got) != len(want) || got[g1] != want[g1] || got[g2] != want[g2] {
+	if want := map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101, g4: 1<<chunks - 1, g5: 0b100}; !maps.Equal(got, want) {
 		t.Errorf("announced %v, want %v", got, want)
 	}
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g1, Bits: wire.Bits{0b10}}); op != nil {
@@ -549,6 +612,9 @@ func TestEIP8529Validate(t *testing.T) {
 	}{
 		{"the payload", func(c *waggle.Config) {
 			c.Types, c.Attached, c.Driver.Registry = nil, nil, nil
+		}, waggle.ErrWire},
+		{"a second type, with relations", func(c *waggle.Config) {
+			c.Types, c.Driver.Node.Relations, c.Driver.Registry = append(c.Types, seacast.TypePayload), true, bothTypes{}
 		}, waggle.ErrWire},
 		{"a control topic", func(c *waggle.Config) { c.Split = waggle.SplitControl }, waggle.ErrWire},
 		{"not ObjectIDs", func(c *waggle.Config) {
