@@ -121,7 +121,7 @@ type Config struct {
 	// budget's places (PushOrder): PushFewestHeld, the zero value, is the only one.
 	PushOrder PushOrder
 	// PushTieBreak is choose_push's tie-break among the peers tied on what they hold (PushTieBreak):
-	// TieDraws, the zero value, is the only one.
+	// TieDraws, the zero value, or TieHash.
 	PushTieBreak PushTieBreak
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).

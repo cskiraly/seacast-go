@@ -89,6 +89,23 @@ const (
 	// TieDraws, the zero value, ranks by the Draws authority's rank, or 0 without one (ties go to
 	// the larger peer).
 	TieDraws PushTieBreak = iota
+	// TieHash ranks by the node's own rank: the first 8 bytes, big-endian, of SHA-256 of the chunk's
+	// group id, its index (4 bytes, big-endian) and the peer's node id (the host's NodeIDs), larger
+	// first, so that the order of peers tied on what they hold may differ from chunk to chunk
+	// (seacast-lite.md §5.3's tiebreak; seacast-rs hashes the chunk id's bytes instead). It replaces
+	// a Draws authority's rank and keeps its draws. It acts only when the budget doesn't cover
+	// every candidate (ChoosePush). At the source, which doesn't draw, the rank, then the larger
+	// peer, decides which of the peers tied on demotion and count it targets. A relay with a budget
+	// above 0 and a peer not demoted draws its targets among those at or below their median count
+	// and fills any places left in rank order (lowerHalf), so with a uniform draw (the node's own)
+	// the rank orders only that draw's pool and the peers behind it. A peer whose node id the host
+	// doesn't know ranks 0.
+	// NewNode panics when the host has no NodeIDs. Of the bindings, Waggle's always gives node ids
+	// (it calls Driver.NodeIDs with its Config.NodeID, or DefaultNodeID); gossipsub's host has no
+	// NodeIDs, so its New panics; stream's driver has NodeIDs but knows no id unless the application
+	// calls Driver().NodeIDs before Run, and without that every rank is 0 (ties go to the larger
+	// peer).
+	TieHash
 )
 
 // PickOrder is the writer's choice of the next chunk among its normal lane (WriterConfig.Pick,
@@ -118,7 +135,7 @@ var (
 	errAskOrder     = errors.New("seacast: Config.AskOrder is not AskAsListed or AskRarest")
 	errRetryPeer    = errors.New("seacast: Config.RetryPeer is not RetryUntried")
 	errPushOrder    = errors.New("seacast: Config.PushOrder is not PushFewestHeld")
-	errPushTieBreak = errors.New("seacast: Config.PushTieBreak is not TieDraws")
+	errPushTieBreak = errors.New("seacast: Config.PushTieBreak is not TieDraws or TieHash")
 	errPick         = errors.New("seacast: WriterConfig.Pick is not PickQueued or PickRarest")
 )
 
@@ -134,7 +151,7 @@ func (c Config) strategyErrs() []error {
 	if c.PushOrder > PushFewestHeld {
 		errs = append(errs, errPushOrder)
 	}
-	if c.PushTieBreak > TieDraws {
+	if c.PushTieBreak > TieHash {
 		errs = append(errs, errPushTieBreak)
 	}
 	return errs

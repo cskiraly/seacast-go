@@ -327,6 +327,9 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.gossipTo, _ = host.(GossipTargets[P])
 	n.linkJoins, _ = host.(LinkJoins)
 	n.nodeIDs, _ = host.(NodeIDs[P])
+	if cfg.PushTieBreak == TieHash && n.nodeIDs == nil {
+		panic("seacast: Config.PushTieBreak is TieHash on a host without NodeIDs")
+	}
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)
 	if reg != nil {

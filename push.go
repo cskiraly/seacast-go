@@ -2,6 +2,8 @@ package seacast
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
 	"slices"
 	"time"
 )
@@ -217,4 +219,40 @@ func offerBits[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g Gro
 		b.Set(i)
 	}
 	return b
+}
+
+// pushChoice is choose_push's draws for chunk i of g, the Draws authority's or the node's own, with
+// TieHash's rank in place of theirs when Config.PushTieBreak is TieHash. A peer's rank is hashed at
+// most once per choice, when the choice first asks for it.
+func (n *Node[P]) pushChoice(g GroupID, i uint32) PushChoice[P] {
+	c := n.draws.PushChoice(g, i)
+	if n.cfg.PushTieBreak == TieHash {
+		memo := map[P]uint64{}
+		c.Rank = func(p P) uint64 {
+			r, ok := memo[p]
+			if !ok {
+				r = n.hashRank(g, i, p)
+				memo[p] = r
+			}
+			return r
+		}
+	}
+	return c
+}
+
+// hashRank is TieHash's rank of p for chunk i of g: the first 8 bytes, big-endian, of
+// SHA-256(g ‖ i as 4 bytes big-endian ‖ p's node id), or 0 when the host doesn't know p's node id.
+func (n *Node[P]) hashRank(g GroupID, i uint32, p P) uint64 {
+	id, ok := n.nodeIDs.NodeID(p)
+	if !ok {
+		return 0
+	}
+	h := sha256.New()
+	h.Write([]byte(g))
+	var idx [4]byte
+	binary.BigEndian.PutUint32(idx[:], i)
+	h.Write(idx[:])
+	h.Write(id[:])
+	var sum [sha256.Size]byte
+	return binary.BigEndian.Uint64(h.Sum(sum[:0]))
 }

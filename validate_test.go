@@ -18,7 +18,8 @@ func TestNewNodePanics(t *testing.T) {
 		colours = "seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour"
 		trace   = "seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type"
 		lone    = "seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either"
-		tie     = "seacast: Config.PushTieBreak is not TieDraws"
+		hash    = "seacast: Config.PushTieBreak is TieHash on a host without NodeIDs"
+		tie     = "seacast: Config.PushTieBreak is not TieDraws or TieHash"
 		order   = "seacast: Config.PushOrder is not PushFewestHeld"
 		ask     = "seacast: Config.AskOrder is not AskAsListed or AskRarest"
 		retry   = "seacast: Config.RetryPeer is not RetryUntried"
@@ -37,6 +38,8 @@ func TestNewNodePanics(t *testing.T) {
 		{"a retry peer outside its set before the push order", Config{RetryPeer: 255, PushOrder: 255}, nil, retry},
 		{"the trace before a LoneType with relations", Config{Trace: wrongTrace, LoneType: aggregates, Relations: true, RelationParams: params}, nil, trace},
 		{"a LoneType on a mesh", Config{LoneType: aggregates}, &meshHost{}, lone},
+		{"a LoneType with relations before TieHash", Config{LoneType: aggregates, Relations: true, RelationParams: params, PushTieBreak: TieHash}, nil, lone},
+		{"TieHash without NodeIDs", Config{PushTieBreak: TieHash}, nil, hash},
 		{"a number as the trace", Config{Trace: 42}, nil, trace},
 		{"a trace of a named func type", Config{Trace: namedTrace(func(TraceEvent[string]) {})}, nil, trace},
 	} {
