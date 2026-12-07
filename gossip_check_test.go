@@ -50,6 +50,7 @@ func TestGossipEligibleMatchesReference(t *testing.T) {
 				}
 			}
 		}
+		r.n.rel.changed() // the relations changed past the methods that tell the kept lists
 		if round%4 == 3 {
 			r.n.cfg.Relations = false
 		}

@@ -98,10 +98,27 @@ type relPeer struct {
 // Relations is the node's relations with its peers, by the binding's peer id.
 type Relations[P cmp.Ordered] struct {
 	peers map[P]*relPeer
+	// lists keeps each list of pushers or pushees that holding made, until a push relation
+	// changes or a peer's relations go (changed). Every caller gets the same list, and changes none.
+	lists map[relList][]P
+}
+
+// relList names one list holding makes: the peers in the push relation of a type, family and
+// colour that push the node (in) or that the node pushes (out).
+type relList struct {
+	t   TypeID
+	fam FamilyID
+	c   Colour
+	out bool
 }
 
 // NewRelations is an empty Relations.
-func NewRelations[P cmp.Ordered]() *Relations[P] { return &Relations[P]{peers: map[P]*relPeer{}} }
+func NewRelations[P cmp.Ordered]() *Relations[P] {
+	return &Relations[P]{peers: map[P]*relPeer{}, lists: map[relList][]P{}}
+}
+
+// changed lets the lists holding kept go: a push relation changed, or a peer's relations went.
+func (r *Relations[P]) changed() { clear(r.lists) }
 
 // lookup reads p's link for t without making it: nil when there is none.
 func (r *Relations[P]) lookup(p P, t TypeID) *relLink {
@@ -202,25 +219,58 @@ func (r *Relations[P]) PushedBy(p P, t TypeID, fam FamilyID, c Colour) bool {
 	return l != nil && l.pushIn.has(fam, c)
 }
 
-func (r *Relations[P]) holding(t TypeID, fam FamilyID, c Colour, set func(*relLink) pairSet) []P {
+// holding is the list k names, in order: the one kept since the last change, or else one made
+// from every peer's relations and kept.
+func (r *Relations[P]) holding(k relList) []P {
+	if out, ok := r.lists[k]; ok {
+		return out
+	}
 	var out []P
 	for p, rp := range r.peers {
-		if l := rp.types[t]; l != nil && set(l).has(fam, c) {
+		l := rp.types[k.t]
+		if l == nil {
+			continue
+		}
+		set := l.pushIn
+		if k.out {
+			set = l.pushOut
+		}
+		if set.has(k.fam, k.c) {
 			out = append(out, p)
 		}
 	}
 	slices.Sort(out)
+	out = slices.Clip(out) // a caller's append copies the list, and leaves the kept one as it is
+	if r.lists == nil {
+		r.lists = map[relList][]P{}
+	}
+	r.lists[k] = out
 	return out
 }
 
-// InPushers is §3's in_pushers: the peers that push the node the colour of the family, in order.
+// InPushers is §3's in_pushers: the peers that push the node the colour of the family, in order,
+// in a list of the caller's own.
 func (r *Relations[P]) InPushers(t TypeID, fam FamilyID, c Colour) []P {
-	return r.holding(t, fam, c, func(l *relLink) pairSet { return l.pushIn })
+	return slices.Clone(r.inPushers(t, fam, c))
 }
 
-// OutPushees is §3's out_pushees: the peers the node pushes the colour of the family, in order.
+// inPushers is InPushers' list as the relations keep it: later calls share it until the relations
+// change, so the caller must not change it. It has no room past its end, so an append copies it.
+func (r *Relations[P]) inPushers(t TypeID, fam FamilyID, c Colour) []P {
+	return r.holding(relList{t: t, fam: fam, c: c})
+}
+
+// OutPushees is §3's out_pushees: the peers the node pushes the colour of the family, in order,
+// in a list of the caller's own.
 func (r *Relations[P]) OutPushees(t TypeID, fam FamilyID, c Colour) []P {
-	return r.holding(t, fam, c, func(l *relLink) pairSet { return l.pushOut })
+	return slices.Clone(r.outPushees(t, fam, c))
+}
+
+// outPushees is OutPushees' list as the relations keep it: later calls share it until the
+// relations change, so the caller must not change it. It has no room past its end, so an append
+// copies it.
+func (r *Relations[P]) outPushees(t TypeID, fam FamilyID, c Colour) []P {
+	return r.holding(relList{t: t, fam: fam, c: c, out: true})
 }
 
 // candidates is §3's candidates: joined peers with duty whose interest holds the family, not in
@@ -263,7 +313,7 @@ func (r *Relations[P]) MaintainRelations(env RelationEnv[P], t TypeID) {
 	for _, fam := range env.FamiliesWithDuty(t) {
 		for ci := range prm.M {
 			c := Colour(ci)
-			ins := r.InPushers(t, fam, c)
+			ins := r.inPushers(t, fam, c)
 			if prm.Symmetric {
 				if len(ins) < prm.FLo {
 					cs := r.withRoom(env, r.candidates(env, t, fam, c, DirectionBoth), t, fam, c)
@@ -271,11 +321,12 @@ func (r *Relations[P]) MaintainRelations(env RelationEnv[P], t TypeID) {
 						r.graft(env, q, t, fam, c, DirectionBoth)
 					}
 				} else if len(ins) >= prm.FHi {
-					for _, q := range env.Sample(ins, max(0, len(ins)-prm.DOut)) {
+					// A copy: ins is the kept list, and a host's draw may reorder what it is given.
+					for _, q := range env.Sample(slices.Clone(ins), max(0, len(ins)-prm.DOut)) {
 						r.prune(env, q, t, fam, c, DirectionBoth)
 					}
 				}
-				in, out := r.InPushers(t, fam, c), r.OutPushees(t, fam, c)
+				in, out := r.inPushers(t, fam, c), r.outPushees(t, fam, c)
 				var half []P
 				for _, q := range in {
 					if !slices.Contains(out, q) {
@@ -306,7 +357,7 @@ func (r *Relations[P]) MaintainRelations(env RelationEnv[P], t TypeID) {
 					r.prune(env, q, t, fam, c, DirectionIn)
 				}
 			}
-			outs := r.OutPushees(t, fam, c)
+			outs := r.outPushees(t, fam, c)
 			target := prm.DOut
 			if env.FastUplink() {
 				target = prm.DOutFast
@@ -355,6 +406,7 @@ func (r *Relations[P]) prune(env RelationEnv[P], q P, t TypeID, fam FamilyID, c 
 		delete(l.pushOut, k)
 		delete(l.graftedOut, k)
 	}
+	r.changed()
 	r.sendRelation(env, q, Prune{ObjectType: t, Family: fam, Colour: c, Direction: d})
 }
 
@@ -384,8 +436,9 @@ func (r *Relations[P]) OnGraft(env RelationEnv[P], p P, gr Graft) {
 		delete(l.graftedIn, k)
 		delete(l.graftedOut, k)
 		held := l.pushIn.has(fam, c) || l.pushOut.has(fam, c)
-		if held || (len(r.InPushers(t, fam, c)) < prm.FHi && env.WantsFamily(t, fam) && l.sent.Duty == DutyForward) {
+		if held || (len(r.inPushers(t, fam, c)) < prm.FHi && env.WantsFamily(t, fam) && l.sent.Duty == DutyForward) {
 			l.pushIn[k] = struct{}{}
+			r.changed()
 			if !asked && !(held && gr.Answer) {
 				r.yes(env, p, t, fam, c, DirectionBoth)
 			}
@@ -402,8 +455,9 @@ func (r *Relations[P]) OnGraft(env RelationEnv[P], p P, gr Graft) {
 			if !asked && !gr.Answer {
 				r.yes(env, p, t, fam, c, DirectionIn)
 			}
-		} else if len(r.InPushers(t, fam, c)) < prm.FHi && env.WantsFamily(t, fam) {
+		} else if len(r.inPushers(t, fam, c)) < prm.FHi && env.WantsFamily(t, fam) {
 			l.pushIn[k] = struct{}{}
+			r.changed()
 			if !asked {
 				r.yes(env, p, t, fam, c, DirectionIn)
 			}
@@ -418,7 +472,7 @@ func (r *Relations[P]) OnGraft(env RelationEnv[P], p P, gr Graft) {
 			if !asked && !gr.Answer {
 				r.yes(env, p, t, fam, c, DirectionOut)
 			}
-		} else if l.sent.Duty == DutyForward && len(r.OutPushees(t, fam, c)) < prm.DOutMax {
+		} else if l.sent.Duty == DutyForward && len(r.outPushees(t, fam, c)) < prm.DOutMax {
 			if !asked {
 				r.yes(env, p, t, fam, c, DirectionOut)
 			}
@@ -477,6 +531,7 @@ func (r *Relations[P]) joinPush(env RelationEnv[P], p P, t TypeID, fam FamilyID,
 		return
 	}
 	l.pushOut[relPair{fam, c}] = struct{}{}
+	r.changed()
 	env.Announce(p, t, fam, c)
 }
 
@@ -517,6 +572,7 @@ func (r *Relations[P]) OnPrune(env RelationEnv[P], p P, pr Prune) {
 			l.backoff[relBackoff{k, DirectionOut}] = until
 		}
 	}
+	r.changed()
 }
 
 // sendRelation is §4.1's send_relation: a JOIN, GRAFT or PRUNE is never lost to a full queue; one
@@ -552,4 +608,7 @@ func (r *Relations[P]) Owed(p P) bool {
 }
 
 // Close drops p's relations, GRAFTs, backoffs and owed messages, when its connection closes.
-func (r *Relations[P]) Close(p P) { delete(r.peers, p) }
+func (r *Relations[P]) Close(p P) {
+	delete(r.peers, p)
+	r.changed()
+}

@@ -185,7 +185,7 @@ func (n *Node[P]) sourcePool(g GroupID, i uint32) []P {
 		return n.mesh.Pool(PushQuery{Group: g, Index: i, Source: true, Offer: true})
 	}
 	if n.cfg.Relations && !n.cfg.SourcePoolLinks {
-		if out := n.rel.OutPushees(g.Type(), n.family(g), 0); len(out) > 0 {
+		if out := n.rel.outPushees(g.Type(), n.family(g), 0); len(out) > 0 {
 			return out
 		}
 	}

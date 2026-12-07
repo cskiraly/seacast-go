@@ -264,6 +264,7 @@ func custSiteRigWith(t *testing.T, o custRigOpts) *nodeRig {
 		r.n.rel.link(p, TypeColumn).pushOut[relPair{2, 0}] = struct{}{}
 	}
 	r.n.rel.link("B", TypeColumn).pushIn[relPair{2, 0}] = struct{}{}
+	r.n.rel.changed()
 	if got := r.n.rel.OutPushees(TypeColumn, 2, 0); !slices.Equal(got, []string{"B", "E"}) {
 		t.Fatalf("family 2's out-pushees %q, want [B E]", got)
 	}

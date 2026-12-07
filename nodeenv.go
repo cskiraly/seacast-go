@@ -238,7 +238,7 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 	case n.mesh != nil:
 		pushers = n.pool(g, i, false, nil)
 	case n.cfg.Relations: // g's family and, at M = 1, its one colour
-		pushers, rule = n.rel.OutPushees(g.Type(), n.family(g), 0), nrForwardRel
+		pushers, rule = n.rel.outPushees(g.Type(), n.family(g), 0), nrForwardRel
 	}
 	sender := from
 	if n.cfg.SenderInForward {
@@ -803,7 +803,7 @@ func (e nodeSourceEnv[P]) Pool(i uint32) []P {
 		return e.n.links
 	}
 	if e.n.cfg.Relations { // g's family and, at M = 1, its one colour
-		if out := e.n.rel.OutPushees(e.g.Type(), e.n.family(e.g), 0); len(out) > 0 {
+		if out := e.n.rel.outPushees(e.g.Type(), e.n.family(e.g), 0); len(out) > 0 {
 			return out
 		}
 	}

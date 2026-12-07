@@ -449,7 +449,7 @@ func (n *Node[P]) Peer(end End) (P, bool) {
 
 // Relation is the node's relation of type t for the colour c of family fam: the peers it pushes
 // (push_out) and the peers that push it (push_in), each sorted. Without Config.Relations both are
-// empty. A measurement reads it, on the node's goroutine.
+// empty. A measurement reads it, on the node's goroutine. The lists are the caller's.
 func (n *Node[P]) Relation(t TypeID, fam FamilyID, c Colour) (out, in []P) {
 	return n.rel.OutPushees(t, fam, c), n.rel.InPushers(t, fam, c)
 }
@@ -1286,7 +1286,7 @@ func (n *Node[P]) scope(g GroupID) []P {
 		return n.mesh.Scope(g)
 	}
 	if n.cfg.Relations { // g's family and, at M = 1, its one colour
-		return n.rel.InPushers(g.Type(), n.family(g), 0)
+		return n.rel.inPushers(g.Type(), n.family(g), 0)
 	}
 	return n.links
 }

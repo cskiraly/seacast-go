@@ -167,6 +167,7 @@ func relPoolRig(t *testing.T, links bool) *nodeRig {
 	for _, p := range []string{"B", "C"} {
 		r.n.rel.link(p, TypePayload).pushOut[relPair{0, 0}] = struct{}{}
 	}
+	r.n.rel.changed()
 	if got := r.n.rel.OutPushees(TypePayload, 0, 0); !slices.Equal(got, []string{"B", "C"}) {
 		t.Fatalf("out-pushees %q, want [B C]", got)
 	}
