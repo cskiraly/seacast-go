@@ -12,6 +12,10 @@ const (
 	PopCancelled
 	// PopProjected chunks are dropped because the peer reaches its threshold without them [c12].
 	PopProjected
+	// PopSentOnce chunks are dropped because the end's record holds them at filtering: a copy was
+	// kept for the peer earlier, at this pop or at one whose write has not failed (its write may
+	// still fail) (WriterConfig.SendOnce).
+	PopSentOnce
 )
 
 // stampQueued records when frag's chunk items entered we's queue, with WriterConfig.Popped only.

@@ -377,3 +377,139 @@ func TestWriterForgetGroup(t *testing.T) {
 		t.Errorf("room told %v, want [g]", room.forgot)
 	}
 }
+
+// TestWriterSendOnce: with SendOnce, a chunk is written to an end once, pushed or served. Chunk 1 is
+// pushed to the peer, then the peer's ask of it is answered and it is pushed again: one copy is
+// written and two are dropped; without SendOnce all three are. SentOnce counts each copy dropped.
+// The record is per end: another peer is still served chunk 1, and the peer chunk 2. Two copies in
+// one entry write one. A chunk the binding left unwritten (Unwritten) is no longer recorded, so the
+// next copy goes. Project keeps the same record: alone it drops nothing here, and with SendOnce the
+// counts are SendOnce's (no projection: Need is high).
+func TestWriterSendOnce(t *testing.T) {
+	const g = GroupID("g")
+	for _, c := range []struct {
+		name              string
+		cfg               WriterConfig
+		copies, sentOnce  int
+		pair, afterUnsent string
+	}{
+		{"without", WriterConfig{}, 3, 0, "g/4 | g/4:answer", "g/3:answer"},
+		{"Project alone", WriterConfig{Project: true, Need: func(GroupID) int { return 100 }}, 3, 0, "g/4 | g/4:answer", "g/3:answer"},
+		{"SendOnce", WriterConfig{SendOnce: true}, 1, 3, "g/4", "g/3:answer"},
+		{"SendOnce with Project", WriterConfig{SendOnce: true, Project: true, Need: func(GroupID) int { return 100 }}, 1, 3, "g/4", "g/3:answer"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			sentOnce := 0
+			c.cfg.Counted = func(n Counter) {
+				if n == nrSentOnce {
+					sentOnce++
+				}
+			}
+			r := newWriterRig(t, wideRoom, c.cfg)
+			e1, q1 := r.end(1, NewQueue(8, nil))
+			e2, q2 := r.end(2, NewQueue(8, nil))
+			written := func(q QueueRef) string {
+				t.Helper()
+				var out []string
+				for {
+					b, ok := r.poll(q)
+					if !ok {
+						break
+					}
+					out = append(out, describe(b.Entry))
+				}
+				return strings.Join(out, " | ")
+			}
+			copies := 0
+			for k, it := range []EntryItem{pushOf(1, g, 1), answer(2, g, 1), pushOf(3, g, 1)} {
+				r.w.Enqueue(e1, Entry{ID: EntryID(k + 1), Items: []EntryItem{it}})
+				if written(q1) != "" {
+					copies++
+				}
+			}
+			if copies != c.copies {
+				t.Errorf("chunk 1 written to the peer %d times, want %d", copies, c.copies)
+			}
+			r.w.Enqueue(e2, Entry{ID: 10, Items: []EntryItem{answer(10, g, 1)}})
+			if got := written(q2); got != "g/1:answer" {
+				t.Errorf("another peer's answer of chunk 1: written %q", got)
+			}
+			r.w.Enqueue(e1, Entry{ID: 11, Items: []EntryItem{answer(11, g, 2)}})
+			if got := written(q1); got != "g/2:answer" {
+				t.Errorf("the peer's answer of chunk 2: written %q", got)
+			}
+			r.w.Enqueue(e1, Entry{ID: 12, Items: []EntryItem{pushOf(12, g, 4), answer(13, g, 4)}})
+			if got := written(q1); got != c.pair {
+				t.Errorf("two copies of chunk 4 in one entry: written %q, want %q", got, c.pair)
+			}
+			r.w.Enqueue(e1, Entry{ID: 14, Items: []EntryItem{pushOf(14, g, 3)}})
+			b, ok := r.poll(q1)
+			if !ok || describe(b.Entry) != "g/3" {
+				t.Fatalf("the push of chunk 3: %q, %v", describe(b.Entry), ok)
+			}
+			r.w.Unwritten(q1, b, []Projection{{g, 3}}, r.now)
+			r.w.Enqueue(e1, Entry{ID: 15, Items: []EntryItem{answer(15, g, 3)}})
+			if got := written(q1); got != c.afterUnsent {
+				t.Errorf("chunk 3 after it was left unwritten: written %q, want %q", got, c.afterUnsent)
+			}
+			if sentOnce != c.sentOnce {
+				t.Errorf("SentOnce counted %d, want %d", sentOnce, c.sentOnce)
+			}
+		})
+	}
+}
+
+// TestWriterSendOnceProjected: with SendOnce and Project, a push the projection drops was never
+// written, so it is not recorded as sent: the peer's later ask of the chunk is answered.
+func TestWriterSendOnceProjected(t *testing.T) {
+	const g = GroupID("g")
+	r := newWriterRig(t, wideRoom, WriterConfig{SendOnce: true, Project: true, Need: func(GroupID) int { return 2 }})
+	e, q := r.end(1, NewQueue(4, nil))
+	r.w.notePeerHas(e, g, bitsOf(5, 6)) // the peer reaches g's threshold without index 1
+	r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 1)}})
+	r.w.Enqueue(e, Entry{ID: 2, Items: []EntryItem{answer(2, g, 1)}})
+	var order []string
+	for {
+		b, ok := r.poll(q)
+		if !ok {
+			break
+		}
+		order = append(order, describe(b.Entry))
+	}
+	if got := strings.Join(order, " | "); got != "g/1:answer" {
+		t.Fatalf("written %q, want the answer alone (the push projected)", got)
+	}
+}
+
+// TestWriterSendOnceFailed: with SendOnce, a chunk whose write failed, or was aborted, was not sent,
+// so its next copy to the peer is written; one written is not, even when the binding then reports no
+// chunk of the batch unwritten (Unwritten with none named).
+func TestWriterSendOnceFailed(t *testing.T) {
+	const g = GroupID("g")
+	for _, c := range []struct {
+		outcome   WriteOutcome
+		unwritten bool
+		want      string
+	}{{WriteFailed, false, "g/1:answer"}, {WriteAborted, false, "g/1:answer"}, {WriteOK, false, ""}, {WriteOK, true, ""}} {
+		r := newWriterRig(t, wideRoom, WriterConfig{SendOnce: true})
+		e, q := r.end(1, NewQueue(4, nil))
+		r.w.Enqueue(e, Entry{ID: 1, Items: []EntryItem{pushOf(1, g, 1)}})
+		b, ok, err := r.w.Poll(q)
+		if !ok || err != nil {
+			t.Fatalf("outcome %d: the push's pop: %v, %v", c.outcome, ok, err)
+		}
+		b, _ = r.w.Finalize(q, b)
+		r.w.Done(q, b, c.outcome, r.now)
+		if c.unwritten {
+			r.w.Unwritten(q, b, nil, r.now)
+		}
+		r.w.Enqueue(e, Entry{ID: 2, Items: []EntryItem{answer(2, g, 1)}})
+		got := ""
+		if b, ok := r.poll(q); ok {
+			got = describe(b.Entry)
+		}
+		if got != c.want {
+			t.Errorf("outcome %d (Unwritten of none %v), then the peer's ask: written %q, want %q", c.outcome, c.unwritten, got, c.want)
+		}
+	}
+}

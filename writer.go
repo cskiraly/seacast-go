@@ -70,13 +70,22 @@ type AskLoss interface {
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
 // hold before its write [c8]; Pick chooses the next chunk, PickRarest the rarest first [c9];
 // Project drops a push the peer reaches its threshold without [c12], with FanIn and Need (the
-// group's threshold). Counted,
-// when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed, OwedSent,
-// ExpiredDiscard, Cancelled) once per count; it is called on any goroutine, under the writer's locks, and must
-// only count. PopStamp, when set, is called at each pop under the writer's lock, and the batch's
-// report carries its value (Report.PopStamp): a host that numbers its asks on the same counter
-// before it queues them tells an ask the batch carried, numbered lower, from one queued after the
-// pop; it must only take the next number from its counter. Popped, when set, hears each chunk item
+// group's threshold). SendOnce
+// writes a chunk to an end at most once, pushed or served: a chunk kept at its pop is recorded as
+// sent to the end, and a later copy of it, an answer to the peer's probe among them, is dropped at
+// its pop (EIP-8529's "MUST NOT send a peer a chunk it sent the peer before"; seacast-rs's
+// send_once). A chunk the binding then leaves unwritten (Unwritten), or whose write fails or is
+// aborted (Done), is no longer recorded. The record is the end's, so it holds per link, until the group
+// expires: a new link to the peer starts with none. That differs from EIP-8529's rule, which is per
+// peer, on purpose for the simulations, which count their relinks (none expected). The record is kept
+// on the normal lane, where the node sends every chunk; an entry enqueued on the urgent lane is not
+// filtered. Counted, when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed,
+// OwedSent, ExpiredDiscard, Cancelled, SentOnce) once per count;
+// it is called on any goroutine, under the writer's locks, and must only count. PopStamp, when set,
+// is called at each pop under the writer's lock, and the batch's report carries its value
+// (Report.PopStamp): a host that numbers its asks on the same counter before it queues them tells an
+// ask the batch carried, numbered lower, from one queued after the pop; it must only take the next
+// number from its counter. Popped, when set, hears each chunk item
 // at its pop, with the end, the item, what filter_entry did with it and how long it waited in the
 // queue (writerobs.go); it is called under the writer's locks, and must only record. Measurement only.
 type WriterConfig struct {
@@ -90,6 +99,7 @@ type WriterConfig struct {
 	// Pick is the writer's choice of the next chunk among its normal lane (PickOrder): PickQueued,
 	// the zero value, or PickRarest.
 	Pick     PickOrder
+	SendOnce bool
 	FanIn    int
 	Need     func(GroupID) int
 	Counted  func(Counter)
@@ -1890,7 +1900,16 @@ func (w *Writer) filter(we *writerEnd, e Entry) Entry {
 				continue
 			}
 			if exempt {
-				we.exempt.clear(c.Group, c.Index) // spent by the answer written, once
+				we.exempt.clear(c.Group, c.Index) // spent by this answer, written or dropped below
+			}
+			if w.cfg.SendOnce && we.sentTo.has(c.Group, c.Index) {
+				w.count(nrSentOnce, 1) // a copy kept for the peer earlier, at this pop or one not failed
+				w.notePopped(we, it, PopSentOnce)
+				drop(k)
+				continue
+			}
+			if w.cfg.SendOnce && !w.cfg.Project {
+				we.sentTo.set(c.Group, c.Index)
 			}
 			if w.cfg.Project {
 				if !solicited && w.projected(we, has, c.Group) {
@@ -2075,10 +2094,14 @@ func (w *Writer) dropSettled(q QueueRef, items []EntryItem) (kept, dropped []Ent
 func isProbe(it EntryItem) bool { return it.Ask != nil && !it.Ask.Ask.Stock && it.Ask.Ask.Flags.Probe }
 
 // Done is the transport's outcome for b: the room's pending write clears, and the report goes to
-// the node. A batch that was not written opens no promise. A LostOnly batch set no pending write.
+// the node. A batch that was not written opens no promise, and with SendOnce its chunks are no
+// longer recorded as sent to the peer. A LostOnly batch set no pending write.
 func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 	if !b.lostOnly {
 		w.room.Writing(q, false)
+	}
+	if w.cfg.SendOnce && outcome != WriteOK {
+		w.unsent(q, b, nil)
 	}
 	r := Report{Kind: ReportWritten, At: at, Queue: q, PopOrder: b.pop, PopStamp: b.stamp, Entry: b.Entry.ID, Chunks: b.flights,
 		Written: b.Entry.Items, lost: b.lost, popped: b.popped}
@@ -2097,8 +2120,12 @@ func (w *Writer) Done(q QueueRef, b Batch, outcome WriteOutcome, at time.Time) {
 // chunk priced at nothing was never in flight, and nothing is told of it. The room keeps one
 // flight per peer and chunk, so a copy that followed another of the chunk still in flight to the
 // peer ends that one's. A room that keeps its own copy of the peer's holdings forgets the chunks'
-// groups, since the peer was never sent these copies.
+// groups, since the peer was never sent these copies. With SendOnce, the chunks are no longer
+// recorded as sent to the peer, so a later copy may be written. No chunk named, none is cleared.
 func (w *Writer) Unwritten(q QueueRef, b Batch, chunks []Projection, at time.Time) {
+	if w.cfg.SendOnce && len(chunks) > 0 {
+		w.unsent(q, b, chunks)
+	}
 	var out []Flight
 	for _, f := range b.flights {
 		if f.Bytes > 0 && slices.Contains(chunks, Projection{f.Group, f.Index}) {
@@ -2123,6 +2150,23 @@ func (w *Writer) Unwritten(q QueueRef, b Batch, chunks []Projection, at time.Tim
 		}
 	}
 	w.post(q.End, Report{Kind: ReportTimedOut, At: at, Queue: q, Chunks: out})
+}
+
+// unsent clears, with SendOnce, the record of b's chunks named in chunks, or of all of them when
+// chunks is nil, as written to q's end: the binding left them unwritten, or the write failed. The
+// record belongs to the end, so a batch of a queue since replaced clears it too.
+func (w *Writer) unsent(q QueueRef, b Batch, chunks []Projection) {
+	we := w.endOf(q)
+	if we == nil {
+		return
+	}
+	we.mu.Lock()
+	defer we.mu.Unlock()
+	for _, it := range b.Entry.Items {
+		if c, ok := it.chunk(); ok && (chunks == nil || slices.Contains(chunks, Projection{c.Group, c.Index})) {
+			we.sentTo.clear(c.Group, c.Index)
+		}
+	}
 }
 
 // settledProbes is the item ids of our probes among items, written at at, that settled by now,

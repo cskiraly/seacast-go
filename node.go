@@ -278,6 +278,7 @@ const (
 	nrOneAskHeld
 	nrOneAskFreed
 	nrOfferUnadmitted
+	nrSentOnce
 	nrRules
 )
 

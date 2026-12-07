@@ -136,4 +136,8 @@ var counterNames = [nrRules]string{
 	// (Config.OfferGroupsPerPeer), one per offer, whatever its indices: a diagnostic, which changes
 	// nothing the node does.
 	nrOfferUnadmitted: "OfferUnadmitted",
+	// The writer's: a chunk its SendOnce dropped at the pop, the end's record holding it at
+	// filtering: a copy was kept for the peer earlier, at this pop or at one whose write has not
+	// failed (its write may still fail) (WriterConfig.SendOnce).
+	nrSentOnce: "SentOnce",
 }
