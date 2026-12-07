@@ -1,6 +1,7 @@
 package eip8529
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"sync"
 	"time"
@@ -20,7 +21,9 @@ type Config struct {
 	Clock Clock
 	// Gate is called when a header's check ended, once the type's outcome is set: the host has the
 	// node run HeaderValidated(key) on its goroutine (driver.Driver.Do), which opens the gate of the
-	// group with that key. It must not block: Read may call it.
+	// group with that key. It must not block: Read may call it. The chunks that arrive while the
+	// gate is closed wait in the node's deferred store, which the node's seacast.Config
+	// PendingPerPeer bounds: with none kept (0), they are lost, since a peer sends a chunk once.
 	Gate func(key [32]byte)
 	// Violation, when set, is told of a peer whose header failed the client's check: a REJECT that
 	// came after the binding took the message.
@@ -172,6 +175,54 @@ func (t *Type) Verify(c seacast.Chunk) seacast.Verdict {
 	}
 	return seacast.VerdictAccept
 }
+
+// Aggregate is a decoded aggregate, the object of EventDecoded: its id, the header the node holds,
+// and the proof its 64 chunks make, which the client's VerifyAggregate took.
+type Aggregate struct {
+	ID     AggregateID
+	Header []byte
+	Proof  []byte
+}
+
+// Decode is level 2 (seacast.Decoder): on the node's goroutine it takes g's id and header; its work
+// joins the 64 chunks the node holds, each of the length compute_proof_chunks gives it (Join), and
+// has the client check the aggregate (Checks.VerifyAggregate). The result is the Aggregate, or a
+// failed decode, which drops g and penalises no peer.
+func (t *Type) Decode(g seacast.GroupID, held []seacast.IndexedChunk) func() seacast.DecodeResult {
+	failed := func() seacast.DecodeResult { return seacast.DecodeResult{Status: seacast.DecodeFailed} }
+	t.mu.Lock()
+	a := t.groups[g]
+	if a == nil || a.signed == nil || a.gone {
+		t.mu.Unlock()
+		return failed
+	}
+	id, signed := a.id, a.signed
+	t.mu.Unlock()
+	return func() seacast.DecodeResult {
+		var chunks [TotalChunks][]byte
+		if len(held) != TotalChunks {
+			return failed()
+		}
+		for i, h := range held {
+			pc, err := ParseChunk(h.Chunk.Data)
+			if err != nil || h.Index != uint32(i) || uint32(pc.Index) != h.Index {
+				return failed()
+			}
+			chunks[i] = pc.Chunk
+		}
+		proof, ok := Join(&chunks)
+		if !ok || t.cfg.Checks.VerifyAggregate(id, signed, proof) != nil {
+			return failed()
+		}
+		return seacast.DecodeResult{Status: seacast.DecodeDone, Payload: Aggregate{ID: id, Header: bytes.Clone(signed), Proof: proof}}
+	}
+}
+
+// DecodeAtK is true (seacast.DecodePolicy): a group is decoded once it holds its 64 chunks.
+func (t *Type) DecodeAtK(seacast.GroupID) bool { return true }
+
+// DecodeLater is none (seacast.DecodePolicy): a group short of its chunks isn't decoded.
+func (t *Type) DecodeLater(seacast.GroupID) (time.Duration, bool) { return 0, false }
 
 // Authenticable says whether g's chunks can be checked now (seacast.ObjectType): not while a header
 // of it is under check or waits its turn. Before any header, offers are asked, so that the first pull

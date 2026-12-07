@@ -44,6 +44,30 @@ func (t *Type) offer(s seat, c *candidate) (start *candidate, reopen seacast.Gro
 	return nil, reopen
 }
 
+// hold makes signed, whose proof_chunks_root is root, the header the node holds of seat s, for its
+// aggregate g, which the type tracks: the seat's other aggregates are no longer tracked, and the
+// checks of its headers end. It returns the groups whose gates were closed for those checks, which
+// the caller opens (Config.Gate) once it released t.mu. Under t.mu.
+func (t *Type) hold(s seat, g seacast.GroupID, signed []byte, root Root) (open []seacast.GroupID) {
+	if sc := t.checking[s]; sc != nil {
+		delete(t.checking, s)
+		open = append(open, sc.cur.g)
+		if sc.next != nil && sc.next.g != sc.cur.g {
+			open = append(open, sc.next.g)
+		}
+	}
+	t.held[s] = g
+	for o, a := range t.groups {
+		if a.seat() == s && o != g {
+			a.gone = true
+		}
+	}
+	if a := t.groups[g]; a != nil {
+		a.signed, a.root = signed, root
+	}
+	return open
+}
+
 // verify has the client check c, of seat s, off the caller's goroutine. Not under t.mu.
 func (t *Type) verify(s seat, c *candidate) {
 	t.cfg.Checks.VerifyHeader(c.id, c.signed, func(err error) { t.checked(s, c, err) })
@@ -69,20 +93,9 @@ func (t *Type) checked(s seat, c *candidate, err error) {
 	var open []seacast.GroupID
 	var next *candidate
 	if err == nil {
-		delete(t.checking, s)
-		t.held[s] = c.g
-		for g, a := range t.groups {
-			if a.seat() == s && g != c.g {
-				a.gone = true
-			}
-		}
+		open = t.hold(s, c.g, c.signed, c.root)
 		if a := t.groups[c.g]; a != nil {
-			a.signed, a.root = c.signed, c.root
 			a.holders[c.from] = true
-		}
-		open = append(open, c.g)
-		if sc.next != nil && sc.next.g != c.g {
-			open = append(open, sc.next.g)
 		}
 	} else {
 		if next = sc.next; next != nil {
