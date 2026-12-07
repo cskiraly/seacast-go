@@ -152,9 +152,13 @@ type Driver struct {
 	// chunks. The loop's.
 	sent map[seacast.GroupID][]chan struct{}
 
-	// removed is set while a mux has removed the driver (Mux.Remove), until a mux adds it again: a
-	// decode's result that comes back meanwhile is dropped. The loop's.
+	// removed is set once a mux has removed the driver (Mux.Remove): a decode's result that comes
+	// back after is dropped. A driver never attached may be added again, which clears it. The
+	// loop's.
 	removed bool
+	// owner is the mux the driver was added to, from the add until a removal before the driver
+	// was attached; an add to another mux meanwhile is refused (ErrDriverReused).
+	owner atomic.Pointer[Mux]
 }
 
 // verdict is level 1's verdict v on the job of tok, and the copy's arrival where the RPC that brought
@@ -309,8 +313,10 @@ func (h decodingHost) Decode(tok seacast.Token, job seacast.DecodeJob) {
 }
 
 // Do runs f with the node on the router's loop and waits for it. It must not be called from the
-// loop (from Events, say). If ctx ends before the loop takes f, f never runs and Do returns ctx's
-// error; once the loop has taken f, Do waits for it to finish.
+// loop (from Events, say). The loop reads ctx just before it would call f: if ctx has ended by
+// then, f never runs and Do returns ctx's error, whether the caller or the loop sees the end
+// first; once the loop has called f, Do waits for it to finish. If the router stops before its
+// loop takes f, Do returns ErrStopped, also when ctx ends at the same time.
 func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now time.Time)) error {
 	select {
 	case <-d.attached:
@@ -321,18 +327,21 @@ func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now ti
 		return err
 	}
 	var taken atomic.Bool
+	var err error // the loop's until ran closes: ctx's error, if it ended before the loop took f
 	ran := make(chan struct{})
 	d.h.Do(func() {
 		if !taken.CompareAndSwap(false, true) {
 			return // the caller gave up first
 		}
-		f(d.node, time.Now())
-		d.after()
+		if err = ctx.Err(); err == nil {
+			f(d.node, time.Now())
+			d.after()
+		}
 		close(ran)
 	})
 	select {
 	case <-ran:
-		return nil
+		return err
 	case <-d.h.Done():
 		if taken.CompareAndSwap(false, true) {
 			return ErrStopped
@@ -342,8 +351,8 @@ func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now ti
 			return ctx.Err()
 		}
 	}
-	<-ran // the loop took f before the caller gave up: it runs to the end
-	return nil
+	<-ran // the loop took f before the caller gave up: it runs f to the end, or not if ctx ended
+	return err
 }
 
 // WatchSent watches g's chunks on their way to the router: the channel it returns is closed once

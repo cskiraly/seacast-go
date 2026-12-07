@@ -2,6 +2,7 @@ package gossipsub
 
 import (
 	"errors"
+	"slices"
 
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -47,4 +48,20 @@ func FailWrites(d *Driver, p peer.ID, n int, late bool) {
 		close(set)
 	})
 	<-set
+}
+
+// Runs says whether m runs d: read on the router's loop once the router has attached m, after the
+// calls queued on it before.
+func Runs(m *Mux, d *Driver) bool {
+	m.mu.Lock()
+	select {
+	case <-m.attached:
+		m.mu.Unlock()
+	default:
+		defer m.mu.Unlock()
+		return slices.Contains(m.drivers, d)
+	}
+	runs := make(chan bool, 1)
+	m.h.Do(func() { runs <- slices.Contains(m.drivers, d) })
+	return <-runs
 }
