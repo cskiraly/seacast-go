@@ -157,7 +157,8 @@ type Driver struct {
 	// loop's.
 	removed bool
 	// owner is the mux the driver was added to, from the add until a removal before the driver
-	// was attached; an add to another mux meanwhile is refused (ErrDriverReused).
+	// was attached; an add to another mux meanwhile is refused (ErrDriverReused), and so is a
+	// router's Attach. A driver a router attached directly is owned by standalone, for good.
 	owner atomic.Pointer[Mux]
 }
 
@@ -316,7 +317,7 @@ func (h decodingHost) Decode(tok seacast.Token, job seacast.DecodeJob) {
 // loop (from Events, say). The loop reads ctx just before it would call f: if ctx has ended by
 // then, f never runs and Do returns ctx's error, whether the caller or the loop sees the end
 // first; once the loop has called f, Do waits for it to finish. If the router stops before its
-// loop takes f, Do returns ErrStopped, also when ctx ends at the same time.
+// loop takes f, Do returns ErrStopped, or ctx's error if ctx has ended too: either may come first.
 func (d *Driver) Do(ctx context.Context, f func(n *seacast.Node[peer.ID], now time.Time)) error {
 	select {
 	case <-d.attached:
@@ -575,8 +576,21 @@ func (d *Driver) written(lk *link, ref seacast.QueueRef, b seacast.Batch, skippe
 	d.after()
 }
 
-// Attach is the router's handle, before any other hook. A driver serves one router.
+// Attach is the router's handle, before any other hook, for a driver the router runs directly. A
+// driver serves one router: Attach panics on a driver attached before, and on one a mux runs, which
+// its mux attaches.
 func (d *Driver) Attach(h *pubsub.HookHandle) {
+	if !d.owner.CompareAndSwap(nil, standalone) {
+		panic("gossipsub: driver attached to a second router, or one a mux runs")
+	}
+	d.attach(h)
+}
+
+// standalone is the owner of every driver a router attached directly, not through a mux.
+var standalone = new(Mux)
+
+// attach is Attach for a driver its owner attaches: a mux, or Attach.
+func (d *Driver) attach(h *pubsub.HookHandle) {
 	select {
 	case <-d.attached:
 		panic("gossipsub: driver attached to a second router")

@@ -10,6 +10,7 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/host"
 	"github.com/libp2p/go-libp2p/core/peer"
 
 	seacast "github.com/cskiraly/seacast-go"
@@ -167,7 +168,9 @@ func TestMuxAddsWhileRouterStarts(t *testing.T) {
 	if _, err := pubsub.NewGossipSub(ctx, h, append(unsigned(), pubsub.WithRouterHooks(m))...); err != nil {
 		t.Fatal(err)
 	}
-	wg.Wait()
+	added := make(chan struct{})
+	go func() { wg.Wait(); close(added) }()
+	recv(t, added, "the adds' returns")
 	for i, d := range ds {
 		if !gossipsub.Runs(m, d) {
 			t.Errorf("driver %d doesn't run", i)
@@ -175,6 +178,63 @@ func TestMuxAddsWhileRouterStarts(t *testing.T) {
 		if err := d.Do(ctx, func(*seacast.Node[peer.ID], time.Time) {}); err != nil {
 			t.Errorf("driver %d: %v", i, err)
 		}
+	}
+}
+
+// attachPanics calls d.Attach(h) and returns what it panicked with, or nil.
+func attachPanics(d *gossipsub.Driver, h *pubsub.HookHandle) (r any) {
+	defer func() { r = recover() }()
+	d.Attach(h)
+	return nil
+}
+
+// A router refuses to attach directly a driver a mux runs, before its router starts, and the refusal
+// leaves the driver to the mux, whose router attaches it. A driver a router attached directly is one
+// no mux adds and no router attaches again. (The refused Attaches pass a nil handle: Attach refuses
+// before it keeps it.)
+func TestDriverAttachOwnedByMux(t *testing.T) {
+	ctx := t.Context()
+	newHost := func() host.Host {
+		h, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { h.Close() })
+		return h
+	}
+	m, rec := gossipsub.NewMux(claimPayload), &seacasttest.Record{}
+	d := driverOn("/seacast/test/0/payload", rec, 0)
+	if err := m.Add(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	if attachPanics(d, nil) == nil {
+		t.Fatal("a router attached a driver the mux runs")
+	}
+	if gossipsub.RouterAttached(d) {
+		t.Fatal("the refused Attach attached the driver")
+	}
+	if _, err := pubsub.NewGossipSub(ctx, newHost(), append(unsigned(), pubsub.WithRouterHooks(m))...); err != nil {
+		t.Fatal(err)
+	}
+	if !gossipsub.Runs(m, d) || !gossipsub.RouterAttached(d) {
+		t.Error("the mux's router doesn't run the driver")
+	}
+	if err := d.Do(ctx, func(*seacast.Node[peer.ID], time.Time) {}); err != nil {
+		t.Error(err)
+	}
+
+	alone := driverOn("/seacast/test/1/payload", rec, 1)
+	if _, err := pubsub.NewGossipSub(ctx, newHost(), append(unsigned(), pubsub.WithRouterHooks(alone))...); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Add(ctx, alone); !errors.Is(err, gossipsub.ErrDriverReused) {
+		t.Errorf("a driver a router attached directly, added to a mux: %v, want ErrDriverReused", err)
+	}
+	if attachPanics(alone, nil) == nil {
+		t.Error("a router attached a driver attached before")
+	}
+	if err := alone.Do(ctx, func(*seacast.Node[peer.ID], time.Time) {}); err != nil {
+		t.Errorf("the driver attached directly: %v", err)
 	}
 }
 
@@ -202,6 +262,9 @@ func TestMuxAddCanceledUndoesOnlyItself(t *testing.T) {
 	}
 	if gossipsub.Runs(m, b) {
 		t.Error("the canceled add's driver runs")
+	}
+	if !gossipsub.RouterAttached(b) {
+		t.Error("the loop didn't attach the canceled add's driver")
 	}
 	if err := m.Add(t.Context(), b); !errors.Is(err, gossipsub.ErrDriverReused) {
 		t.Errorf("the canceled add's driver, added again: %v, want ErrDriverReused (the loop attached it)", err)

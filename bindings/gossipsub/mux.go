@@ -68,6 +68,8 @@ func NewMux(claim func(topic string) bool) *Mux {
 // and the loop removes d if this add went through, and nothing else. The add may have attached d
 // and told it the router's state by then, and an attached driver can't be added again. If the add
 // is done as ctx ends, Add returns either result: d runs if it returns nil, and else is removed.
+// If the router stops first, Add returns ErrStopped, whether the add went through or not, and the
+// removal queued at ctx's end may never run: d then runs no longer than the router.
 func (m *Mux) Add(ctx context.Context, d *Driver) error {
 	for topic := range d.types {
 		if !m.claim(topic) {
@@ -134,7 +136,7 @@ func (m *Mux) add(d *Driver, running bool) error {
 	if !running {
 		return nil
 	}
-	d.Attach(m.h)
+	d.attach(m.h)
 	up := m.h.Up()
 	peers := make([]peer.ID, 0, len(up))
 	for p := range up {
@@ -223,7 +225,7 @@ func (m *Mux) Attach(h *pubsub.HookHandle) {
 	defer m.mu.Unlock()
 	m.h = h
 	for _, d := range m.drivers {
-		d.Attach(h)
+		d.attach(h)
 	}
 	close(m.attached)
 }

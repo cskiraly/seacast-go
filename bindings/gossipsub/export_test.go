@@ -87,6 +87,16 @@ func Runs(m *Mux, d *Driver) bool {
 	return onLoop(m.h, func() bool { return slices.Contains(m.drivers, d) })
 }
 
+// RouterAttached reports whether a router has attached d.
+func RouterAttached(d *Driver) bool {
+	select {
+	case <-d.attached:
+		return true
+	default:
+		return false
+	}
+}
+
 // OnLoop is what a publish's pool reads, from within Do: the number of peers subscribed to topic
 // whose link is up, and topic's mesh.
 func OnLoop(d *Driver, topic string) (linked int, mesh []peer.ID) {
