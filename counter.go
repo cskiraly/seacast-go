@@ -146,4 +146,8 @@ var counterNames = [nrRules]string{
 	nrPushPhaseOver: "PushPhaseOver",
 	nrStartDeferred: "StartDeferred",
 	nrStartEnded:    "StartEnded",
+	// A projection skipped because its group's slot is ahead of the node's (Config.LiveWindow): the
+	// chunk fills its other groups, and opens, fills and forwards on that one no more than a chunk of
+	// it received directly would (Future).
+	nrFutureProjection: "FutureProjection",
 }

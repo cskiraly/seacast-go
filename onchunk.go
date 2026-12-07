@@ -1,5 +1,7 @@
 package seacast
 
+import "slices"
+
 // A chunk arrives (seacast.md §4.2's on_chunk, on_validated and fill). The core decides what an
 // arrival does, in the spec's order but for one step: the group machine's check_completion runs in
 // fill, before the holding goes, so that one holding carries the claims, as the machine's
@@ -48,7 +50,8 @@ type ChunkEnv[P comparable] interface {
 	ProbeAnswer(g GroupID, i uint32, p P)
 	// Expired says whether g is past its active lifetime.
 	Expired(g GroupID) bool
-	// Live says whether c's slot is in the node's live window (seacast-lite.md §8.1).
+	// Live says whether c's slot is in the node's live window (seacast-lite.md §8.1). It reads c's
+	// group only: a projection's group is asked as a chunk with that group (liveProjections).
 	Live(c Chunk) bool
 	// Verify is level 1, T.verify(c, T.header_of(c)).
 	Verify(c Chunk) Verdict
@@ -157,8 +160,9 @@ func onChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid str
 // the group expired or the slot left the live window meanwhile. A chunk whose gate is closed is
 // deferred. An ignored chunk goes no further, as p's answer, and its id stays unseen, so that a
 // later copy is checked again. Otherwise its id is seen, and a rejected chunk is a fault. An
-// accepted one fills every group it belongs to, and is forwarded on the axes that had not received
-// its index, are neither expired nor dropped, where the node's duty on one of them is FORWARD.
+// accepted one fills every group it belongs to but those whose slot is ahead of the node's
+// (liveProjections), and is forwarded on the axes that had not received its index, are neither
+// expired nor dropped, where the node's duty on one of them is FORWARD.
 func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string, v Verdict) {
 	if env.Expired(c.Group) || !env.Live(c) {
 		return
@@ -185,7 +189,7 @@ func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 		env.Fault(p, FaultChunkRejected)
 		return
 	}
-	proj := env.Project(c)
+	proj := liveProjections(env, env.Project(c))
 	var fresh []Projection
 	for _, x := range proj {
 		if !env.Received(x.Group, x.Index) {
@@ -210,6 +214,33 @@ func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 	if forward {
 		env.Forward(p, c, acting)
 	}
+}
+
+// liveProjections is proj without its projections into a group whose slot is ahead of the node's,
+// the check a chunk received directly passes (Live): a projection doesn't open, fill or forward on
+// a group that a chunk of it would be ignored for. Each one skipped is counted, where env counts
+// (futureProjCounter). It returns proj itself where it skips none.
+func liveProjections[P comparable](env ChunkEnv[P], proj []Projection) []Projection {
+	for k, x := range proj {
+		if env.Live(Chunk{Group: x.Group, Index: x.Index}) {
+			continue
+		}
+		out := slices.Clone(proj[:k])
+		for _, y := range proj[k:] {
+			if env.Live(Chunk{Group: y.Group, Index: y.Index}) {
+				out = append(out, y)
+			} else if f, ok := env.(futureProjCounter); ok {
+				f.countFutureProjection()
+			}
+		}
+		return out
+	}
+	return proj
+}
+
+// futureProjCounter is a ChunkEnv that counts the projections liveProjections skips.
+type futureProjCounter interface {
+	countFutureProjection()
 }
 
 // fill is fill: c as chunk i of g, from p when net, else from the node's own decode. An expired

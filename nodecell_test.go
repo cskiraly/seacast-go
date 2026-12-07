@@ -223,3 +223,72 @@ func TestNodeDecodeFailedWhileValidating(t *testing.T) {
 		t.Errorf("objects handed to the host: %v, want none", got)
 	}
 }
+
+// TestNodeCellFutureProjection: with a live window, a cell fills no group whose slot is ahead of
+// the node's, as a cell of that group received directly fills none: the projection is skipped and
+// counted (FutureProjection). The node is at slot 10, column 3 at slot 10.
+//   - received: the cell at index 1 of column 3 comes from p, and row 1 is at slot 11. The column
+//     holds the cell and is acknowledged, and q is pushed it; row 1 doesn't open, and nobody hears
+//     of it. A cell of row 1 from p is dropped at admission too.
+//   - rebuilt: column 3 decodes at K = 2 from cells 0 and 1, and rebuilds 2 and 3. Cell 2 fills
+//     row 2, at slot 10; cell 3 skips row 3, at slot 11.
+func TestNodeCellFutureProjection(t *testing.T) {
+	var key [32]byte
+	key[0] = 7
+	gc := NewGroupID(TypeColumn, key, 3)
+	cfg := Config{Duties: map[TypeID]Duty{TypeColumn: DutyForward, TypeRow: DutyNone}, RNode: 2, LiveWindow: 2}
+	t.Run("received", func(t *testing.T) {
+		r := newNodeRig(t, cfg, func() Queue { return NewQueue(8, nil) }, "p", "q")
+		r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 1
+		gr := NewGroupID(TypeRow, key, 1)
+		r.slots = map[GroupID]uint64{gc: 10, gr: 11}
+		rules := map[nodeRule]int{}
+		r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+		r.n.AdvanceSlot(r.now, 10)
+		r.frame("p", rigCell(gc, 1))
+		if _, ok := r.n.chunk(gc, 1); !ok {
+			t.Fatal("column 3 doesn't hold the cell")
+		}
+		if _, ok := r.n.chunk(gr, 3); ok || r.n.open[gr] || rules[nrFutureProjection] != 1 {
+			t.Errorf("row 1, of slot 11: holds the cell %v, opened %v, FutureProjection %d; want false, false, 1",
+				ok, r.n.open[gr], rules[nrFutureProjection])
+		}
+		names := map[GroupID]string{gc: "c", gr: "r"}
+		if w, want := r.drain("p", names), []string{"have:c[1]"}; !sameSet(w, want) {
+			t.Errorf("written to p: %q, want %q", w, want)
+		}
+		if w, want := r.drain("q", names), []string{"have:c[1]", "c/1"}; !sameSet(w, want) {
+			t.Errorf("written to q: %q, want %q", w, want)
+		}
+		c := rigCell(gr, 3)
+		if adm, _ := r.n.Admit(r.now, r.n.ends["p"], c, r.ChunkID(c)); adm != AdmitDrop {
+			t.Errorf("a cell of row 1 from p at admission: %v, want AdmitDrop", adm)
+		}
+	})
+	t.Run("rebuilt", func(t *testing.T) {
+		var h *decodeHost
+		r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { h = &decodeHost{nodeRig: r}; return h },
+			func() Queue { return NewQueue(16, nil) }, "p", "q")
+		r.types, r.cells, r.count, r.threshold = []TypeID{TypeColumn, TypeRow}, true, 4, 2
+		r.decode = func(g GroupID, held []IndexedChunk) func() DecodeResult {
+			return func() DecodeResult { return rebuildRest(g, held, 4, false, rigCell) }
+		}
+		row2, row3 := NewGroupID(TypeRow, key, 2), NewGroupID(TypeRow, key, 3)
+		r.slots = map[GroupID]uint64{gc: 10, row2: 10, row3: 11}
+		rules := map[nodeRule]int{}
+		r.n.hooks.rule = func(nr nodeRule) { rules[nr]++ }
+		r.n.AdvanceSlot(r.now, 10)
+		h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
+		if len(h.jobs) != 1 {
+			t.Fatalf("decode jobs: %+v, want one", h.jobs)
+		}
+		h.finish(0)
+		if _, ok := r.n.chunk(row2, 3); !ok {
+			t.Error("row 2, of slot 10, doesn't hold rebuilt cell 2")
+		}
+		if _, ok := r.n.chunk(row3, 3); ok || r.n.open[row3] || rules[nrFutureProjection] != 1 {
+			t.Errorf("row 3, of slot 11: holds rebuilt cell 3 %v, opened %v, FutureProjection %d; want false, false, 1",
+				ok, r.n.open[row3], rules[nrFutureProjection])
+		}
+	})
+}

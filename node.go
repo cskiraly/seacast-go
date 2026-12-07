@@ -288,6 +288,7 @@ const (
 	nrPushPhaseOver
 	nrStartDeferred
 	nrStartEnded
+	nrFutureProjection
 	nrRules
 )
 

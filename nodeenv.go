@@ -131,6 +131,7 @@ func (e nodeChunkEnv[P]) Pending(mid string) bool           { return e.n.pending
 func (e nodeChunkEnv[P]) Accepted(mid string) bool          { return e.n.ids[mid].stored }
 func (e nodeChunkEnv[P]) Expired(g GroupID) bool            { return e.n.isExpired(g) }
 func (e nodeChunkEnv[P]) Live(c Chunk) bool                 { return !e.n.future(c.Group) }
+func (e nodeChunkEnv[P]) countFutureProjection()            { e.n.count(nrFutureProjection) }
 func (e nodeChunkEnv[P]) Fault(p P, f Fault)                { e.n.fault(p, f) }
 func (e nodeChunkEnv[P]) Opened(g GroupID) bool             { return e.n.open[g] }
 func (e nodeChunkEnv[P]) ServeStanding(g GroupID, i uint32) { e.n.serveStanding(g, i) }
