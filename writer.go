@@ -159,24 +159,30 @@ type AskLoss interface {
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
 // hold before its write [c8]; Pick chooses the next chunk, PickRarest the rarest first [c9];
 // Project drops a push the peer reaches its threshold without [c12], with FanIn and Need (the
-// group's threshold). SendOnce
-// writes a chunk to an end at most once, pushed or served: a chunk kept at its pop is recorded as
-// sent to the end, and a later copy of it, an answer to the peer's probe among them, is dropped at
-// its pop (EIP-8529's "MUST NOT send a peer a chunk it sent the peer before"; seacast-rs's
-// send_once). A chunk the binding then leaves unwritten (Unwritten), or whose write fails or is
-// aborted (Done), is no longer recorded. The record is the end's, so it holds per link, until the group
-// expires: a new link to the peer starts with none. That differs from EIP-8529's rule, which is per
-// peer, on purpose for the simulations, which count their relinks (none expected). The record is kept
-// on the normal lane, where the node sends every chunk; an entry enqueued on the urgent lane is not
-// filtered. Counted, when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed,
-// OwedSent, ExpiredDiscard, Cancelled, SentOnce) once per count;
-// it is called on any goroutine, under the writer's locks, and must only count. PopStamp, when set,
-// is called at each pop under the writer's lock, and the batch's report carries its value
-// (Report.PopStamp): a host that numbers its asks on the same counter before it queues them tells an
-// ask the batch carried, numbered lower, from one queued after the pop; it must only take the next
-// number from its counter. Popped, when set, hears each chunk item
-// at its pop, with the end, the item, what filter_entry did with it and how long it waited in the
-// queue (writerobs.go); it is called under the writer's locks, and must only record. Measurement only.
+// group's threshold). SendOnce writes a chunk to an end at most once, pushed or served: a chunk
+// kept at its pop is recorded as sent to the end, and a later copy of it, an answer to the peer's
+// probe among them, is dropped at its pop (EIP-8529's "MUST NOT send a peer a chunk it sent the
+// peer before"; seacast-rs's send_once). A chunk the binding then leaves unwritten (Unwritten), or
+// whose write fails or is aborted (Done), is no longer recorded. The record is the end's, so it
+// holds per link, until the group expires: a new link to the peer starts with none. That differs from
+// EIP-8529's rule, which is per peer, on purpose for the simulations, which count their relinks (none
+// expected). The record is kept on the normal lane, where the node sends every chunk; an entry
+// enqueued on the urgent lane is not filtered.
+//
+// The writer keeps the WriterConfig NewWriter is given; its funcs are the caller's, and none may
+// call the writer or the node. Need is called at a pop, on the goroutine that pops, under the
+// writer's lock. Counted, when set, hears each of the writer's counters (Unpushed, OfferOwed,
+// AnswerOwed, OwedSent, ExpiredDiscard, Cancelled, SentOnce) once per count; it is called on any
+// goroutine, under the writer's locks, or after them for ExpiredDiscard, and must only count.
+// PopStamp, when set, is called once for each batch the writer forms (Batch: a popped entry, or
+// the offers owed alone), under the writer's lock, and the batch's report carries its value
+// (Report.PopStamp). A host that numbers its asks on the same counter before it queues them knows
+// that each ask the batch carried is numbered lower, and that one numbered higher was queued
+// after the batch was formed; it must only take the next number from its counter. Popped, when
+// set, hears at its pop on the normal lane each chunk item the writer timed into the queue (an
+// owed answer's replay is not), with the end, the item, what filter_entry did with it and how long
+// it waited in the queue (writerobs.go); it is called under the writer's locks, and must only
+// record. Measurement only.
 type WriterConfig struct {
 	Cancel bool
 	// Rarest sets PickRarest: the writer chooses the rarest chunk first [c9] when Rarest is set or
@@ -1420,10 +1426,16 @@ func (w *Writer) takeEvicted(we *writerEnd) []Report {
 
 // --- Dispatch ---
 
-// Batch is one popped entry on its way to the transport. lost is the asks the queue's loss took at
-// the pop (AskLoss), and popped the entry's items as popped, before the loss, when it took any;
-// lostOnly says Finalize found nothing but lost asks.
+// Batch is one pop's batch on its way to the transport: a popped entry, or the offers owed to an
+// end whose queue was empty (Entry). lost is the asks the queue's loss took at the pop (AskLoss),
+// and popped the batch's items before the loss, when it took any; lostOnly says Finalize found
+// nothing but lost asks.
 type Batch struct {
+	// Entry is what the batch carries: the popped entry, filtered on the normal lane
+	// (filter_entry), or an empty one when the queue had none, with the offers owed to the end
+	// joined and without the asks the queue's loss took; in the batch Finalize returns, what the
+	// binding is to write, less the chunks it then leaves unwritten by a rule of its own
+	// (Unwritten).
 	Entry    Entry
 	queue    QueueRef
 	pop      uint64
@@ -1440,32 +1452,36 @@ type Batch struct {
 type WriteMode uint8
 
 const (
-	WriteBytes WriteMode = iota + 1
-	SkipWrite
-	LostOnly
+	WriteBytes WriteMode = iota + 1 // write the batch's bytes, then report the write with Done
+	SkipWrite                       // nothing is left to write, and no write to report
+	LostOnly                        // nothing to write but lost asks: report the write with Done
 )
 
-// WriteOutcome is the transport's answer for a batch.
+// WriteOutcome is the binding's answer for a batch (Done). The writer takes WriteFailed and
+// WriteAborted alike, as a batch not written; a binding may tell them apart for its link, as
+// package driver does, which takes the link down on WriteFailed only.
 type WriteOutcome uint8
 
 const (
-	WriteOK WriteOutcome = iota + 1
-	WriteFailed
-	WriteAborted
+	WriteOK      WriteOutcome = iota + 1 // the transport took the batch, or it had nothing to write
+	WriteFailed                          // the transport failed to write it
+	WriteAborted                         // its write was given up, its link going down
 )
 
 // ReportKind is what a report tells.
 type ReportKind uint8
 
 const (
-	// ReportWritten: a batch was written; its asks' promises start.
+	// ReportWritten: a batch was written, or had nothing to write (WriteOK); its asks' promises
+	// start.
 	ReportWritten ReportKind = iota + 1
 	// ReportFailed: a batch's write failed or was aborted, or Finalize took our settled probes out
 	// of it (Written: those probes); nothing of it is known to have left.
 	ReportFailed
 	// ReportEvicted: a queue removed entries to make room; the writer recovered them.
 	ReportEvicted
-	// ReportTimedOut: a flight's room went back with no holding in time.
+	// ReportTimedOut: a flight timed out: its room went back with no holding in time, or the
+	// binding left its chunk unwritten (Unwritten).
 	ReportTimedOut
 	// ReportRetired: a queue detached or replaced still held entries; the writer recovered them.
 	ReportRetired
@@ -1475,25 +1491,29 @@ const (
 
 // Report is the writer's news for the node, which takes it on its own goroutine (Node.Written).
 type Report struct {
-	Kind        ReportKind
-	At          time.Time
-	Queue       QueueRef
-	PopOrder    uint64
-	PopStamp    uint64    // the host's stamp of the batch's pop (WriterConfig.PopStamp); 0 without one
-	Entry       EntryID   // the batch written, or not
-	Entries     []EntryID // the entries evicted, or left in a retired queue
-	Evicted     []Entry
-	EvictedAsks []AskItem
+	Kind        ReportKind // what the report tells
+	At          time.Time  // Done's instant, a timeout's, or else the writer's clock at the report
+	Queue       QueueRef   // the queue the report is about
+	PopOrder    uint64     // the batch's pop, numbered from 1 in the writer's order; 0 for no batch
+	PopStamp    uint64     // the host's stamp of the batch's pop (WriterConfig.PopStamp); 0 without one
+	Entry       EntryID    // the batch written, or not
+	Entries     []EntryID  // the entries evicted, or left in a retired queue
+	Evicted     []Entry    // those entries, which the writer recovered
+	EvictedAsks []AskItem  // the asks those entries carried
 	// RelationEvicted: the queue evicted a JOIN, GRAFT or PRUNE, which it must not.
 	RelationEvicted bool
 	// Unpushed is the pushes unpushed after their admission (eviction, retirement, projection): the
 	// node's record of them goes, unless a later push of the chunk counts now (Writer's pushed).
 	Unpushed []Projection
 	// Written is the batch's items as it carried them: taken by the transport (ReportWritten), its
-	// asks opening their promises, or not (ReportFailed). The binding leaves the batch as it is
-	// after Done.
+	// asks opening their promises, or not (ReportFailed). It still names a chunk that the binding
+	// leaves unwritten after Done (Unwritten). The binding leaves the batch as it is after Done.
 	Written []EntryItem
-	Chunks  []Flight
+	// Chunks is the batch's flights, the chunks it carried that the room priced above nothing, with
+	// their room (Done's reports, the batch written or not), or the flights timed out
+	// (ReportTimedOut): at their timeout, or at once for the chunks the binding left unwritten,
+	// whose room goes back if the room still holds it.
+	Chunks []Flight
 	// settled is the probes among Written that settled between Finalize and the write's end.
 	settled []ItemID
 	// lost and popped are the batch's asks the queue's loss took at the pop, and its items as
@@ -1760,8 +1780,7 @@ func (w *Writer) next(ref QueueRef) (Batch, dispatchState, RoomWait, error) {
 
 // dataWaits says whether q's normal lane holds data the room's wait counts: an entry with a chunk
 // or a binding's data, but no replayed answer behind the first entry that is neither a replay nor
-// the protocol's chunks, which it may not pass (rpc_queue's hasDataLocked and replayLead). Under
-// q's lock.
+// the protocol's chunks, which it may not pass (replayLead). Under q's lock.
 func dataWaits(q Queue) bool {
 	n, lead := q.Len(LaneNormal), replayLead(q)
 	for k := range n {
@@ -1778,7 +1797,7 @@ func dataWaits(q Queue) bool {
 
 // replayLead is the place of q's first normal entry that is neither a replayed answer nor the
 // protocol's chunks alone: a replayed answer behind it waits for it, and is neither chosen past it
-// nor counted for the room's wait (rpc_queue's replayLead). Under q's lock.
+// nor counted for the room's wait (dataWaits). Under q's lock.
 func replayLead(q Queue) int {
 	n := q.Len(LaneNormal)
 	for k := range n {
@@ -2044,8 +2063,7 @@ func dropStockAsks(we *writerEnd, id string, strip func(wire any) (rest any, too
 // relations in order while the queue takes them, a JOIN on the urgent lane, then the owed answers
 // while the queue takes them, each marked a replay, which takes no place from a later push. Each
 // answer owed when the pass starts is replayed at most once in it: a queue that evicts an answer
-// for the replay makes that one owed in turn, for the next pass (as rpc_queue's
-// requeueOwedAnswersLocked stops at the queue's length).
+// for the replay makes that one owed in turn, for the next pass.
 func (w *Writer) queueOwed(we *writerEnd) {
 	for len(we.owedRelations) > 0 {
 		it := we.owedRelations[0]
@@ -2272,8 +2290,8 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 			w.count(nrOwedSent, k)
 		}
 	}
-	// The queue's loss takes its asks now, after the owed work joined (rpc_queue's finishPopLocked):
-	// a batch it leaves with nothing but lost asks still goes to the binding, to account for them.
+	// The queue's loss takes its asks now, after the owed work joined: a batch it leaves with
+	// nothing but lost asks still goes to the binding, to account for them.
 	var lost, popped []EntryItem
 	if l, ok := we.q.(AskLoss); ok && len(e.Items) > 0 {
 		w.mu.Unlock()

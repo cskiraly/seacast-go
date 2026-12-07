@@ -525,7 +525,8 @@ func (d *Driver[P]) receive(now time.Time, p P, f seacast.Frame) {
 
 // Publish publishes one group's chunks (seacast.md §4.7). If ctx has ended when the node's goroutine
 // comes to the publish, nothing is published and Publish returns the zero result and ctx's error;
-// once started, the publish runs to its end and Publish returns its result.
+// once started, the publish runs to its end and Publish returns its result. With any error,
+// ErrStopped among them, the result is zero.
 func (d *Driver[P]) Publish(ctx context.Context, in seacast.PublishInput) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
 	err := d.call(ctx, func(now time.Time) { res = d.node.Publish(now, in) })

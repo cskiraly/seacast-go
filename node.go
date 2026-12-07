@@ -402,9 +402,9 @@ func newNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry, opts
 type ConnDirection uint8
 
 const (
-	ConnUnknown ConnDirection = iota
-	ConnInbound
-	ConnOutbound
+	ConnUnknown  ConnDirection = iota // not known
+	ConnInbound                       // the peer opened it
+	ConnOutbound                      // this node opened it
 )
 
 // OpenRequest names an open the node asked for. It is opaque, and empty while the node opens no
@@ -522,7 +522,9 @@ func (n *Node[P]) Known(now time.Time, g GroupID) {
 // the offer-bearing frames if an offer's type is one the link has joined; each offer's candidates
 // are drawn and selected in turn, so the next sees the limits the last left. Without AskOnOffer an
 // offer is only checked (validHave). An index is answered once a frame, and counted once, however
-// many of its WANTs name it (§4.5). The node keeps none of f.
+// many of its WANTs name it (§4.5). The node keeps none of f, the slice, but may keep the chunks it
+// carries, their slices uncopied, for as long as it holds them (wire.Chunk): the caller doesn't
+// change their bytes after the call.
 func (n *Node[P]) Frame(now time.Time, end End, f Frame) {
 	fr := n.Begin(now, end)
 	defer fr.End(HostParts{})
@@ -771,13 +773,15 @@ const (
 )
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
-// sourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
-// every link first, or on a host mesh to the group's scope; with it, each link's first chunk follows
-// its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
-// first entry the scheduler yields for it. With Paced and SourceOffersPublish the offers follow the
-// pushes (offerAtPublish). An input that is not one group's chunks, chunk i at place i, is refused.
-// For an input that is empty, refused or of an expired group, the node stores, registers and sends
-// nothing (PublishOutcome).
+// sourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published.
+// Without Paced its whole holding goes to every link first, or on a host mesh to the group's scope;
+// with it, each link's first chunk follows its lead. With a Scheduler the pushes go in its order,
+// and with Paced a link's lead goes in the first entry the scheduler yields for it. With Paced and
+// SourceOffersPublish the offers follow the pushes (offerAtPublish). An input that is not one
+// group's chunks, chunk i at place i, is refused. For an input that is empty, refused or of an
+// expired group, the node stores, registers and sends nothing (PublishOutcome). The node keeps the
+// chunks it publishes as Frame keeps a frame's, their slices uncopied: the caller doesn't change
+// their bytes after the call.
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
 	if len(in.Shards) == 0 {

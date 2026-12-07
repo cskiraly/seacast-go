@@ -147,7 +147,7 @@ func (e Entry) data() bool {
 }
 
 // payload says whether e carries the protocol's chunks and no binding's data: what an owed answer
-// may be chosen among (rpc_queue's payloadFrame).
+// may be chosen among.
 func (e Entry) payload() bool {
 	chunk := false
 	for _, it := range e.Items {

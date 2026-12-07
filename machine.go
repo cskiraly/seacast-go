@@ -52,7 +52,8 @@ type machineGroup[E any] struct {
 	DecodedOK  bool
 }
 
-// Event is what the machine reports to its binding, for its counters and its event log.
+// Event is what a group's state machine (seacast.md §4.6) reports: the host hears it as a
+// NodeEvent's Event, of kind EventGroup, for its counters and its event log.
 type Event uint8
 
 const (

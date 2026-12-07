@@ -165,8 +165,7 @@ func TestWriterReplayEvictionEnds(t *testing.T) {
 }
 
 // TestWriterRarestKeepsReplayBehind: with card 9, an owed answer replayed behind an entry that
-// carries a host's data beside a chunk is not chosen past it, however rare its chunk (rpc_queue's
-// replayLead).
+// carries a host's data beside a chunk is not chosen past it, however rare its chunk (replayLead).
 func TestWriterRarestKeepsReplayBehind(t *testing.T) {
 	const g = GroupID("g")
 	r := newWriterRig(t, wideRoom, WriterConfig{Pick: PickRarest})

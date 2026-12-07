@@ -11,6 +11,9 @@ import (
 
 // Config is a node's settings (NewNode): its duty, the protocol's constants, and the switches of
 // the rules a binding may leave off. Every field is read on the node's goroutine, at each event.
+// The node keeps the Config it is given, a copy that shares its maps (Duties, RNodes,
+// CustodyCounts, ZeroCustody) and its funcs with the caller's: the caller changes no map after
+// NewNode or NewNodeWith.
 type Config struct {
 	// Duty is the node's duty on every type it runs (duty_for): FORWARD forwards what it accepts.
 	// Duties is its duty on a type where it differs from Duty.
@@ -33,8 +36,8 @@ type Config struct {
 	// LoneType is the type of a node that runs one type other than the payload, without relations and
 	// without a host mesh: every link counts as joined to it (§4.1's joined), as it would to the
 	// payload, so with AskOnOffer its offers are asked for, and the heartbeat's gossip may take every
-	// link (duty and sample permitting). Zero: the payload, as before. NewNode panics on another type with Relations
-	// or on a host mesh.
+	// link (duty and sample permitting). Zero: the payload, as before. NewNode panics on another type
+	// with Relations or on a host mesh.
 	LoneType TypeID
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
 	RelationParams RelationParams
@@ -104,7 +107,14 @@ type Config struct {
 	// announcer. A retry is not capped: one window after an ask, or a gate's ask of an index asked
 	// before. Nor are the last resort and the probes. An index the cap held back stays offered, and
 	// is asked of an announcer the retry picks (retry_offer) once there is room: when a chunk of its
-	// group arrives, and at each heartbeat.
+	// group arrives, and at each heartbeat. The asks the cap counts as new differ from seacast-rs's,
+	// whose cap (may_ask) passes any index an ask of which is recorded; the spec defines no ask cap.
+	// On an offer, at the IHAVE limits and at StartDelay's end, an index asked Window ago or more
+	// counts as new. A gate's opening counts as new only an index no ask of which is recorded. The
+	// record goes when the chunk arrives, when drop_beyond drops the index and when the group
+	// expires; otherwise only at OfferTTL's sweep, once Window has run since the ask and no try of
+	// it is left (a try goes at the first sweep OfferTTL after it, or with its peer's connection).
+	// So an index asked long before may be held there as new too.
 	AskCap  bool
 	AskCapH int
 	// OneAskPerPeer keeps at most one ask of a group open at each peer: an ask is open from when it
@@ -213,7 +223,8 @@ type Config struct {
 	// OfferTTL is an offer's lifetime from the peer's last offer of its group (seacast-lite.md §8.1):
 	// at the heartbeat's BeatSweep the offers past it go, as drop_offer, and the retry runs for each
 	// chunk whose ask or promise went with them; the tries and the last resorts' counts go OfferTTL
-	// after they were made, a chunk's time asked once its window has run, and the parks that ended.
+	// after they were made, a chunk's time asked once its window has run and no try of it is left,
+	// and the parks that ended.
 	// The announcers leave out a peer whose offers of the group are past it. Zero: none of this.
 	OfferTTL time.Duration
 	// Counted, where set, is told of each rule the node applies, on the node's goroutine, for a
@@ -340,6 +351,7 @@ func (c Config) loneTypeErr(mesh bool) error {
 // implement the optional authorities below (SeenCache, ChunkStore, Draws); NewNode selects them
 // once. The node keeps its timers itself: the host's driver calls Tick at Deadline.
 type Host interface {
+	// Event is one notification from the node (NodeEvent).
 	Event(e NodeEvent)
 	// ChunkID is c's id: the seen cache's key, and the deferred store's.
 	ChunkID(c Chunk) string
@@ -369,10 +381,15 @@ const (
 
 // NodeEvent is one notification from the node.
 type NodeEvent struct {
-	Kind  NodeEventKind
+	// Kind is what the event reports, which says which other fields it sets.
+	Kind NodeEventKind
+	// Group is the group of EventGroup, EventDecoded, EventKeptDropped and EventExpired.
 	Group GroupID
+	// Event is EventGroup's: what the group machine reports.
 	Event Event
-	End   End
+	// End is the peer's end of EventFault and EventRelationEvicted.
+	End End
+	// Fault is EventFault's fault.
 	Fault Fault
 	// Payload is EventDecoded's object.
 	Payload any
@@ -382,6 +399,7 @@ type NodeEvent struct {
 
 // Registry is the object types the node runs.
 type Registry interface {
+	// Type is t's object type; false for a type the node doesn't run.
 	Type(t TypeID) (ObjectType, bool)
 }
 
@@ -407,6 +425,7 @@ type Families interface {
 // SeenCache is an optional authority: the ids seen before, accepted or rejected. Without one, the
 // node keeps its own.
 type SeenCache interface {
+	// Seen says whether id was seen before, and MarkSeen records it as seen.
 	Seen(id string) bool
 	MarkSeen(id string)
 }
@@ -414,6 +433,8 @@ type SeenCache interface {
 // ChunkStore is an optional authority: the chunks the node holds, to serve asks for them. Without
 // one, the node keeps its own.
 type ChunkStore interface {
+	// Put keeps c as chunk i of g, Get returns the chunk kept there, and Drop forgets every chunk
+	// of g, which expired.
 	Put(g GroupID, i uint32, c Chunk)
 	Get(g GroupID, i uint32) (Chunk, bool)
 	Drop(g GroupID)
@@ -447,14 +468,17 @@ const StripeUplink = 1_000_000_000
 type TimerKind string
 
 const (
+	// TimerRetry is an ask's retry (retry_offer), Window + RetrySlack after the ask, or, without
+	// OneAskPerPeer, after a retry that found an ask outstanding at each announcer neither parked
+	// nor tied.
 	TimerRetry      TimerKind = "retry"
-	TimerPromise    TimerKind = "promise"
-	TimerLastResort TimerKind = "last resort"
-	TimerHeartbeat  TimerKind = "heartbeat"
-	TimerPace       TimerKind = "pace"
-	TimerGroup      TimerKind = "group"
-	TimerProbe      TimerKind = "probe"
-	TimerStart      TimerKind = "start"
+	TimerPromise    TimerKind = "promise"     // a promise's end, Promise after its ask's write
+	TimerLastResort TimerKind = "last resort" // the last resort's ask of a parked announcer
+	TimerHeartbeat  TimerKind = "heartbeat"   // the heartbeat
+	TimerPace       TimerKind = "pace"        // the pace's tick, Heartbeat / 16 (PacedGossip)
+	TimerGroup      TimerKind = "group"       // the group machine's timer: a later duty
+	TimerProbe      TimerKind = "probe"       // a probe's wait
+	TimerStart      TimerKind = "start"       // the end of a group's StartDelay
 )
 
 // randDraws is the node's draws without a Draws authority.

@@ -87,8 +87,12 @@ type Config struct {
 	// configured uplink is at least STRIPE_UPLINK.
 	Stripe bool
 	// Trace, when set, is the node's trace (seacast.NodeOptions.Trace): told of each ask the node
-	// makes and each chunk a peer's message carries, on the router's loop. It must not block or call
-	// the driver. Node.Trace must then be nil.
+	// makes and each chunk of a peer's message that reaches the node, on the router's loop. The
+	// chunks the driver drops before the node don't, among them: one that fails to decode or is
+	// not of its topic's type, one its attached type doesn't admit, one on a topic the node doesn't
+	// subscribe to that it didn't ask the peer for, and one that came before the peer's link was up
+	// and that the driver didn't keep until it was (EarlyMessages, EarlyPeers, EarlyTTL). It must
+	// not block or call the driver. Node.Trace must then be nil.
 	Trace func(seacast.TraceEvent[peer.ID])
 }
 

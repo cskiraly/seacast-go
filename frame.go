@@ -86,9 +86,9 @@ type UnwantedIDs interface {
 }
 
 // IncomingFrame is one frame from a peer, in its stages: Join, Chunks, OfferLimits, then RecordOffer
-// and SelectOffers for its offers, then Asks, then Relations and Holdings, then End. The stages run on the node's goroutine, and
-// End closes the frame: the node keeps one frame and opens it again at the next Begin. A frame
-// from an end with no peer takes its stages and does nothing.
+// and SelectOffers for its offers, then Asks, then Relations and Holdings, then End. The stages run
+// on the node's goroutine, and End closes the frame: the node keeps one frame and opens it again at
+// the next Begin. A frame from an end with no peer takes its stages and does nothing.
 type IncomingFrame[P cmp.Ordered] struct {
 	n    *Node[P]
 	end  End
@@ -416,8 +416,9 @@ func (fr *IncomingFrame[P]) answerOfID(c Chunk) (Chunk, bool) {
 // serve is one ask of index i of g by the frame's peer, by id when id is set, marked a probe when
 // probe is: on_want's tests (wantGroup, wantIndex), then the copy to send (fetch), the host's
 // unwanted ids (but for a probe's answer), the count against the retransmission limit whether the
-// cache or the store has it, the host's serve policy on its wire topic and that limit. It says whether the chunk is answered, and then counts it served; the
-// id is the one the cache found the copy under, empty for a copy from the store. With once (the
+// cache or the store has it, the host's serve policy on its wire topic and that limit. It says
+// whether the chunk is answered, and then counts it served; the id is the one the cache found the
+// copy under, empty for a copy from the store. With once (the
 // spec profile), a copy the frame answered already is not answered again and not counted
 // (seacast.md §4.5: an id once a frame). The copy's id cell stands for its id: the store holds one
 // chunk a cell, and a chunk's id is its id cell's and its content's (ChunkID), so a row's copy of a

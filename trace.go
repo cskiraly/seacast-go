@@ -48,7 +48,8 @@ type TraceKind uint8
 
 const (
 	// TraceAsk: the node asked Peer for chunk Index of Group, for Why. An ask on an offer goes in
-	// the frame's reply; any other is queued at once.
+	// the frame's reply; the node hands any other to the writer at once. The event comes as the
+	// node makes the ask, before the writer queues it or drops it (the peer's queue full, or none).
 	TraceAsk TraceKind = iota + 1
 	// TraceArrival: a frame from Peer carried chunk Index of Group. Held: the node held the chunk
 	// before it came; Expired: its group had expired.
