@@ -9,7 +9,9 @@ type Queue interface {
 	sync.Locker
 	// Len is the number of entries on lane.
 	Len(lane Lane) int
-	// At is the entry at position i of lane, the entries kept in the order they were pushed.
+	// At is the entry at position i of lane, the entries kept in the order they were pushed. It
+	// shares its items with the stored entry: a caller changes an entry only through Replace, never
+	// its items in place. At is a pure read, which the writer calls as often as it needs.
 	At(lane Lane, i int) Entry
 	// Push stores one physical entry on its lane, or refuses it.
 	Push(e Entry) PushResult
@@ -23,8 +25,9 @@ type Queue interface {
 
 // NewQueue is the library's queue: capacity places over both lanes, refused when full, nothing
 // evicted. An owed answer the writer replays (MarkReplay) is admitted only below capacity in all,
-// and takes no place from another entry: the others are counted without it. wireSize prices an
-// entry for the byte room; nil prices every entry at zero.
+// and takes no place from another entry: the others are counted without it, by a count Push, Remove
+// and Replace keep (At's contract). wireSize prices an entry for the byte room; nil prices every
+// entry at zero.
 func NewQueue(capacity int, wireSize func(End, Entry) int) Queue {
 	q := &boundedQueue{capacity: capacity, wireSize: wireSize}
 	for l := range q.lanes {

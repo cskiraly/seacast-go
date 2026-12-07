@@ -74,9 +74,11 @@ func testQueue(kind, capacity int) Queue {
 // the two writers' queues must hold the same items. Each queue's asked must hold the group of every
 // ask it holds that stop-pull drops, and lose a group at its expiry when it holds no such ask of it.
 func TestDropStopAsksMatchesScan(t *testing.T) {
+	defer func(n int) { askedRebuild = n }(askedRebuild)
+	askedRebuild = 2 // so that the expiries reach the rebuild with the few groups drawn
 	rng := rand.New(rand.NewPCG(649, 2))
 	clock := func() time.Time { return time.Unix(100, 0) }
-	var stats struct{ drops, took, passed, prefilled, pruned, kept, split, evicting int }
+	var stats struct{ drops, took, passed, prefilled, pruned, kept, split, evicting, rebuilt int }
 	for trial := range 300 {
 		ws := [2]*Writer{} // 0 by asked, 1 by the scan
 		for k := range ws {
@@ -198,6 +200,9 @@ func TestDropStopAsksMatchesScan(t *testing.T) {
 				for _, we := range ws[0].endList() {
 					we.mu.Lock()
 					_, had[we.end] = we.asked[g]
+					if len(we.asked) > max(askedRebuild, 2*we.askedKept) {
+						stats.rebuilt++
+					}
 					we.mu.Unlock()
 				}
 				for _, w := range ws {
@@ -251,10 +256,10 @@ func TestDropStopAsksMatchesScan(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("drops %d, asks they took %d; queue-groups asked lacks (passed by) %d; queues attached prefilled %d, splitting %d, evicting %d; at an expiry, groups asked had taken out %d, kept %d",
-		stats.drops, stats.took, stats.passed, stats.prefilled, stats.split, stats.evicting, stats.pruned, stats.kept)
+	t.Logf("drops %d, asks they took %d; queue-groups asked lacks (passed by) %d; queues attached prefilled %d, splitting %d, evicting %d; at an expiry, groups asked had taken out %d, kept %d, sets made again %d",
+		stats.drops, stats.took, stats.passed, stats.prefilled, stats.split, stats.evicting, stats.pruned, stats.kept, stats.rebuilt)
 	if stats.drops < 1000 || stats.took < 1000 || stats.passed < 1000 || stats.prefilled < 100 || stats.split < 100 ||
-		stats.evicting < 100 || stats.pruned < 100 || stats.kept < 10 {
+		stats.evicting < 100 || stats.pruned < 100 || stats.kept < 10 || stats.rebuilt < 50 {
 		t.Fatalf("the draw reached too few of the cases it names: %+v", stats)
 	}
 }
@@ -293,17 +298,21 @@ func TestAskedRebuild(t *testing.T) {
 	if n := size(); n != askedRebuild {
 		t.Fatalf("an expiry at the bound left %d groups, want %d", n, askedRebuild)
 	}
-	w.Enqueue(end, ask(5001, group(5001))) // one more popped, and one left queued
+	w.Enqueue(end, ask(5001, group(5001))) // one more popped, and two left queued, one on each lane
 	w.Poll(ref)
 	w.Enqueue(end, ask(5002, group(5002)))
+	urgent := ask(5003, group(5003))
+	urgent.Lane = LaneUrgent
+	w.Enqueue(end, urgent)
 	w.forgetGroup(group(5000))
 	we := w.endOfEnd(end)
 	we.mu.Lock()
 	_, kept := we.asked[group(5002)]
+	_, keptUrgent := we.asked[group(5003)]
 	n := len(we.asked)
 	we.mu.Unlock()
-	if n != 1 || !kept {
-		t.Fatalf("past the bound, an expiry left %d groups (the queued ask's kept: %v), want 1 and true", n, kept)
+	if n != 2 || !kept || !keptUrgent {
+		t.Fatalf("past the bound, an expiry left %d groups (the queued asks' kept: normal %v, urgent %v), want 2, true and true", n, kept, keptUrgent)
 	}
 }
 
@@ -316,10 +325,11 @@ func TestForgetExpiredTakesNoEndLock(t *testing.T) {
 	w := NewWriter(wideRoom(clock), clock, func(End, Report) {}, WriterConfig{})
 	end := End{kind: ExchangeLink, number: 1, generation: 1}
 	w.attach(end, NewQueue(10, nil))
-	g := NewGroupID(TypePayload, [32]byte{7}, 0)
+	g, other := NewGroupID(TypePayload, [32]byte{7}, 0), NewGroupID(TypePayload, [32]byte{8}, 0)
 	w.Enqueue(end, Entry{ID: 1, Lane: LaneNormal, Items: []EntryItem{{ID: 1,
 		Ask: &AskItem{Item: 1, Ask: WireAsk{ByIndex: true, Cell: Projection{Group: g, Index: 1}}, Purpose: AskOnOffer}}}})
 	w.noteExpired(g)
+	w.noteExpired(other)
 	we := w.endOfEnd(end)
 	we.mu.Lock() // a dispatch paused under the end's lock
 	done := make(chan struct{})
@@ -339,6 +349,9 @@ func TestForgetExpiredTakesNoEndLock(t *testing.T) {
 	defer w.mu.Unlock()
 	if w.expired[g] {
 		t.Fatal("forgetExpired kept the expiry")
+	}
+	if !w.expired[other] {
+		t.Fatal("forgetExpired dropped another group's expiry")
 	}
 }
 

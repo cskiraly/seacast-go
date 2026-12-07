@@ -97,8 +97,9 @@ func TestBoundedQueueMatchesScan(t *testing.T) {
 				lane := Lane(rng.IntN(2))
 				if n := len(ref.lanes[lane]); n > 0 {
 					i := rng.IntN(n)
-					q.Remove(lane, i)
-					ref.Remove(lane, i)
+					if a, b := q.Remove(lane, i), ref.Remove(lane, i); fmt.Sprint(a) != fmt.Sprint(b) {
+						t.Fatalf("trial %d op %d: Remove gave %+v, the scan %+v", trial, op, a, b)
+					}
 				}
 			default:
 				lane := Lane(rng.IntN(2))

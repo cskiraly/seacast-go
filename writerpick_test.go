@@ -39,6 +39,12 @@ func checkHolders(t *testing.T, w *Writer, groups []GroupID, what string) {
 	t.Helper()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.cfg.pickOrder() != PickRarest { // the counts serve PickRarest alone
+		if len(w.holders) != 0 {
+			t.Fatalf("%s: without card 9, %d groups counted", what, len(w.holders))
+		}
+		return
+	}
 	top := uint32(16)
 	for _, m := range w.peerHas {
 		for _, b := range m {
@@ -62,12 +68,15 @@ func checkHolders(t *testing.T, w *Writer, groups []GroupID, what string) {
 		}
 	}
 	for g, hc := range w.holders {
-		sum := 0
+		sum := int64(0)
 		for _, x := range hc.n {
 			if x < 0 {
 				t.Fatalf("%s: %x: a negative count", what, g)
 			}
-			sum += int(x)
+			sum += int64(x)
+		}
+		if len(hc.n) > 0 && hc.n[len(hc.n)-1] == 0 {
+			t.Fatalf("%s: %x: counts kept past the highest index held", what, g)
 		}
 		if hc.total <= 0 || hc.total != sum {
 			t.Fatalf("%s: %x: total %d, counts' sum %d", what, g, hc.total, sum)

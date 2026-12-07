@@ -40,16 +40,18 @@ type Writer struct {
 	// goroutine calls notePeerHas.
 	newly []uint32
 	// holders is, for each group and index, how many peers' records in peerHas hold the index: what
-	// pick counts, kept with peerHas by every change to it (holderCount's methods), under mu.
+	// pick counts with card 9. Every change to peerHas keeps it (addHolders, dropHolders,
+	// notePeerClaims, forgetGroup), under mu, and only with card 9.
 	holders map[GroupID]holderCount
 	hooks   writerHooks
 }
 
 // holderCount is one group's holders by index, and their sum, which says when the group's entry can
-// go.
+// go. An index's count is at most the writer's ends, fewer than 2^31; the sum of a group's counts
+// can pass that, and is 64 bits wide on every platform.
 type holderCount struct {
 	n     []int32
-	total int
+	total int64
 }
 
 // grow makes room for indices below n.
@@ -62,6 +64,9 @@ func (hc *holderCount) grow(n int) {
 // addHolders counts the indices that enc newly sets in a peer's bitmap had: enc's set indices that
 // had are not. Under w.mu, before the bitmap takes enc.
 func (w *Writer) addHolders(g GroupID, had Bits, enc []byte) {
+	if w.cfg.pickOrder() != PickRarest {
+		return
+	}
 	top := -1 // the highest index enc newly sets
 	for i := len(enc) - 1; i >= 0 && top < 0; i-- {
 		x := enc[i]
@@ -90,7 +95,8 @@ func (w *Writer) addHolders(g GroupID, had Bits, enc []byte) {
 	w.holders[g] = hc
 }
 
-// dropHolders uncounts every index a peer's bitmap of g holds, as the bitmap goes. Under w.mu.
+// dropHolders uncounts every index a peer's bitmap of g holds, as the bitmap goes, and lets the
+// counts past the highest index still held go. Under w.mu.
 func (w *Writer) dropHolders(g GroupID, had Bits) {
 	hc, ok := w.holders[g]
 	if !ok {
@@ -105,9 +111,15 @@ func (w *Writer) dropHolders(g GroupID, had Bits) {
 	}
 	if hc.total == 0 {
 		delete(w.holders, g)
-	} else {
-		w.holders[g] = hc
+		return
 	}
+	for hc.n[len(hc.n)-1] == 0 { // total > 0: some count is not 0
+		hc.n = hc.n[:len(hc.n)-1]
+	}
+	if cap(hc.n) > 64 && len(hc.n) <= cap(hc.n)/4 {
+		hc.n = slices.Clone(hc.n)
+	}
+	w.holders[g] = hc
 }
 
 // holdersOf is how many peers' records hold index i of g. Under w.mu.
@@ -247,15 +259,28 @@ type writerEnd struct {
 	// each such ask it stores, the one way an ask enters the queue (AttachQueue's and Enqueue's
 	// contract). The drop of a group's asks takes the group out once it has taken them. At a group's
 	// expiry the group goes if the queue holds no such ask of it, and the set is made again from the
-	// queue once it holds more than askedRebuild groups. A queue attached starts it over from what
-	// that queue holds. The drops pass by a queue whose asked lacks the group.
+	// queue once it holds more than askedRebuild groups and twice what it held when last made. A
+	// queue attached starts it over from what that queue holds. The drops pass by a queue whose
+	// asked lacks the group.
 	asked map[GroupID]struct{}
+	// askedKept is how many groups asked held when it was last made from the queue: the next
+	// rebuild waits for twice that, so that a queue that holds many groups is not scanned at each
+	// expiry.
+	askedKept int
+	// pushQ is the chunks of which the queue may hold a push (a chunk item with MarkPush), as asked
+	// is for asks: every such chunk, and maybe more. The writer's pushes into the queue add the
+	// chunks of the pushes they store (admitted, queueOwed); pushQueued takes out a chunk it finds
+	// no push of; a queue attached starts it over from what that queue holds; and at a group's expiry
+	// it is made again from the queue as asked is. pushQueued answers a chunk pushQ lacks without
+	// looking at the queue. pushQKept is asked's askedKept for it.
+	pushQ     groupSet
+	pushQKept int
 }
 
 // askedRebuild is the size past which an end's asked is made again from its queue at a group's
 // expiry: groups whose asks left the queue by a pop, which no drop takes out, stay in asked until
-// then.
-const askedRebuild = 256
+// then. A variable, so that a test can reach the rebuild with few groups.
+var askedRebuild = 256
 
 // stopAskGroup is the group of it when it is a node's ask that stop-pull drops (seacast.md §4.6):
 // not the host's stock ask, nor a probe's.
@@ -282,6 +307,7 @@ func noteAsked(we *writerEnd, e Entry) {
 // Under we's lock.
 func startAsked(we *writerEnd) {
 	clear(we.asked)
+	we.askedKept = 0
 	if we.q == nil {
 		return
 	}
@@ -292,6 +318,7 @@ func startAsked(we *writerEnd) {
 			noteAsked(we, we.q.At(lane, k))
 		}
 	}
+	we.askedKept = len(we.asked)
 }
 
 // holdsStopAsk says whether q holds a node's ask of g that stop-pull drops. Under the end's lock.
@@ -363,7 +390,8 @@ func (w *Writer) open(end End) {
 	if w.ends[end] == nil {
 		w.ends[end] = &writerEnd{end: end, owed: make(groupSet, 4), pushed: make(groupSet, 4),
 			sentTo: groupSet{}, offeredTo: make(groupSet, 4), joined: map[TypeID]bool{},
-			wake: make(chan struct{}, 1), urgent: make(chan struct{}, 1), asked: make(map[GroupID]struct{}, 4)}
+			wake: make(chan struct{}, 1), urgent: make(chan struct{}, 1), asked: make(map[GroupID]struct{}, 4),
+			pushQ: make(groupSet, 4)}
 		w.peerHas[end] = make(groupSet, 4)
 	}
 }
@@ -382,6 +410,7 @@ func (w *Writer) attach(end End, q Queue) QueueRef {
 	we.ref, we.q = ref, q
 	reports := w.retire(we, old, oldQ)
 	startAsked(we) // after the retire, which empties the queue replaced, if q is that queue again
+	startPushQ(we)
 	held := we.grant
 	we.grant = nil
 	we.mu.Unlock()
@@ -415,6 +444,9 @@ func (w *Writer) detach(ref QueueRef) {
 		reports = w.retire(we, ref, we.q)
 		we.q = nil
 		clear(we.asked)
+		we.askedKept = 0
+		clear(we.pushQ)
+		we.pushQKept = 0
 		held, we.grant = we.grant, nil
 	}
 	we.mu.Unlock()
@@ -478,8 +510,10 @@ func (w *Writer) close(end End) {
 	w.mu.Lock()
 	we := w.ends[end]
 	delete(w.ends, end)
-	for g, b := range w.peerHas[end] {
-		w.dropHolders(g, b)
+	if w.cfg.pickOrder() == PickRarest {
+		for g, b := range w.peerHas[end] {
+			w.dropHolders(g, b)
+		}
 	}
 	delete(w.peerHas, end)
 	w.mu.Unlock()
@@ -490,6 +524,9 @@ func (w *Writer) close(end End) {
 	ref, had := we.ref, we.q != nil
 	we.q = nil
 	clear(we.asked)
+	we.askedKept = 0
+	clear(we.pushQ)
+	we.pushQKept = 0
 	held := we.grant
 	we.grant = nil
 	we.mu.Unlock()
@@ -563,6 +600,12 @@ func (w *Writer) notePeerClaims(end End, g GroupID, n int) {
 	if n <= 0 {
 		return
 	}
+	if w.cfg.pickOrder() != PickRarest { // the counts serve PickRarest alone
+		for i := range n {
+			m.set(g, uint32(i))
+		}
+		return
+	}
 	hc := w.holders[g]
 	hc.grow(n)
 	for i := range n {
@@ -615,6 +658,7 @@ func (w *Writer) forgetGroup(g GroupID) {
 		delete(we.sentTo, g)
 		delete(we.offeredTo, g)
 		pruneAsked(we, g)
+		prunePushQ(we)
 		ref, attached := we.ref, we.q != nil
 		we.mu.Unlock()
 		if forgetting && attached {
@@ -752,14 +796,17 @@ func (w *Writer) forgetExpired(g GroupID) {
 
 // pruneAsked is g's expiry at we.asked: g goes when the queue holds no ask of g that stop-pull
 // drops, since no drop of g's asks may come to take it out, and stays while the queue holds one.
-// Groups left there by asks that a pop took out are cleared by making the set again from the queue
-// once it holds more than askedRebuild groups. Under we's lock.
+// Groups left there by asks that a pop took out are cleared by making the set again from the queue,
+// in a map of its own so that the old one's room goes too, once it holds more than askedRebuild
+// groups and twice what it held when last made. Under we's lock.
 func pruneAsked(we *writerEnd, g GroupID) {
+	if len(we.asked) > max(askedRebuild, 2*we.askedKept) {
+		we.asked = make(map[GroupID]struct{}, 4)
+		startAsked(we)
+		return
+	}
 	if _, ok := we.asked[g]; ok && !holdsStopAsk(we.q, g) {
 		delete(we.asked, g)
-	}
-	if len(we.asked) > askedRebuild {
-		startAsked(we)
 	}
 }
 
@@ -1145,6 +1192,7 @@ func (w *Writer) admitted(we *writerEnd, it EntryItem) {
 	if c, ok := it.chunk(); ok && it.Marks&MarkPush != 0 {
 		we.pushed.set(c.Group, c.Index)
 		we.owed.clear(c.Group, c.Index)
+		we.pushQ.set(c.Group, c.Index)
 	}
 	if j, ok := it.Msg.(Join); ok {
 		we.joined[j.ObjectType] = true
@@ -1197,7 +1245,7 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 // left unwritten. Under we's lock; it takes the queue's.
 func (w *Writer) pushQueued(we *writerEnd, g GroupID, i uint32) bool {
 	q := we.q
-	if q == nil {
+	if q == nil || !we.pushQ.has(g, i) { // no push of the chunk entered the queue since the last look
 		return false
 	}
 	q.Lock()
@@ -1211,7 +1259,44 @@ func (w *Writer) pushQueued(we *writerEnd, g GroupID, i uint32) bool {
 			}
 		}
 	}
+	we.pushQ.clear(g, i)
 	return false
+}
+
+// notePush adds the chunk of it to we.pushQ when it is a push. Under we's lock.
+func notePush(we *writerEnd, it EntryItem) {
+	if c, ok := it.chunk(); ok && it.Marks&MarkPush != 0 {
+		we.pushQ.set(c.Group, c.Index)
+	}
+}
+
+// startPushQ makes we.pushQ again from what we's queue holds. Under we's lock; it takes the queue's.
+func startPushQ(we *writerEnd) {
+	clear(we.pushQ)
+	we.pushQKept = 0
+	if we.q == nil {
+		return
+	}
+	we.q.Lock()
+	defer we.q.Unlock()
+	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
+		for k := range we.q.Len(lane) {
+			for _, it := range we.q.At(lane, k).Items {
+				notePush(we, it)
+			}
+		}
+	}
+	we.pushQKept = len(we.pushQ)
+}
+
+// prunePushQ is a group's expiry at we.pushQ: the set is made again from the queue, in a map of its
+// own, once it holds more than askedRebuild groups and twice what it held when last made. Under
+// we's lock.
+func prunePushQ(we *writerEnd) {
+	if len(we.pushQ) > max(askedRebuild, 2*we.pushQKept) {
+		we.pushQ = make(groupSet, 4)
+		startPushQ(we)
+	}
 }
 
 // unpush takes index i of g out of what was pushed to we's peer, and owes it as an offer when the
@@ -1996,6 +2081,7 @@ func (w *Writer) queueOwed(we *writerEnd) {
 		if !res.Stored {
 			break
 		}
+		notePush(we, it)
 		we.owedAnswers = we.owedAnswers[1:]
 	}
 }
