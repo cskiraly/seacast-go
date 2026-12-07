@@ -92,10 +92,10 @@ func TestOwnOrder(t *testing.T) {
 	}
 }
 
-// offerEnv is a node for onOffer, over a group of 8 indices. draws are Intn's answers in turn;
+// fakeOfferEnv is a node for onOffer, over a group of 8 indices. draws are Intn's answers in turn;
 // without them Intn keeps the order. limit is the asks after which the offerer is over an IHAVE
 // limit; 0 is none.
-type offerEnv struct {
+type fakeOfferEnv struct {
 	expired, refused, deferred, parked bool
 	unwanted, held, gated, tied, open  []uint32
 	draws                              []int
@@ -104,28 +104,28 @@ type offerEnv struct {
 	faults                             []Fault
 }
 
-func (e *offerEnv) Expired(GroupID) bool          { return e.expired }
-func (e *offerEnv) IndexCount(GroupID) int        { return 8 }
-func (e *offerEnv) Admitted(string, GroupID) bool { return !e.refused }
-func (e *offerEnv) Deferred(string, Have) bool {
+func (e *fakeOfferEnv) Expired(GroupID) bool          { return e.expired }
+func (e *fakeOfferEnv) IndexCount(GroupID) int        { return 8 }
+func (e *fakeOfferEnv) Admitted(string, GroupID) bool { return !e.refused }
+func (e *fakeOfferEnv) Deferred(string, Have) bool {
 	e.deferCalls++
 	return e.deferred
 }
-func (e *offerEnv) Wants(_ GroupID, i uint32) bool { return !slices.Contains(e.unwanted, i) }
-func (e *offerEnv) Holds(_ GroupID, i uint32) bool { return slices.Contains(e.held, i) }
-func (e *offerEnv) AddOffer(_ string, _ GroupID, i uint32) {
+func (e *fakeOfferEnv) Wants(_ GroupID, i uint32) bool { return !slices.Contains(e.unwanted, i) }
+func (e *fakeOfferEnv) Holds(_ GroupID, i uint32) bool { return slices.Contains(e.held, i) }
+func (e *fakeOfferEnv) AddOffer(_ string, _ GroupID, i uint32) {
 	e.added = append(e.added, i)
 }
-func (e *offerEnv) Gated(_ GroupID, i uint32) bool          { return slices.Contains(e.gated, i) }
-func (e *offerEnv) Tied(_ string, _ GroupID, i uint32) bool { return slices.Contains(e.tied, i) }
-func (e *offerEnv) Parked(string, GroupID) bool             { return e.parked }
-func (e *offerEnv) LastResort(_ GroupID, i uint32) {
+func (e *fakeOfferEnv) Gated(_ GroupID, i uint32) bool          { return slices.Contains(e.gated, i) }
+func (e *fakeOfferEnv) Tied(_ string, _ GroupID, i uint32) bool { return slices.Contains(e.tied, i) }
+func (e *fakeOfferEnv) Parked(string, GroupID) bool             { return e.parked }
+func (e *fakeOfferEnv) LastResort(_ GroupID, i uint32) {
 	e.lastResort = append(e.lastResort, i)
 }
-func (e *offerEnv) Outstanding(_ string, _ GroupID, i uint32) bool {
+func (e *fakeOfferEnv) Outstanding(_ string, _ GroupID, i uint32) bool {
 	return slices.Contains(e.open, i)
 }
-func (e *offerEnv) Intn(n int) int {
+func (e *fakeOfferEnv) Intn(n int) int {
 	if len(e.draws) == 0 {
 		return n - 1
 	}
@@ -133,12 +133,12 @@ func (e *offerEnv) Intn(n int) int {
 	e.draws = e.draws[1:]
 	return d % n
 }
-func (e *offerEnv) OverLimits(string) bool { return e.limit > 0 && e.asked >= e.limit }
-func (e *offerEnv) HoldBack(_ string, _ GroupID, i uint32) {
+func (e *fakeOfferEnv) OverLimits(string) bool { return e.limit > 0 && e.asked >= e.limit }
+func (e *fakeOfferEnv) HoldBack(_ string, _ GroupID, i uint32) {
 	e.heldBack = append(e.heldBack, i)
 }
-func (e *offerEnv) Asked(string)            { e.asked++ }
-func (e *offerEnv) Fault(_ string, f Fault) { e.faults = append(e.faults, f) }
+func (e *fakeOfferEnv) Asked(string)            { e.asked++ }
+func (e *fakeOfferEnv) Fault(_ string, f Fault) { e.faults = append(e.faults, f) }
 
 // TestOnOffer: on_offer's checks in the spec's order, each against the one before it, the
 // candidates' draw, the IHAVE limit and may_ask. Every case is an offer from a.
@@ -147,7 +147,7 @@ func TestOnOffer(t *testing.T) {
 	now, w := time.Unix(100, 0), 200*time.Millisecond
 	type c struct {
 		name       string
-		env        offerEnv
+		env        fakeOfferEnv
 		before     []uint32      // indices asked of b before
 		beforeAt   time.Duration // that long before now
 		offer      []uint32
@@ -159,21 +159,21 @@ func TestOnOffer(t *testing.T) {
 		deferCalls int
 	}
 	for _, k := range []c{
-		{name: "expired, before the check", env: offerEnv{expired: true}, offer: []uint32{1, 9}},
+		{name: "expired, before the check", env: fakeOfferEnv{expired: true}, offer: []uint32{1, 9}},
 		{name: "invalid", offer: []uint32{1, 8}, faults: 1},
-		{name: "invalid, before the admission", env: offerEnv{refused: true}, offer: []uint32{8}, faults: 1},
-		{name: "not admitted, before the deferral", env: offerEnv{refused: true}, offer: []uint32{1}},
-		{name: "deferred", env: offerEnv{deferred: true}, offer: []uint32{1}, deferCalls: 1},
-		{name: "plain: not wanted, held", env: offerEnv{unwanted: []uint32{5}, held: []uint32{4}},
+		{name: "invalid, before the admission", env: fakeOfferEnv{refused: true}, offer: []uint32{8}, faults: 1},
+		{name: "not admitted, before the deferral", env: fakeOfferEnv{refused: true}, offer: []uint32{1}},
+		{name: "deferred", env: fakeOfferEnv{deferred: true}, offer: []uint32{1}, deferCalls: 1},
+		{name: "plain: not wanted, held", env: fakeOfferEnv{unwanted: []uint32{5}, held: []uint32{4}},
 			offer: []uint32{1, 2, 3, 4, 5, 6}, asks: []uint32{1, 2, 3, 6}, added: []uint32{1, 2, 3, 6}, deferCalls: 1},
-		{name: "the draw", env: offerEnv{draws: []int{0, 0, 0}}, offer: []uint32{1, 2, 3, 6},
+		{name: "the draw", env: fakeOfferEnv{draws: []int{0, 0, 0}}, offer: []uint32{1, 2, 3, 6},
 			asks: []uint32{2, 3, 6, 1}, added: []uint32{1, 2, 3, 6}, deferCalls: 1},
 		{name: "gated, tied, open: recorded, not asked",
-			env:   offerEnv{gated: []uint32{1}, tied: []uint32{2}, open: []uint32{3}},
+			env:   fakeOfferEnv{gated: []uint32{1}, tied: []uint32{2}, open: []uint32{3}},
 			offer: []uint32{1, 2, 3, 6}, asks: []uint32{6}, added: []uint32{1, 2, 3, 6}, deferCalls: 1},
-		{name: "parked: the last resort", env: offerEnv{parked: true}, offer: []uint32{1, 2},
+		{name: "parked: the last resort", env: fakeOfferEnv{parked: true}, offer: []uint32{1, 2},
 			added: []uint32{1, 2}, lastResort: []uint32{1, 2}, deferCalls: 1},
-		{name: "the IHAVE limit", env: offerEnv{limit: 2}, offer: []uint32{1, 2, 3},
+		{name: "the IHAVE limit", env: fakeOfferEnv{limit: 2}, offer: []uint32{1, 2, 3},
 			asks: []uint32{1, 2}, added: []uint32{1, 2, 3}, heldBack: []uint32{3}, deferCalls: 1},
 		{name: "in flight", before: []uint32{2}, beforeAt: 100 * time.Millisecond, offer: []uint32{1, 2},
 			asks: []uint32{1}, added: []uint32{1, 2}, deferCalls: 1},

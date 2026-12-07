@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// fakeBeyondEnv is a BeyondEnv that logs the asks unqueued and the promises closed, by tie_test's
+// fakeBeyondEnv is a beyondEnv that logs the asks unqueued and the promises closed, by tie_test's
 // group names, and closes the offers as a binding's close_promises does.
 type fakeBeyondEnv struct {
 	offers *Offers[string]

@@ -9,7 +9,7 @@ import (
 // acknowledgement once per chunk, offered to the pool's peers not planned to be pushed it; the
 // plan and the holding kept apart from the caller's slices.
 func TestOrigin(t *testing.T) {
-	var o Origin[string]
+	var o origin[string]
 	targets := []string{"a"}
 	o.Plan(0, targets)
 	targets[0] = "z" // the caller's slice changes after the plan
@@ -105,7 +105,7 @@ func TestOriginClaims(t *testing.T) {
 // TestOriginDropBeyond: drop_beyond at n takes the acknowledgements and the plans at or beyond n, n
 // itself among them, and keeps those below it.
 func TestOriginDropBeyond(t *testing.T) {
-	var o Origin[int]
+	var o origin[int]
 	for _, i := range []uint32{1, 3, 4, 9} {
 		o.Plan(i, []int{7})
 	}

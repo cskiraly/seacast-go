@@ -6,8 +6,8 @@ import "slices"
 // the node's own holding goes to (§4.2's fill). The window's room, the source's acknowledgement
 // and the claims' deferral are the node's other parts; on_holding reaches them through its env.
 
-// HoldingEnv is what on_holding reads of the node and asks of it.
-type HoldingEnv[P comparable] interface {
+// holdingEnv is what on_holding reads of the node and asks of it.
+type holdingEnv[P comparable] interface {
 	// Expired says whether g is past its active lifetime.
 	Expired(g GroupID) bool
 	// IndexCount is g's count of indices once its descriptor is known, else 0.
@@ -32,7 +32,7 @@ type HoldingEnv[P comparable] interface {
 
 // Absorb ORs bits into p's holding of g, keeps its two claims once set, and refreshes its lifetime
 // to ttl. It returns the indices p newly holds, in order.
-func (h PeerHoldings[P]) Absorb(p P, g GroupID, bits Bits, claimAll, complete bool, ttl int) []uint32 {
+func (h peerHoldings[P]) Absorb(p P, g GroupID, bits Bits, claimAll, complete bool, ttl int) []uint32 {
 	e := h.Entry(p, g)
 	e.TTL = ttl
 	e.ClaimAll = e.ClaimAll || claimAll
@@ -47,7 +47,7 @@ func (h PeerHoldings[P]) Absorb(p P, g GroupID, bits Bits, claimAll, complete bo
 // source, and each index it held already frees the room of a copy written to it since. It returns
 // the indices p newly holds, in order. The spec's holders, each index's distinct live holders, are
 // the peers' holdings themselves here: forward counts them from h.
-func (h PeerHoldings[P]) OnHolding(env HoldingEnv[P], p P, m Have) []uint32 {
+func (h peerHoldings[P]) OnHolding(env holdingEnv[P], p P, m Have) []uint32 {
 	g := m.Group
 	if env.Expired(g) {
 		return nil

@@ -185,7 +185,7 @@ func newCellProbeRigHost(t *testing.T, wrap func(meshDecodeHost) Host) *probeRig
 	}
 	pr.drain("a", nil)
 	pr.drain("c", nil)
-	if s := pr.n.m.Lookup(pr.g); s == nil || s.State != Complete || s.ReconsiderAt.IsZero() {
+	if s := pr.n.m.Lookup(pr.g); s == nil || s.State != groupComplete || s.ReconsiderAt.IsZero() {
 		t.Fatalf("row 0 after cells 0 to 3: %+v, want COMPLETE with its duty armed", s)
 	}
 	return pr

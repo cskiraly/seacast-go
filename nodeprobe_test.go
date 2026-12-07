@@ -58,7 +58,7 @@ func newProbeRig(t *testing.T, cfg Config, later time.Duration) *probeRig {
 	}
 	r.drain("a", nil)
 	r.drain("c", nil)
-	if s := r.n.m.Lookup(pr.g); s == nil || s.State != Complete || !s.ReconsiderAt.Equal(pr.t0.Add(later)) {
+	if s := r.n.m.Lookup(pr.g); s == nil || s.State != groupComplete || !s.ReconsiderAt.Equal(pr.t0.Add(later)) {
 		t.Fatalf("the group after chunks 0 to 3: %+v, want COMPLETE with its duty at t0 + %v", s, later)
 	}
 	return pr
@@ -423,7 +423,7 @@ func TestNodeClaimBeforeArming(t *testing.T) {
 	pr.drain("a", nil)
 	pr.drain("c", nil)
 	t1 := pr.now
-	if s := pr.n.m.Lookup(g2); s.State != Complete || !s.ReconsiderAt.Equal(t1.Add(2*time.Second)) || pr.n.probes[g2] != nil {
+	if s := pr.n.m.Lookup(g2); s.State != groupComplete || !s.ReconsiderAt.Equal(t1.Add(2*time.Second)) || pr.n.probes[g2] != nil {
 		t.Fatalf("at the completion: %+v, probe %+v; want COMPLETE, the duty at +2s, no probe", s, pr.n.probes[g2])
 	}
 	pr.advance(2 * time.Second)

@@ -9,9 +9,9 @@ import "cmp"
 // (drop_outside) and what was offered meanwhile and is not held is asked for (the ledger). Level 1,
 // the offers, the asks and the retry stay the binding's.
 
-// GateEnv is what the gate's opening reads of the node and asks of it: a release's, and the resume,
+// gateEnv is what the gate's opening reads of the node and asks of it: a release's, and the resume,
 // the asks that came before the gate, and the ledger.
-type GateEnv[P cmp.Ordered] interface {
+type gateEnv[P cmp.Ordered] interface {
 	ReleaseEnv[P]
 	// Resume is on_validated(p, c, validate_chunk(c)) for w, a copy kept while the gate was closed.
 	Resume(w Waiting[P])
@@ -29,7 +29,7 @@ type GateEnv[P cmp.Ordered] interface {
 // store kept for the groups gate selects resume level 1, in the order they came; the ties to those
 // groups release (Ties.Release); then, for each of groups in turn, the asks that came before the
 // gate are tested, and each index of its ledger is retried (retry_offer).
-func openGate[P cmp.Ordered](env GateEnv[P], pending *Pending[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool,
+func openGate[P cmp.Ordered](env gateEnv[P], pending *Pending[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool,
 	groups []GroupID) {
 	for _, w := range pending.Resume(root, gate) {
 		env.Resume(w)
@@ -41,7 +41,7 @@ func openGate[P cmp.Ordered](env GateEnv[P], pending *Pending[P], ties *Ties[P],
 // host that resumes them through its own pipeline runs after them): the ties to the groups gate
 // selects release, and then, for each of groups in turn, the asks that came before the gate are
 // tested and each index of its ledger is retried.
-func releaseGate[P cmp.Ordered](env GateEnv[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool, groups []GroupID) {
+func releaseGate[P cmp.Ordered](env gateEnv[P], ties *Ties[P], root [32]byte, gate func(GroupID) bool, groups []GroupID) {
 	ties.Release(env, root, gate)
 	for _, g := range groups {
 		env.DropOutside(g)

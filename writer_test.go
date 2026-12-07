@@ -6,24 +6,24 @@ import (
 	"testing"
 )
 
-// queued is one entry of a queue for Rarest: its holders and kind.
+// queued is one entry of a queue for rarest: its holders and kind.
 type queued struct {
 	holders int
-	kind    EntryKind
+	kind    entryKind
 }
 
 type entries []queued
 
 func (e entries) rarest() int {
-	return Rarest(len(e), func(i int) (int, EntryKind) { return e[i].holders, e[i].kind })
+	return rarest(len(e), func(i int) (int, entryKind) { return e[i].holders, e[i].kind })
 }
 
-// TestRarest is §7.2's rarest: the fewest holders first, the earliest on a tie, never past a Stop, and a Skip
-// never chosen.
+// TestRarest is §7.2's rarest: the fewest holders first, the earliest on a tie, never past an entryStop, and an
+// entrySkip never chosen.
 func TestRarest(t *testing.T) {
-	c := func(h int) queued { return queued{h, Candidate} }
-	skip := func(h int) queued { return queued{h, Skip} }
-	stop := queued{0, Stop}
+	c := func(h int) queued { return queued{h, entryCandidate} }
+	skip := func(h int) queued { return queued{h, entrySkip} }
+	stop := queued{0, entryStop}
 	for _, tc := range []struct {
 		name string
 		q    entries
@@ -83,7 +83,7 @@ func TestProjected(t *testing.T) {
 		{"the smallest fan-in", bitsOf(0, 1), bitsOf(2), 1, math.MinInt, false},
 		{"nothing known", nil, nil, 1, 2, false},
 	} {
-		if got := Projected(tc.has, tc.sent, tc.need, tc.fanIn); got != tc.want {
+		if got := projected(tc.has, tc.sent, tc.need, tc.fanIn); got != tc.want {
 			t.Errorf("%s: Projected = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -94,14 +94,14 @@ func TestProjected(t *testing.T) {
 func TestOwedOffer(t *testing.T) {
 	owed, pushed, has, carried := bitsOf(0, 1, 2, 3, 4, 9), bitsOf(1), bitsOf(2, 7), []uint32{3, 8}
 	owed0, pushed0, has0, carried0 := slices.Clone(owed), slices.Clone(pushed), slices.Clone(has), slices.Clone(carried)
-	got := OwedOffer(owed, pushed, has, carried)
+	got := owedOffer(owed, pushed, has, carried)
 	if want := []uint32{0, 4, 9}; !slices.Equal(got.Indices(), want) {
 		t.Errorf("OwedOffer = %v, want %v", got.Indices(), want)
 	}
 	if !slices.Equal(owed, owed0) || !slices.Equal(pushed, pushed0) || !slices.Equal(has, has0) || !slices.Equal(carried, carried0) {
 		t.Errorf("OwedOffer changed its arguments: owed %v pushed %v has %v carried %v", owed.Indices(), pushed.Indices(), has.Indices(), carried)
 	}
-	got = OwedOffer(owed, nil, nil, nil)
+	got = owedOffer(owed, nil, nil, nil)
 	if !slices.Equal(got.Indices(), owed.Indices()) {
 		t.Errorf("OwedOffer with nothing to take out = %v, want %v", got.Indices(), owed.Indices())
 	}
@@ -110,7 +110,7 @@ func TestOwedOffer(t *testing.T) {
 	if !slices.Equal(owed, owed0) {
 		t.Errorf("OwedOffer with nothing to take out shares owed's storage: owed %v after its result changed", owed.Indices())
 	}
-	if got := OwedOffer(nil, pushed, has, []uint32{1}); got.Count() != 0 {
+	if got := owedOffer(nil, pushed, has, []uint32{1}); got.Count() != 0 {
 		t.Errorf("OwedOffer with nothing owed = %v, want none", got.Indices())
 	}
 }

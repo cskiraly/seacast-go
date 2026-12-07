@@ -14,7 +14,7 @@ func TestPaceStale(t *testing.T) {
 		d    time.Duration
 		want bool
 	}{{-time.Second, false}, {0, false}, {hb - 1, false}, {hb, true}, {hb + 1, true}, {time.Hour, true}} {
-		if got := PaceStale(at, at.Add(c.d), hb); got != c.want {
+		if got := paceStale(at, at.Add(c.d), hb); got != c.want {
 			t.Errorf("PaceStale %v after: %v, want %v", c.d, got, c.want)
 		}
 	}
@@ -22,7 +22,7 @@ func TestPaceStale(t *testing.T) {
 
 // paceString writes a job as "peer chunks queued", its chunks as gossipString writes them and its
 // time from t0.
-func paceString(j PaceJob[string], g, h GroupID, t0 time.Time) string {
+func paceString(j paceJob[string], g, h GroupID, t0 time.Time) string {
 	return fmt.Sprintf("%s %s %v", j.Peer, gossipString(j.IDs, g, h), j.At.Sub(t0))
 }
 
@@ -36,11 +36,11 @@ func TestPaceQueue(t *testing.T) {
 	gi.Set(0)
 	gi.Set(1)
 	hi.Set(2)
-	ids := []GroupBits{{g, gi}, {h, hi}}
-	var pq PaceQueue[string]
+	ids := []groupBits{{g, gi}, {h, hi}}
+	var pq paceQueue[string]
 	pq.Push("a", ids, t0)
 	pq.Push("b", ids, t0)
-	pq.Push("c", []GroupBits{{g, gi}}, t0.Add(hb/2))
+	pq.Push("c", []groupBits{{g, gi}}, t0.Add(hb/2))
 	pq.Push("e", ids, t0)
 	pq.Push("d", ids, t0.Add(hb/2))
 	pq.Discard(g)
@@ -75,18 +75,18 @@ func (e fakePaceEnv) Connected(p string) bool { return p != e.gone }
 func TestOnPaceTick(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	t0, hb := time.Unix(10, 0), 700*time.Millisecond
-	peers, pushed := PeerHoldings[string]{}, Pushes[string]{}
+	peers, pushed := peerHoldings[string]{}, pushes[string]{}
 	var held, both Bits
 	held.Set(0)
 	both.Set(0)
 	both.Set(1)
 	peers.Absorb("q", g, held, false, false, 1)
 	env := fakePaceEnv{fakeGossipEnv: &fakeGossipEnv{}, gone: "x"}
-	var pq PaceQueue[string]
-	pq.Push("x", []GroupBits{{g, both}}, t0)
-	pq.Push("q", []GroupBits{{g, both}}, t0)
-	pq.Push("q", []GroupBits{{g, held}}, t0)
-	pq.Push("r", []GroupBits{{g, held}}, t0)
+	var pq paceQueue[string]
+	pq.Push("x", []groupBits{{g, both}}, t0)
+	pq.Push("q", []groupBits{{g, both}}, t0)
+	pq.Push("q", []groupBits{{g, held}}, t0)
+	pq.Push("r", []groupBits{{g, held}}, t0)
 	var got []string
 	for range 4 {
 		env.offers = nil
@@ -128,17 +128,17 @@ func (e *targetGossipEnv) AnnounceAll(p string, offers []Have) {
 func TestGossipTargets(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	h := NewGroupID(TypePayload, [32]byte{8}, 0)
-	newEnv := func(batch bool) (*targetGossipEnv, *GossipHistory) {
+	newEnv := func(batch bool) (*targetGossipEnv, *gossipHistory) {
 		env := &targetGossipEnv{fakeGossipEnv: &fakeGossipEnv{eligible: []string{"a", "b", "c", "d"}},
 			to: map[string][]GroupID{"a": {g}, "b": {g, h}, "d": {h}}, batch: batch, names: map[GroupID]string{g: "g", h: "h"}}
-		var x GossipHistory
+		var x gossipHistory
 		x.Put(g, 0)
 		x.Put(h, 1)
 		return env, &x
 	}
 	for _, batch := range []bool{false, true} {
 		env, x := newEnv(batch)
-		heartbeatGossip(env, x, PeerHoldings[string]{}, Pushes[string]{}, 1, 1, 2)
+		heartbeatGossip(env, x, peerHoldings[string]{}, pushes[string]{}, 1, 1, 2)
 		want := []string{"a g[0]", "b g[0]", "b h[1]", "d h[1]"}
 		if batch {
 			want = []string{"a g[0]", "b g[0] h[1] (together)", "d h[1]"}
@@ -148,7 +148,7 @@ func TestGossipTargets(t *testing.T) {
 		}
 	}
 	env, x := newEnv(false)
-	var pq PaceQueue[string]
+	var pq paceQueue[string]
 	t0, hb := time.Unix(10, 0), 700*time.Millisecond
 	paceHeartbeat(env, x, &pq, t0, 1, 1, 2)
 	var got []string
@@ -195,8 +195,8 @@ func TestPaceHeartbeat(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	t0, hb := time.Unix(10, 0), 700*time.Millisecond
 	env := &fakeGossipEnv{eligible: []string{"a", "b", "c", "d", "e"}}
-	var x GossipHistory
-	var pq PaceQueue[string]
+	var x gossipHistory
+	var pq paceQueue[string]
 	x.Put(g, 0)
 	all := func(string) bool { return true }
 	for beat, want := range [][]string{

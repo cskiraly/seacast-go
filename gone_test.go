@@ -12,7 +12,7 @@ import (
 // left empty; q's all stays, and A1's time asked too, so another ask of it waits for the window.
 func TestPeerGone(t *testing.T) {
 	at := time.Unix(100, 0)
-	s := PeerState[string]{Holdings: PeerHoldings[string]{}, Pushes: Pushes[string]{}, Offers: &Offers[string]{},
+	s := peerState[string]{Holdings: peerHoldings[string]{}, Pushes: pushes[string]{}, Offers: &Offers[string]{},
 		Asks: &Asks[string]{}, LastResorts: &LastResorts[string]{}, Promises: &Promises[string]{},
 		IHave: &IHaveLimits[string]{}, Ties: &Ties[string]{}}
 	for _, p := range []string{"p", "q"} {

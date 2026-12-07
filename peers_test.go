@@ -14,7 +14,7 @@ func TestPeerHoldings(t *testing.T) {
 	k2[0] = 1
 	g, h := NewGroupID(TypePayload, k1, 0), NewGroupID(TypePayload, k2, 0)
 
-	ph := PeerHoldings[string]{}
+	ph := peerHoldings[string]{}
 	if ph.Of("a", g) != nil || len(ph) != 0 {
 		t.Fatal("a read made an entry")
 	}
@@ -61,7 +61,7 @@ func TestPeerHoldings(t *testing.T) {
 		t.Fatal("Forget dropped the wrong peer")
 	}
 
-	pu := Pushes[string]{}
+	pu := pushes[string]{}
 	e, made := pu.Entry("a", g)
 	if !made || pu.Of("a", g) != e {
 		t.Fatal("a first push entry not made")

@@ -12,16 +12,16 @@ import "slices"
 // At SOURCE_OFFERS = PUBLISH (Config.SourceOffersPublish) the holding names the chunks written so
 // far instead (Written), the offers leave at publish, and an acknowledgement does nothing.
 
-// Origin is the source's state for one group it publishes (origin[g], planned[g] and led). The
+// origin is the source's state for one group it publishes (origin[g], planned[g] and led). The
 // zero value is ready to use.
-type Origin[P comparable] struct {
+type origin[P comparable] struct {
 	acked   Bits
 	planned map[uint32][]P
 	led     map[P]bool
 }
 
 // Plan records the peers chunk i is to be pushed to.
-func (o *Origin[P]) Plan(i uint32, targets []P) {
+func (o *origin[P]) Plan(i uint32, targets []P) {
 	if o.planned == nil {
 		o.planned = map[uint32][]P{}
 	}
@@ -31,7 +31,7 @@ func (o *Origin[P]) Plan(i uint32, targets []P) {
 // Lead is the holding to send p just before its first chunk from the source, chunk i: the chunks
 // acknowledged and i. ok is false once p has had its lead: it goes once per peer, whether or not
 // the queue admits it.
-func (o *Origin[P]) Lead(p P, i uint32) (b Bits, ok bool) {
+func (o *origin[P]) Lead(p P, i uint32) (b Bits, ok bool) {
 	if o.led[p] {
 		return nil, false
 	}
@@ -47,7 +47,7 @@ func (o *Origin[P]) Lead(p P, i uint32) (b Bits, ok bool) {
 // Ack is origin_acked(g, i): chunk i is acknowledged. newly is false for a chunk acknowledged
 // before, which does nothing more. A chunk newly acknowledged joins the holding, which the binding
 // sends to the suppression scope, and is offered to the peers of pool not planned to be pushed it.
-func (o *Origin[P]) Ack(i uint32, pool []P) (offer []P, newly bool) {
+func (o *origin[P]) Ack(i uint32, pool []P) (offer []P, newly bool) {
 	if o.acked.Has(i) {
 		return nil, false
 	}
@@ -62,7 +62,7 @@ func (o *Origin[P]) Ack(i uint32, pool []P) (offer []P, newly bool) {
 
 // Written is origin_written(g, i) at SOURCE_OFFERS = PUBLISH: chunk i left for the first time, and
 // joins the holding. newly is false for a chunk the holding names already.
-func (o *Origin[P]) Written(i uint32) (newly bool) {
+func (o *origin[P]) Written(i uint32) (newly bool) {
 	if o.acked.Has(i) {
 		return false
 	}
@@ -72,7 +72,7 @@ func (o *Origin[P]) Written(i uint32) (newly bool) {
 
 // DropBeyond is drop_beyond for the group's state once its count n is known: an acknowledgement
 // or a plan of an index at or beyond n goes, so the holding names no index the group lacks.
-func (o *Origin[P]) DropBeyond(n uint32) {
+func (o *origin[P]) DropBeyond(n uint32) {
 	for _, i := range o.acked.Indices() {
 		if i >= n {
 			o.acked.Clear(i)
@@ -87,7 +87,7 @@ func (o *Origin[P]) DropBeyond(n uint32) {
 }
 
 // Acked is the holding's bitmap, a copy: the chunks acknowledged so far.
-func (o *Origin[P]) Acked() Bits { return slices.Clone(o.acked) }
+func (o *origin[P]) Acked() Bits { return slices.Clone(o.acked) }
 
 // originClaims is holding_of's two claims (§1.5) for a holding bits of a group of n indices the
 // node publishes: both once it names every chunk, neither before, nor while n is unknown (0). It

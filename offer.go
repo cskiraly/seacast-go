@@ -138,8 +138,8 @@ func ownOrder[P cmp.Ordered](ps []P, rank func(P) uint64) []P {
 	return ps
 }
 
-// OfferEnv is what on_offer reads of the node and asks of it.
-type OfferEnv[P comparable] interface {
+// offerEnv is what on_offer reads of the node and asks of it.
+type offerEnv[P comparable] interface {
 	// Expired says whether g is past its active lifetime.
 	Expired(g GroupID) bool
 	// IndexCount is g's count of indices once its descriptor is known, else 0.
@@ -182,7 +182,7 @@ type OfferEnv[P comparable] interface {
 // onOffer is on_offer: m, an offer from p. It returns the indices to ask of p now, in the order
 // drawn. The candidates are offerCandidates', taken in a random order (drawOrder): over an IHAVE
 // limit each is held back, and otherwise it is asked if MayAsk allows.
-func onOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time.Time, window time.Duration) []uint32 {
+func onOffer[P comparable](env offerEnv[P], asks *Asks[P], p P, m Have, now time.Time, window time.Duration) []uint32 {
 	cands := offerCandidates(env, p, m)
 	drawOrder(cands, env)
 	g := m.Group
@@ -206,7 +206,7 @@ func onOffer[P comparable](env OfferEnv[P], asks *Asks[P], p P, m Have, now time
 // delay is deferred. Otherwise each index offered that the node wants and doesn't hold goes into
 // the offer table and is a candidate, unless it may not be pulled, p's copy waits for its gate, p
 // is parked for the group (then the last resort), or an ask of it to p is open.
-func offerCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
+func offerCandidates[P comparable](env offerEnv[P], p P, m Have) []uint32 {
 	g := m.Group
 	if env.Expired(g) {
 		return nil
@@ -250,12 +250,12 @@ func offerCandidates[P comparable](env OfferEnv[P], p P, m Have) []uint32 {
 	return cands
 }
 
-// unadmittedCounter is an OfferEnv that counts an offer it did not admit (OfferUnadmitted).
+// unadmittedCounter is an offerEnv that counts an offer it did not admit (OfferUnadmitted).
 type unadmittedCounter interface {
 	offerUnadmitted()
 }
 
-// outstandingFirst is an OfferEnv that passes over an index with an ask of it open to the peer
+// outstandingFirst is an offerEnv that passes over an index with an ask of it open to the peer
 // before it reads the peer's park, so that such an index arms no last resort.
 type outstandingFirst interface {
 	outstandingFirst() bool

@@ -14,7 +14,7 @@ import (
 func (n *Node[P]) env() nodeEnv[P]       { return nodeEnv[P]{n} }
 func (n *Node[P]) relEnv() nodeRelEnv[P] { return nodeRelEnv[P]{n} }
 
-// nodeEnv is the group machine's Env.
+// nodeEnv is the group machine's machineEnv.
 type nodeEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeEnv[P]) Now() time.Time { return e.n.now }
@@ -105,7 +105,7 @@ func (e nodeEnv[P]) SettleByClaims(g GroupID) bool {
 	return n.settleByProbe(g)
 }
 
-// nodeDropEnv is drop_group's DropGroupEnv: the writer discards g's queued traffic, for a group that
+// nodeDropEnv is drop_group's dropGroupEnv: the writer discards g's queued traffic, for a group that
 // expired or whose decode failed, its holdings too with holdings (Config.DiscardHoldings). An
 // expiry's discards are counted.
 type nodeDropEnv struct {
@@ -120,7 +120,7 @@ func (e nodeDropEnv) DiscardQueued(g GroupID) {
 	}
 }
 
-// nodeChunkEnv is on_chunk's ChunkEnv. Level 1 is the type's, and a chunk whose gate is closed is
+// nodeChunkEnv is on_chunk's chunkEnv. Level 1 is the type's, and a chunk whose gate is closed is
 // deferred in the node's Pending, its sender tied through its Ties. A chunk fills each group its
 // type projects it into (Projector), or its own group at its own index. The node forwards it on
 // each axis where its duty is FORWARD (Forward).
@@ -333,7 +333,7 @@ func (e nodeChunkEnv[P]) Open(g GroupID, _ Chunk) {
 
 // dropBeyond is drop_beyond(g) once g's count is known: what named an index of g the count has not
 // goes (dropBeyond), the standing requests of such an index (drop_wants_beyond), and the source's
-// acknowledgements of one (Origin.DropBeyond).
+// acknowledgements of one (origin.DropBeyond).
 func (n *Node[P]) dropBeyond(g GroupID) {
 	c := n.indexCount(g)
 	if c <= 0 {
@@ -347,7 +347,7 @@ func (n *Node[P]) dropBeyond(g GroupID) {
 	}
 }
 
-// nodeBeyondEnv is drop_beyond's BeyondEnv: an ask of the chunk leaves every link's queue, and the
+// nodeBeyondEnv is drop_beyond's beyondEnv: an ask of the chunk leaves every link's queue, and the
 // chunk's promises close as at its arrival.
 type nodeBeyondEnv[P cmp.Ordered] struct{ n *Node[P] }
 
@@ -420,7 +420,7 @@ func (e nodeReleaseEnv[P]) DropOffer(p P, g GroupID, i uint32) {
 	e.n.promises.CloseFrom(g, i, p)
 }
 
-// nodeGateEnv is the gate's opening's GateEnv, and drop_stale_waits' StaleEnv: a release's, a copy
+// nodeGateEnv is the gate's opening's gateEnv, and drop_stale_waits' StaleEnv: a release's, a copy
 // resumed through on_validated with level 1, no ask from before the gate to test, the ledger the
 // chunks offered and not held, in index order (with AskRarest, the rarest first), and its retry,
 // of the ledger's indices and of a dropped tie's, RetryOffer at once, the ask cap holding a first
@@ -445,10 +445,10 @@ func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
 // asked before, of a dropped tie say, is a retry, and the cap doesn't hold it.
 func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
 	env := nodeRetryEnv[P]{n: e.n, why: AskWhyGate, capFirst: true}
-	RetryOffer(env, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
+	retryOffer(env, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
 }
 
-// nodeHoldEnv is on_holding's HoldingEnv: a holding lives HaveTTL heartbeats, and there is no window
+// nodeHoldEnv is on_holding's holdingEnv: a holding lives HaveTTL heartbeats, and there is no window
 // to release. A chunk is acknowledged at its source for a group published with Paced.
 type nodeHoldEnv[P cmp.Ordered] struct{ n *Node[P] }
 
@@ -481,7 +481,7 @@ func (e nodeHoldEnv[P]) OriginAcked(g GroupID, i uint32) {
 	}
 }
 
-// nodeWantEnv is on_want's WantEnv: every link's interest is ALL, so no index is outside, and
+// nodeWantEnv is on_want's wantEnv: every link's interest is ALL, so no index is outside, and
 // SERVE_LIMIT is the config's. No probe is made.
 type nodeWantEnv[P cmp.Ordered] struct{ n *Node[P] }
 
@@ -509,7 +509,7 @@ func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool {
 	return e.n.fr.askID != "" && e.n.cache != nil
 }
 
-// nodeOfferEnv is on_offer's OfferEnv: an offer waits for its group's start delay with
+// nodeOfferEnv is on_offer's offerEnv: an offer waits for its group's start delay with
 // Config.StartDelay, nothing may be pulled once its group's pull stopped or while its gate is
 // closed, and the ties, the promises, the IHAVE limits and what they hold back are the node's. Its
 // draw is the node's.
@@ -584,7 +584,7 @@ func (e nodeOfferEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.addOffer(p, g,
 func (e nodeOfferEnv[P]) LastResort(g GroupID, i uint32)    { e.n.lastResort(g, i) }
 func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i) }
 
-// nodeRetryEnv is retry_offer's RetryEnv, and the last resort's LastResortEnv: the ties, the park and
+// nodeRetryEnv is retry_offer's retryEnv, and the last resort's LastResortEnv: the ties, the park and
 // a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
 // the ordered list). The pull stops as the group machine stops it, and has not started while the
 // group's start delay runs (Config.StartDelay, which arms its timer). An ask counts as made only if the
@@ -685,7 +685,7 @@ func (e nodeRetryEnv[P]) countBeyond(p P, g GroupID, i uint32) {
 	}
 }
 
-// nodeGossipEnv is the heartbeat gossip's GossipEnv, and the paced gossip's PaceEnv. Its eligible
+// nodeGossipEnv is the heartbeat gossip's gossipEnv, and the paced gossip's paceEnv. Its eligible
 // links are those eligible on one of the node's types (gossipEligibleType), and with more than one
 // type, or a type with Custody, a link is offered only the groups it is eligible for
 // (gossipEligible); on a host mesh, those the host's Eligible names. Every group is gossiped (the
@@ -789,7 +789,7 @@ func (e nodeRelEnv[P]) Announce(p P, t TypeID, fam FamilyID, _ Colour) {
 		if g.Type() != t || n.isExpired(g) || n.family(g) != fam {
 			continue
 		}
-		if grp := n.m.Lookup(g); grp != nil && grp.State == Invalid {
+		if grp := n.m.Lookup(g); grp != nil && grp.State == groupInvalid {
 			continue
 		}
 		gs = append(gs, g)
@@ -803,7 +803,7 @@ func (e nodeRelEnv[P]) Announce(p P, t TypeID, fam FamilyID, _ Colour) {
 	}
 }
 
-// nodeSourceEnv is the source's SourceEnv for the group it publishes: its pool is every link, or
+// nodeSourceEnv is the source's sourceEnv for the group it publishes: its pool is every link, or
 // with the node's relations its out-pushees, or every link when it has none, or with Stripe every
 // link, or on a host mesh the host's source pool; a peer's interest is the node's (interest), its
 // choice the node's draws', and a push noted is recorded as pushed.

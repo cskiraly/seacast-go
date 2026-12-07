@@ -44,12 +44,10 @@
 // requests, but most of a sampler's side (coverage, routed requests, the repair sample) is not yet
 // implemented; sampling.go holds what only sampling needs today.
 //
-// # Rule functions (experimental)
+// # Experimental types
 //
-// A binding drives the protocol through [Node] and [Writer]. A few of the node's rules are also
-// exported as functions, with the types they take, for SEACAST's own bindings and research:
-// [PaceStale], [Pick], [Rarest], [Projected], [RankPush], [ChoosePush], [GuardFails], [Known],
-// [WantsFromMe], [ForwardCandidates], [RetryOffer] and [OwedOffer]; [PeerHoldings], [Pushes],
-// [PushChoice], [RetryEnv], [Asks] and [EntryKind]. They carry no compatibility promise: each may
-// change or be removed in any release.
+// A binding drives the protocol through [Node] and [Writer]. Two types of the node's rules are
+// exported too, for SEACAST's own bindings and research: [PushChoice], which [Draws.PushChoice]
+// returns, and [Asks], which [LastResorts.AskParked] takes. They carry no compatibility promise:
+// each may change or be removed in any release.
 package seacast

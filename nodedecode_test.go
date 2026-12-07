@@ -74,7 +74,7 @@ func TestNodeFailedDecodeNotServed(t *testing.T) {
 		names := map[GroupID]string{gc: "c"}
 		h.frame("p", rigCell(gc, 0), rigCell(gc, 1))
 		h.finish(0)
-		if s := h.n.m.Lookup(gc); (s != nil && s.State == Invalid) != fail {
+		if s := h.n.m.Lookup(gc); (s != nil && s.State == groupInvalid) != fail {
 			t.Fatalf("decode failing %v: the column's state %+v", fail, s)
 		}
 		h.drain("q", names)
@@ -130,7 +130,7 @@ func TestNodePublishNoDecode(t *testing.T) {
 	if len(h.jobs) != 0 {
 		t.Errorf("decode jobs after the publish: %d, want none", len(h.jobs))
 	}
-	if s := h.n.m.Lookup(gc); s == nil || s.State != Complete || !s.StopPull {
+	if s := h.n.m.Lookup(gc); s == nil || s.State != groupComplete || !s.StopPull {
 		t.Errorf("the column after the publish: %+v, want complete with its pull stopped", s)
 	}
 	if got := h.decodedEvents(gc); len(got) != 0 {

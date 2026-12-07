@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// fakeDropGroupEnv is a DropGroupEnv that logs the groups whose queued traffic it discards.
+// fakeDropGroupEnv is a dropGroupEnv that logs the groups whose queued traffic it discards.
 type fakeDropGroupEnv struct{ log []string }
 
 func (e *fakeDropGroupEnv) DiscardQueued(g GroupID) { e.log = append(e.log, "discard "+beyondName(g)) }
@@ -14,16 +14,16 @@ func (e *fakeDropGroupEnv) DiscardQueued(g GroupID) { e.log = append(e.log, "dis
 // dropped: its queued traffic goes, A1 leaves the history and both jobs, and B2 stays in each; q's
 // job, left with nothing, stays queued.
 func TestDropGroup(t *testing.T) {
-	var h GossipHistory
+	var h gossipHistory
 	h.Put(tieA, 1)
 	h.Put(tieB, 2)
 	var a, b Bits
 	a.Set(1)
 	b.Set(2)
-	var pq PaceQueue[string]
+	var pq paceQueue[string]
 	at := time.Unix(100, 0)
-	pq.Push("p", []GroupBits{{Group: tieA, Bits: a}, {Group: tieB, Bits: b}}, at)
-	pq.Push("q", []GroupBits{{Group: tieA, Bits: a}}, at)
+	pq.Push("p", []groupBits{{Group: tieA, Bits: a}, {Group: tieB, Bits: b}}, at)
+	pq.Push("q", []groupBits{{Group: tieA, Bits: a}}, at)
 	env := &fakeDropGroupEnv{}
 	dropGroup(env, &h, &pq, tieA)
 	if len(env.log) != 1 || env.log[0] != "discard A" {

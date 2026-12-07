@@ -23,7 +23,7 @@ func TestGossipCount(t *testing.T) {
 }
 
 // gossipString writes Gossip's result as "group:indices" items, g and h named.
-func gossipString(ids []GroupBits, g, h GroupID) string {
+func gossipString(ids []groupBits, g, h GroupID) string {
 	var s []string
 	for _, gb := range ids {
 		name := "?"
@@ -43,7 +43,7 @@ func gossipString(ids []GroupBits, g, h GroupID) string {
 func TestGossipHistory(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	h := NewGroupID(TypePayload, [32]byte{8}, 0)
-	var x GossipHistory
+	var x gossipHistory
 	if !x.Empty() || x.Gossip() != nil {
 		t.Fatalf("a new history: empty %v, gossip %v; want empty, nothing", x.Empty(), x.Gossip())
 	}
@@ -82,7 +82,7 @@ func TestGossipHistory(t *testing.T) {
 	}
 }
 
-// fakeGossipEnv is a GossipEnv that logs its sample sizes and offers. Its draw takes the last n,
+// fakeGossipEnv is a gossipEnv that logs its sample sizes and offers. Its draw takes the last n,
 // and it offers every group but skip; peer q's interest is interest, the others' all.
 type fakeGossipEnv struct {
 	eligible []string
@@ -115,7 +115,7 @@ func TestSendGossip(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	h := NewGroupID(TypePayload, [32]byte{8}, 0)
 	x := NewGroupID(TypePayload, [32]byte{9}, 0)
-	peers, pushed := PeerHoldings[string]{}, Pushes[string]{}
+	peers, pushed := peerHoldings[string]{}, pushes[string]{}
 	var held, all Bits
 	held.Set(0)
 	peers.Absorb("q", g, held, false, false, 1)
@@ -129,12 +129,12 @@ func TestSendGossip(t *testing.T) {
 	}
 	all.Set(4)
 	env := &fakeGossipEnv{skip: x, q: "q", interest: &interest}
-	sendGossip(env, peers, pushed, "q", []GroupBits{{g, all}, {h, held}, {x, all}})
+	sendGossip(env, peers, pushed, "q", []groupBits{{g, all}, {h, held}, {x, all}})
 	if want := []string{"q [2 3]"}; !slices.Equal(env.offers, want) {
 		t.Fatalf("offered %q, want %q", env.offers, want)
 	}
 	env.offers = nil
-	sendGossip(env, peers, pushed, "r", []GroupBits{{g, held}, {x, all}})
+	sendGossip(env, peers, pushed, "r", []groupBits{{g, held}, {x, all}})
 	if want := []string{"r [0]"}; !slices.Equal(env.offers, want) {
 		t.Fatalf("offered %q to r, want %q", env.offers, want)
 	}
@@ -145,11 +145,11 @@ func TestSendGossip(t *testing.T) {
 func TestHeartbeatGossip(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	env := &fakeGossipEnv{eligible: []string{"a", "b", "c", "d", "e"}}
-	var x GossipHistory
+	var x gossipHistory
 	x.Put(g, 0)
 	for beat, want := range [][]string{{"d [0]", "e [0]"}, {"d [0]", "e [0]"}, nil} {
 		env.offers = nil
-		heartbeatGossip(env, &x, PeerHoldings[string]{}, Pushes[string]{}, 1, 0.5, 2)
+		heartbeatGossip(env, &x, peerHoldings[string]{}, pushes[string]{}, 1, 0.5, 2)
 		if !slices.Equal(env.offers, want) {
 			t.Fatalf("heartbeat %d: offered %q, want %q", beat+1, env.offers, want)
 		}

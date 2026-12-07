@@ -53,7 +53,7 @@ func TestOnHoldingIgnored(t *testing.T) {
 		{"not admitted", false, true, holdBits(1), false},
 	} {
 		env := &holdEnv{expired: c.expired, refused: c.refused, joined: true, n: 8}
-		h := PeerHoldings[string]{}
+		h := peerHoldings[string]{}
 		got := h.OnHolding(env, "a", Have{Group: g, Bits: c.bits, ClaimAll: true})
 		var want []Fault
 		if c.fault {
@@ -81,7 +81,7 @@ func TestOnHoldingIgnored(t *testing.T) {
 //  5. empty, no flag: nothing new and no call; both flags kept.
 func TestOnHolding(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{2}, 0)
-	h := PeerHoldings[string]{}
+	h := peerHoldings[string]{}
 	env := &holdEnv{n: 16}
 	for k, c := range []struct {
 		m                  Have

@@ -104,21 +104,21 @@ func TestMachine(t *testing.T) {
 	g := NewGroupID(TypePayload, key, 0)
 
 	t.Run("interest not satisfied: nothing", func(t *testing.T) {
-		m, e := NewMachine[int](), env(fakeEnv{now: t0})
+		m, e := newMachine[int](), env(fakeEnv{now: t0})
 		m.CheckCompletion(e, g)
 		e.expect(t, "unsatisfied")
-		if s := m.Lookup(g); s == nil || s.State != Collecting || s.StopPull {
+		if s := m.Lookup(g); s == nil || s.State != groupCollecting || s.StopPull {
 			t.Fatalf("group %+v, want a COLLECTING one made", s)
 		}
 	})
 
 	t.Run("decode at K", func(t *testing.T) {
-		m, e := NewMachine[int](), env(fakeEnv{now: t0, atK: true, decodes: true, held: 5})
+		m, e := newMachine[int](), env(fakeEnv{now: t0, atK: true, decodes: true, held: 5})
 		e.complete(g)
 		m.CheckCompletion(e, g)
 		e.expect(t, "at K", "completed", "drop asks", "close promises", "started", "decode op 1")
 		s := m.Lookup(g)
-		if s.State != Decoding || !s.StopPull || s.DecodeOp != 1 || s.DecodeHeld != 5 {
+		if s.State != groupDecoding || !s.StopPull || s.DecodeOp != 1 || s.DecodeHeld != 5 {
 			t.Fatalf("group %+v", s)
 		}
 		m.CheckCompletion(e, g)
@@ -126,25 +126,25 @@ func TestMachine(t *testing.T) {
 	})
 
 	t.Run("later duty from known_at, then from now", func(t *testing.T) {
-		m, e := NewMachine[int](), env(fakeEnv{now: t0, later: 2 * time.Second, knownAt: t0.Add(-500 * time.Millisecond)})
+		m, e := newMachine[int](), env(fakeEnv{now: t0, later: 2 * time.Second, knownAt: t0.Add(-500 * time.Millisecond)})
 		e.complete(g)
 		m.CheckCompletion(e, g)
 		e.expect(t, "from known_at", "completed", "drop asks", "armed", "after 1.5s at 1.5s", "close promises")
-		if s := m.Lookup(g); s.State != Complete || !s.ReconsiderAt.Equal(t0.Add(1500*time.Millisecond)) {
+		if s := m.Lookup(g); s.State != groupComplete || !s.ReconsiderAt.Equal(t0.Add(1500*time.Millisecond)) {
 			t.Fatalf("group %+v", s)
 		}
-		m2, e2 := NewMachine[int](), env(fakeEnv{now: t0, later: 2 * time.Second})
+		m2, e2 := newMachine[int](), env(fakeEnv{now: t0, later: 2 * time.Second})
 		e2.complete(g)
 		m2.CheckCompletion(e2, g)
 		e2.expect(t, "from now", "completed", "drop asks", "armed", "after 2s at 2s", "close promises")
-		m3, e3 := NewMachine[int](), env(fakeEnv{now: t0, later: time.Second, knownAt: t0.Add(-5 * time.Second)})
+		m3, e3 := newMachine[int](), env(fakeEnv{now: t0, later: time.Second, knownAt: t0.Add(-5 * time.Second)})
 		e3.complete(g)
 		m3.CheckCompletion(e3, g)
 		e3.expect(t, "past", "completed", "drop asks", "armed", "after 0s at -4s", "close promises")
 	})
 
-	armed := func(e *fakeEnv) (*Machine[int], time.Time) {
-		m := NewMachine[int]()
+	armed := func(e *fakeEnv) (*machine[int], time.Time) {
+		m := newMachine[int]()
 		e.complete(g)
 		e.later = 2 * time.Second
 		m.CheckCompletion(e, g)
@@ -165,7 +165,7 @@ func TestMachine(t *testing.T) {
 		m, at = armed(e)
 		m.Timer(e, Timer{Group: g, At: at})
 		e.expect(t, "unknown type")
-		if s := m.Lookup(g); !s.ReconsiderAt.IsZero() || s.State != Complete {
+		if s := m.Lookup(g); !s.ReconsiderAt.IsZero() || s.State != groupComplete {
 			t.Fatalf("group %+v, want disarmed and COMPLETE", s)
 		}
 
@@ -179,7 +179,7 @@ func TestMachine(t *testing.T) {
 		m, at = armed(e)
 		m.Reconsider(e, g, at)
 		e.expect(t, "settled", "judge", "claims")
-		if m.Lookup(g).State != Complete {
+		if m.Lookup(g).State != groupComplete {
 			t.Fatal("settled by the claims, yet not COMPLETE")
 		}
 
@@ -187,7 +187,7 @@ func TestMachine(t *testing.T) {
 		m, at = armed(e)
 		m.Reconsider(e, g, at)
 		e.expect(t, "late", "judge", "claims", "late", "holding", "started", "decode op 1")
-		if s := m.Lookup(g); s.State != Decoding || s.DecodeOp != 1 || s.DecodeHeld != 3 {
+		if s := m.Lookup(g); s.State != groupDecoding || s.DecodeOp != 1 || s.DecodeHeld != 3 {
 			t.Fatalf("group %+v", s)
 		}
 		m.Reconsider(e, g, at)
@@ -195,17 +195,17 @@ func TestMachine(t *testing.T) {
 	})
 
 	t.Run("a type without a decode keeps its token", func(t *testing.T) {
-		m, e := NewMachine[int](), env(fakeEnv{now: t0, atK: true})
+		m, e := newMachine[int](), env(fakeEnv{now: t0, atK: true})
 		e.complete(g)
 		m.CheckCompletion(e, g)
 		e.expect(t, "no decode", "completed", "drop asks", "close promises", "started")
-		if s := m.Lookup(g); s.DecodeOp != 0 || s.State != Decoding {
+		if s := m.Lookup(g); s.DecodeOp != 0 || s.State != groupDecoding {
 			t.Fatalf("group %+v", s)
 		}
 	})
 
-	decoding := func(e *fakeEnv) *Machine[int] {
-		m := NewMachine[int]()
+	decoding := func(e *fakeEnv) *machine[int] {
+		m := newMachine[int]()
 		th := e.threshold
 		e.complete(g)
 		e.atK, e.decodes = true, true
@@ -233,12 +233,12 @@ func TestMachine(t *testing.T) {
 			t.Fatal("a fresh result refused")
 		}
 		e.expect(t, "fresh")
-		if s := m.Lookup(g); !s.DecodedOK || s.State != Decoding {
+		if s := m.Lookup(g); !s.DecodedOK || s.State != groupDecoding {
 			t.Fatalf("group %+v, want DECODING with DecodedOK (4 held, K 4)", s)
 		}
 		m.Installed(e, g)
 		e.expect(t, "installed", "done", "holding")
-		if s := m.Lookup(g); s.State != Complete || s.Ext != 7 {
+		if s := m.Lookup(g); s.State != groupComplete || s.Ext != 7 {
 			t.Fatalf("group %+v", s)
 		}
 		if m.Decoded(e, g, 1, true) {
@@ -258,21 +258,21 @@ func TestMachine(t *testing.T) {
 			t.Fatal("a failed decode installed")
 		}
 		e.expect(t, "failed", "failed", "drop group", "close promises")
-		if s := m.Lookup(g); s.State != Invalid || s.Ext != 0 || s.DecodeOp != 0 || !s.StopPull {
+		if s := m.Lookup(g); s.State != groupInvalid || s.Ext != 0 || s.DecodeOp != 0 || !s.StopPull {
 			t.Fatalf("group %+v, want a fresh INVALID one, its pull stopped (drop_group)", s)
 		}
 	})
 
 	t.Run("groups", func(t *testing.T) {
-		m := NewMachine[int]()
+		m := newMachine[int]()
 		key[0] = 1
 		h := NewGroupID(TypePayload, key, 0)
 		m.Group(g)
-		m.Put(h, &Group[int]{State: Invalid})
+		m.Put(h, &machineGroup[int]{State: groupInvalid})
 		n := 0
 		for k, s := range m.All() {
 			n++
-			if (k == h) != (s.State == Invalid) {
+			if (k == h) != (s.State == groupInvalid) {
 				t.Fatalf("group %x has %+v", k, s)
 			}
 		}

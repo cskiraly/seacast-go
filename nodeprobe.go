@@ -56,7 +56,7 @@ func (n *Node[P]) claimants(g GroupID) []P {
 func (n *Node[P]) noteClaim(g GroupID) {
 	n.count(nrClaimNoted)
 	s := n.m.Lookup(g)
-	if s == nil || s.ReconsiderAt.IsZero() || s.State != Complete || n.probes[g] != nil {
+	if s == nil || s.ReconsiderAt.IsZero() || s.State != groupComplete || n.probes[g] != nil {
 		return
 	}
 	if m := n.mine[g]; m != nil && m.Bits.Count() >= n.indexCount(g) {

@@ -34,8 +34,8 @@ type Projection struct {
 	Index uint32
 }
 
-// ChunkEnv is what on_chunk reads of the node and asks of it.
-type ChunkEnv[P comparable] interface {
+// chunkEnv is what on_chunk reads of the node and asks of it.
+type chunkEnv[P comparable] interface {
 	// Seen says whether mid is in the seen cache: accepted or rejected before.
 	Seen(mid string) bool
 	// Pending says whether a copy under mid waits for its gate (pending_ids).
@@ -96,31 +96,31 @@ type ChunkEnv[P comparable] interface {
 	Forward(p P, c Chunk, acting []Projection)
 }
 
-// seenIn is a ChunkEnv that keeps its record of an id with the group of its chunk, which the
+// seenIn is a chunkEnv that keeps its record of an id with the group of its chunk, which the
 // record's lifetime follows; onValidated marks an id there in place of MarkSeen.
 type seenIn interface {
 	markSeenIn(g GroupID, mid string)
 }
 
-// ignoredBy is a ChunkEnv that takes p's copy c, under id mid, which level 1 ignored
+// ignoredBy is a chunkEnv that takes p's copy c, under id mid, which level 1 ignored
 // (VerdictIgnore), as p's answer: it counts the copy, and p's promise of the chunk closes without a
 // charge.
 type ignoredBy[P comparable] interface {
 	ignored(p P, c Chunk, mid string)
 }
 
-// rejectIn is a ChunkEnv that records a rejected id as such, beside its record of it as seen.
+// rejectIn is a chunkEnv that records a rejected id as such, beside its record of it as seen.
 type rejectIn interface {
 	markRejectedIn(g GroupID, mid string)
 }
 
-// everyID is a ChunkEnv that forwards a copy accepted under a new id also where its chunk was held
+// everyID is a chunkEnv that forwards a copy accepted under a new id also where its chunk was held
 // before: onValidated then acts on every axis the copy projects into, not only the new ones.
 type everyID interface {
 	forwardEveryID() bool
 }
 
-// validateStarter is a ChunkEnv that may run level 1 off its goroutine: startValidate takes c, under
+// validateStarter is a chunkEnv that may run level 1 off its goroutine: startValidate takes c, under
 // mid, from p, and true says it did, so that onChunk goes no further. keepCopy is told of p's copy c
 // of an id seen or under validation, neither stored nor waiting: a copy whose id is under validation
 // may be p's answer to a probe (seacast.md §4.6's probe_answer, once the first copy is accepted).
@@ -133,7 +133,7 @@ type validateStarter[P comparable] interface {
 // where a chunk was stored under the id, it answers p's probe and is acknowledged; where a copy
 // waits for its gate, p is tied too. A chunk of an expired group, or whose slot is out of the
 // live window, is ignored. Otherwise level 1 decides (onValidated).
-func onChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string) {
+func onChunk[P comparable](env chunkEnv[P], asks *Asks[P], p P, c Chunk, mid string) {
 	if env.Seen(mid) || env.Pending(mid) {
 		if env.Accepted(mid) {
 			for _, x := range env.Project(c) {
@@ -163,7 +163,7 @@ func onChunk[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid str
 // accepted one fills every group it belongs to but those whose slot is ahead of the node's
 // (liveProjections), and is forwarded on the axes that had not received its index, are neither
 // expired nor dropped, where the node's duty on one of them is FORWARD.
-func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid string, v Verdict) {
+func onValidated[P comparable](env chunkEnv[P], asks *Asks[P], p P, c Chunk, mid string, v Verdict) {
 	if env.Expired(c.Group) || !env.Live(c) {
 		return
 	}
@@ -220,7 +220,7 @@ func onValidated[P comparable](env ChunkEnv[P], asks *Asks[P], p P, c Chunk, mid
 // the check a chunk received directly passes (Live): a projection doesn't open, fill or forward on
 // a group that a chunk of it would be ignored for. Each one skipped is counted, where env counts
 // (futureProjCounter). It returns proj itself where it skips none.
-func liveProjections[P comparable](env ChunkEnv[P], proj []Projection) []Projection {
+func liveProjections[P comparable](env chunkEnv[P], proj []Projection) []Projection {
 	for k, x := range proj {
 		if env.Live(Chunk{Group: x.Group, Index: x.Index}) {
 			continue
@@ -238,7 +238,7 @@ func liveProjections[P comparable](env ChunkEnv[P], proj []Projection) []Project
 	return proj
 }
 
-// futureProjCounter is a ChunkEnv that counts the projections liveProjections skips.
+// futureProjCounter is a chunkEnv that counts the projections liveProjections skips.
 type futureProjCounter interface {
 	countFutureProjection()
 }
@@ -249,7 +249,7 @@ type futureProjCounter interface {
 // probe is answered, the asks and promises for it close, the asks and the probe that waited for
 // it are answered, and it is claimed. The group machine then checks the group's completion, and
 // the holding goes to the suppression scope when the chunk is newly claimed, and to p (haveTargets).
-func fill[P comparable](env ChunkEnv[P], asks *Asks[P], g GroupID, i uint32, c Chunk, p P, net bool) {
+func fill[P comparable](env chunkEnv[P], asks *Asks[P], g GroupID, i uint32, c Chunk, p P, net bool) {
 	if env.Expired(g) {
 		return
 	}

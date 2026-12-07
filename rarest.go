@@ -89,7 +89,7 @@ func (n *Node[P]) takeUpRarest(g GroupID, due []uint32) int {
 			if n.cfg.OneAskPerPeer {
 				env.wait = &wait
 			}
-			if _, ok := RetryOffer(env, &n.asks, g, it.i, n.now, n.cfg.Window); ok {
+			if _, ok := retryOffer(env, &n.asks, g, it.i, n.now, n.cfg.Window); ok {
 				n.count(nrAskCapRefill)
 				made++
 			}
@@ -100,7 +100,7 @@ func (n *Node[P]) takeUpRarest(g GroupID, due []uint32) int {
 		}
 		wait := false
 		env := nodeRetryEnv[P]{n: n, why: AskWhyRetry, wait: &wait}
-		if _, ok := RetryOffer(env, &n.asks, g, it.i, n.now, n.cfg.Window); ok && it.from == fromWaiting {
+		if _, ok := retryOffer(env, &n.asks, g, it.i, n.now, n.cfg.Window); ok && it.from == fromWaiting {
 			made++
 		}
 		if wait && it.from == fromDue && (kw < 0 || !slices.Contains(n.oneWait[kw].idx, it.i)) {
@@ -116,7 +116,7 @@ func (n *Node[P]) takeUpRarest(g GroupID, due []uint32) int {
 			}
 		}
 	}
-	// RetryOffer sends; nothing it calls touches n.oneWait or n.capped when it is given wait, nor
+	// retryOffer sends; nothing it calls touches n.oneWait or n.capped when it is given wait, nor
 	// n.capped without, so kw and kc still name g.
 	switch {
 	case kw >= 0 && len(waiting) == 0:

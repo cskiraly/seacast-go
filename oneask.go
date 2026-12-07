@@ -14,7 +14,7 @@ import (
 // On an offer, the peer is asked for the first index drawn (with AskRarest, the first in its
 // order) that may be asked, if it has no ask of the group open; the others are held back, on the
 // ask cap's list (Node.capped). A retry, or a held-back ask, goes to an announcer with no ask of the
-// group open (RetryOffer's Outstanding), the one Pick names: one not tried before it one that was,
+// group open (retryOffer's Outstanding), the one pickAnnouncer names: one not tried before it one that was,
 // so the peer that failed comes last. A retry with no announcer free waits for the next one to come
 // free (Node.oneWait); a held-back ask stays on its list. A peer comes free for a group when its
 // chunk arrives, and when its ask's window has run. At the chunk's arrival, and at the ask's retry
@@ -112,7 +112,7 @@ func (n *Node[P]) oneAskFree(g GroupID, due ...uint32) {
 }
 
 // retryWaiting asks g's retries that found no announcer free, in the order they waited, through
-// RetryOffer, which passes over one held, in flight or of a group whose pull stopped or that
+// retryOffer, which passes over one held, in flight or of a group whose pull stopped or that
 // expired, and drops it. A retry that finds none free again keeps its place. It returns the asks
 // made.
 func (n *Node[P]) retryWaiting(g GroupID) int {
@@ -125,14 +125,14 @@ func (n *Node[P]) retryWaiting(g GroupID) int {
 	made := 0
 	for _, i := range idx {
 		wait := false
-		if _, ok := RetryOffer(nodeRetryEnv[P]{n: n, why: AskWhyRetry, wait: &wait}, &n.asks, g, i, n.now, n.cfg.Window); ok {
+		if _, ok := retryOffer(nodeRetryEnv[P]{n: n, why: AskWhyRetry, wait: &wait}, &n.asks, g, i, n.now, n.cfg.Window); ok {
 			made++
 		}
 		if wait {
 			keep = append(keep, i)
 		}
 	}
-	// RetryOffer sends; nothing it calls touches n.oneWait when it is given wait, so k still names g.
+	// retryOffer sends; nothing it calls touches n.oneWait when it is given wait, so k still names g.
 	if len(keep) == 0 {
 		n.oneWait = slices.Delete(n.oneWait, k, k+1)
 	} else {

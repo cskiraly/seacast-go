@@ -35,14 +35,9 @@ type PushChoice[P cmp.Ordered] struct {
 	Demoted func(p P)
 }
 
-// Known is what choose_push counts of p for g: the chunks p told us it holds and those we chose to
+// knownTo is what choose_push counts of p for g: the chunks p told us it holds and those we chose to
 // push it, as one union.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func Known[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID) int {
+func knownTo[P comparable](peers peerHoldings[P], pushed pushes[P], p P, g GroupID) int {
 	var u Bits
 	if e := peers.Of(p, g); e != nil {
 		u.Or(e.Bits)
@@ -53,14 +48,9 @@ func Known[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID
 	return u.Count()
 }
 
-// GuardFails is guard_fails: the proof guard demotes p for g. The first demotion of the pair is
+// guardFails is guard_fails: the proof guard demotes p for g. The first demotion of the pair is
 // marked on the push record and told to c.Demoted.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func GuardFails[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID, c PushChoice[P]) bool {
+func guardFails[P cmp.Ordered](peers peerHoldings[P], pushed pushes[P], p P, g GroupID, c PushChoice[P]) bool {
 	if c.GuardGrace <= 0 {
 		return false
 	}
@@ -80,20 +70,15 @@ func GuardFails[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], p P, g G
 	return true
 }
 
-// RankPush is choose_push's ranking of cands for g: the peers the guard demotes last, the others
-// by Known, fewest first, ties by Rank, larger first, then the larger peer. It returns the order,
+// rankPush is choose_push's ranking of cands for g: the peers the guard demotes last, the others
+// by knownTo, fewest first, ties by Rank, larger first, then the larger peer. It returns the order,
 // and each candidate's count and demotion.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func RankPush[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, cands []P, c PushChoice[P]) ([]P, map[P]int, map[P]bool) {
+func rankPush[P cmp.Ordered](peers peerHoldings[P], pushed pushes[P], g GroupID, cands []P, c PushChoice[P]) ([]P, map[P]int, map[P]bool) {
 	known := make(map[P]int, len(cands))
 	demoted := make(map[P]bool, len(cands))
 	for _, p := range cands {
-		known[p] = Known(peers, pushed, p, g)
-		demoted[p] = GuardFails(peers, pushed, p, g, c)
+		known[p] = knownTo(peers, pushed, p, g)
+		demoted[p] = guardFails(peers, pushed, p, g, c)
 	}
 	order := slices.Clone(cands)
 	slices.SortFunc(order, func(a, b P) int {
@@ -111,23 +96,18 @@ func RankPush[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID,
 	return order, known, demoted
 }
 
-// ChoosePush is choose_push (seacast-lite.md §5.3, card 16's safer form; PushFewestHeld, the only
+// choosePush is choose_push (seacast-lite.md §5.3, card 16's safer form; PushFewestHeld, the only
 // PushOrder): cands in the order the node takes them, its first budget the push targets (a relay's
 // forward returns the rest as the peers to offer to instead; the source's plan keeps only its
 // targets). When the budget covers them all they come back as given. Otherwise they are ranked
-// (RankPush); away from the source, with a budget above 0 and a peer not demoted, the first places
+// (rankPush); away from the source, with a budget above 0 and a peer not demoted, the first places
 // are then drawn at random among the peers not demoted whose count is at or below their median, the
 // rest following in rank order (lowerHalf). At the source the ranking is the order.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func ChoosePush[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, cands []P, budget int, atSource bool, c PushChoice[P]) []P {
+func choosePush[P cmp.Ordered](peers peerHoldings[P], pushed pushes[P], g GroupID, cands []P, budget int, atSource bool, c PushChoice[P]) []P {
 	if budget >= len(cands) {
 		return cands
 	}
-	order, known, demoted := RankPush(peers, pushed, g, cands, c)
+	order, known, demoted := rankPush(peers, pushed, g, cands, c)
 	if atSource {
 		return order
 	}
@@ -172,22 +152,17 @@ func lowerHalf[P cmp.Ordered](order []P, known map[P]int, demoted map[P]bool, bu
 // a peer's interest has i. Each pusher known to hold i takes one from rNode (R_NODE; 0 for a type
 // that only offers); the candidates are the other pushers but from that want i and are not
 // complete. It returns the candidates to push, in order, and those to offer instead.
-func forward[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool, c PushChoice[P]) (push, offer []P) {
-	cands, budget := ForwardCandidates(peers, g, i, from, pushers, rNode, wants)
-	order := ChoosePush(peers, pushed, g, cands, budget, false, c)
+func forward[P cmp.Ordered](peers peerHoldings[P], pushed pushes[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool, c PushChoice[P]) (push, offer []P) {
+	cands, budget := forwardCandidates(peers, g, i, from, pushers, rNode, wants)
+	order := choosePush(peers, pushed, g, cands, budget, false, c)
 	n := min(budget, len(order))
 	return order[:n], order[n:]
 }
 
-// ForwardCandidates is forward's first half: each pusher known to hold i takes one from rNode, and
+// forwardCandidates is forward's first half: each pusher known to hold i takes one from rNode, and
 // the candidates are the other pushers but from that want i and are not complete, in pushers'
 // order. It returns them with the budget left, for a binding that orders them its own way.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func ForwardCandidates[P cmp.Ordered](peers PeerHoldings[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool) (cands []P, budget int) {
+func forwardCandidates[P cmp.Ordered](peers peerHoldings[P], g GroupID, i uint32, from P, pushers []P, rNode int, wants func(P) bool) (cands []P, budget int) {
 	holding := 0
 	for _, q := range pushers {
 		h := peers.Of(q, g)
@@ -204,7 +179,7 @@ func ForwardCandidates[P cmp.Ordered](peers PeerHoldings[P], g GroupID, i uint32
 
 // offerBits is what announce offers p of bits in g: not what we chose to push it, not what it
 // holds, and within its interest (nil: all). An empty result is not sent.
-func offerBits[P comparable](peers PeerHoldings[P], pushed Pushes[P], p P, g GroupID, bits Bits, interest *Bits) Bits {
+func offerBits[P comparable](peers peerHoldings[P], pushed pushes[P], p P, g GroupID, bits Bits, interest *Bits) Bits {
 	var b Bits
 	for _, i := range bits.Indices() {
 		if e := pushed.Of(p, g); e != nil && e.Bits.Has(i) {

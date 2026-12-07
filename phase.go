@@ -105,7 +105,7 @@ func (n *Node[P]) startEnded(tok GroupToken) {
 		if !n.askCapAllows(g, i) {
 			continue // held back: the cap's take-up asks it (askCapRefill)
 		}
-		RetryOffer(nodeRetryEnv[P]{n: n, why: AskWhyStart}, &n.asks, g, i, n.now, n.cfg.Window)
+		retryOffer(nodeRetryEnv[P]{n: n, why: AskWhyStart}, &n.asks, g, i, n.now, n.cfg.Window)
 	}
 }
 

@@ -1226,7 +1226,7 @@ func (w *Writer) recoverRefused(we *writerEnd, it EntryItem) Recovery {
 			owed := 0
 			for _, i := range m.Bits.Indices() {
 				if !we.pushed.has(m.Group, i) {
-					owed++ // what the peer was pushed is not owed (OwedOffer at the write)
+					owed++ // what the peer was pushed is not owed (owedOffer at the write)
 				}
 			}
 			we.owed.or(m.Group, m.Bits.Bytes(), nil)
@@ -2237,7 +2237,7 @@ func (w *Writer) projected(we *writerEnd, has groupSet, g GroupID) bool {
 	if w.cfg.Need == nil {
 		return false
 	}
-	return Projected(has[g], we.sentTo[g], w.cfg.Need(g), w.cfg.FanIn)
+	return projected(has[g], we.sentTo[g], w.cfg.Need(g), w.cfg.FanIn)
 }
 
 // finish adds the owed offers to e (with_owed), records the offers that leave (noted), and makes the
@@ -2265,7 +2265,7 @@ func (w *Writer) finish(we *writerEnd, e Entry, flights []Flight) (Batch, bool) 
 		if hasChunk && carried == g {
 			carry = []uint32{carriedIdx}
 		}
-		b := OwedOffer(we.owed[g], we.pushed[g], has[g], carry)
+		b := owedOffer(we.owed[g], we.pushed[g], has[g], carry)
 		delete(we.owed, g)
 		if k := b.Count(); k > 0 {
 			e.Items = append(e.Items, EntryItem{Msg: Have{Group: g, Bits: b, Offer: true}})

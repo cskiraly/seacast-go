@@ -7,15 +7,15 @@ package seacast
 // state (§4.6: the probe kept while decoding, its exemption at the writer), the answer once per
 // chunk id in a frame (R4), the asker's receipt, GOSSIP_RETRANSMISSION and SERVE_BUDGET.
 
-// Served is served[p][g] (§4.5, R6): the answers given to each peer for each group, against the
+// served is served[p][g] (§4.5, R6): the answers given to each peer for each group, against the
 // type's SERVE_LIMIT. It is keyed by group first, so that a group's counts go with it.
-type Served[P comparable] map[GroupID]map[P]int
+type served[P comparable] map[GroupID]map[P]int
 
 // Of is the answers given to p for g.
-func (s Served[P]) Of(g GroupID, p P) int { return s[g][p] }
+func (s served[P]) Of(g GroupID, p P) int { return s[g][p] }
 
 // Note counts an answer to p for g.
-func (s Served[P]) Note(g GroupID, p P) {
+func (s served[P]) Note(g GroupID, p P) {
 	m := s[g]
 	if m == nil {
 		m = map[P]int{}
@@ -25,13 +25,13 @@ func (s Served[P]) Note(g GroupID, p P) {
 }
 
 // Limited says whether p is at limit for g. A limit of 0 or less bounds nothing.
-func (s Served[P]) Limited(g GroupID, p P, limit int) bool { return limit > 0 && s[g][p] >= limit }
+func (s served[P]) Limited(g GroupID, p P, limit int) bool { return limit > 0 && s[g][p] >= limit }
 
 // Forget drops g's counts.
-func (s Served[P]) Forget(g GroupID) { delete(s, g) }
+func (s served[P]) Forget(g GroupID) { delete(s, g) }
 
-// WantEnv is what on_want reads of the node and asks of it.
-type WantEnv[P comparable] interface {
+// wantEnv is what on_want reads of the node and asks of it.
+type wantEnv[P comparable] interface {
 	// Joined says whether the link to p has joined type t.
 	Joined(p P, t TypeID) bool
 	// Expired says whether g is past its active lifetime.
@@ -63,7 +63,7 @@ type WantEnv[P comparable] interface {
 // probe of our claim. An ask past SERVE_LIMIT is refused without penalty. Of the rest, those the
 // node holds are answered and counted in served, and those it lacks are returned as missing, for
 // the caller's standing requests. Both lists are in index order.
-func onWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, w Want) (answer, missing []uint32) {
+func onWant[P comparable](env wantEnv[P], peers peerHoldings[P], served served[P], p P, w Want) (answer, missing []uint32) {
 	g := w.Group
 	if !wantGroup(env, p, g) {
 		return nil, nil
@@ -86,7 +86,7 @@ func onWant[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P
 
 // wantGroup is on_want's test of the group an ask of p names: a type the link has joined, a group
 // not expired.
-func wantGroup[P comparable](env WantEnv[P], p P, g GroupID) bool {
+func wantGroup[P comparable](env wantEnv[P], p P, g GroupID) bool {
 	return g.Valid() && env.Joined(p, g.Type()) && !env.Expired(g)
 }
 
@@ -108,7 +108,7 @@ const (
 // wantIndex is on_want for index i of g, in a group wantGroup let through, asked by p, marked a
 // probe when probe is set. The caller counts an answer in served, and then gives the probe's
 // answer (ServeProbe).
-func wantIndex[P comparable](env WantEnv[P], peers PeerHoldings[P], served Served[P], p P, g GroupID, i uint32, probe bool) wantVerdict {
+func wantIndex[P comparable](env wantEnv[P], peers peerHoldings[P], served served[P], p P, g GroupID, i uint32, probe bool) wantVerdict {
 	if int64(i) >= int64(env.IndexBound(g)) {
 		return wantIgnored
 	}

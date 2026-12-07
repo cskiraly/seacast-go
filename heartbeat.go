@@ -28,7 +28,7 @@ func (l *IHaveLimits[P]) Frame(p P) {
 	l.frames[p]++
 }
 
-// Ask counts an ask of p in reply to its IHAVEs (OfferEnv.Asked).
+// Ask counts an ask of p in reply to its IHAVEs (offerEnv.Asked).
 func (l *IHaveLimits[P]) Ask(p P) {
 	if l.asked == nil {
 		l.asked = map[P]int{}
@@ -36,7 +36,7 @@ func (l *IHaveLimits[P]) Ask(p P) {
 	l.asked[p]++
 }
 
-// Over is over_ihave_limits(p) at the limits given (OfferEnv.OverLimits).
+// Over is over_ihave_limits(p) at the limits given (offerEnv.OverLimits).
 func (l *IHaveLimits[P]) Over(p P, maxMessages, maxLength int) bool {
 	return overIHaveLimits(l.frames[p], l.asked[p], maxMessages, maxLength)
 }
@@ -57,7 +57,7 @@ type HeldBack struct {
 	in    map[chunkKey]bool
 }
 
-// Hold keeps chunk i of g for the next heartbeat (OfferEnv.HoldBack).
+// Hold keeps chunk i of g for the next heartbeat (offerEnv.HoldBack).
 func (h *HeldBack) Hold(g GroupID, i uint32) {
 	k := chunkKey{g, i}
 	if h.in[k] {

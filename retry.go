@@ -10,13 +10,8 @@ import "time"
 // order, the park, the ties, the promises, the last resort, the sends and the timers stay the
 // binding's.
 
-// RetryEnv is what retry_offer reads of the node and asks of it.
-//
-// # Experimental
-//
-// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-type RetryEnv[P comparable] interface {
+// retryEnv is what retry_offer reads of the node and asks of it.
+type retryEnv[P comparable] interface {
 	// Held says whether the node holds chunk i of g.
 	Held(g GroupID, i uint32) bool
 	// StopPull says whether g's pull has stopped (stop_pull, seacast-lite.md §6.2), or not started
@@ -43,17 +38,12 @@ type RetryEnv[P comparable] interface {
 	Ask(p P, g GroupID, i uint32)
 }
 
-// RetryOffer is retry_offer: chunk i of g, one window after an ask of it. It does nothing for a
+// retryOffer is retry_offer: chunk i of g, one window after an ask of it. It does nothing for a
 // chunk held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less
 // than window (IWANT_WINDOW) ago. Otherwise it passes over the announcers parked or tied (the
 // last resort when none is left) and those with an ask outstanding (a look again later when none
-// is left), asks the one Pick names if MayAsk allows, and returns it.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window time.Duration) (pick P, ok bool) {
+// is left), asks the one pickAnnouncer names if MayAsk allows, and returns it.
+func retryOffer[P comparable](env retryEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window time.Duration) (pick P, ok bool) {
 	var none P
 	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
 		return none, false
@@ -85,7 +75,7 @@ func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint3
 		env.RetryLater(g, i)
 		return none, false
 	}
-	pick, _ = Pick(free, func(q P) (time.Time, bool) { return asks.Tried(g, i, q) })
+	pick, _ = pickAnnouncer(free, func(q P) (time.Time, bool) { return asks.Tried(g, i, q) })
 	if !asks.MayAsk(g, i, pick, now, window) {
 		return none, false
 	}
@@ -93,8 +83,8 @@ func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint3
 	return pick, true
 }
 
-// firstAskCapper is a RetryEnv whose node caps a first ask (Config.AskCap): the ask of an index no
-// ask of which is recorded. RetryOffer asks it after its checks and before it looks for an
+// firstAskCapper is a retryEnv whose node caps a first ask (Config.AskCap): the ask of an index no
+// ask of which is recorded. retryOffer asks it after its checks and before it looks for an
 // announcer, so that a first ask the cap holds goes neither to the last resort nor to a later look
 // (RetryLater) while the cap is full. seacast-rs's retry_offer reaches its cap (may_ask) after its
 // pick instead, and its later look and its parked ask (ask_parked) reach it again. An index asked
@@ -104,15 +94,10 @@ type firstAskCapper interface {
 	mayFirstAsk(g GroupID, i uint32) bool
 }
 
-// Pick is untried, else least_recently_tried (RetryUntried, the only RetryPeer): the first
+// pickAnnouncer is untried, else least_recently_tried (RetryUntried, the only RetryPeer): the first
 // of cands that tried says was not asked yet, else the one asked longest ago, the first of those
 // asked at the same instant. ok is false for no cands.
-//
-// # Experimental
-//
-// Notice: this function is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-func Pick[P comparable](cands []P, tried func(P) (time.Time, bool)) (pick P, ok bool) {
+func pickAnnouncer[P comparable](cands []P, tried func(P) (time.Time, bool)) (pick P, ok bool) {
 	var oldest time.Time
 	for _, q := range cands {
 		t, was := tried(q)

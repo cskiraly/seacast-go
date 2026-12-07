@@ -37,7 +37,7 @@ func TestAckByHolding(t *testing.T) {
 }
 
 // firstOfferEnv is offerEnv with OutstandingBeforeParked.
-type firstOfferEnv struct{ *offerEnv }
+type firstOfferEnv struct{ *fakeOfferEnv }
 
 func (firstOfferEnv) outstandingFirst() bool { return true }
 
@@ -46,12 +46,12 @@ func (firstOfferEnv) outstandingFirst() bool { return true }
 func TestOutstandingBeforeParked(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{5}, 0)
 	m := Have{Group: g, Bits: bitsOf(1, 2), Offer: true}
-	e := &offerEnv{parked: true, open: []uint32{2}}
+	e := &fakeOfferEnv{parked: true, open: []uint32{2}}
 	offerCandidates[string](e, "a", m)
 	if !slices.Equal(e.lastResort, []uint32{1, 2}) {
 		t.Errorf("last resorts %v, want [1 2]", e.lastResort)
 	}
-	e = &offerEnv{parked: true, open: []uint32{2}}
+	e = &fakeOfferEnv{parked: true, open: []uint32{2}}
 	offerCandidates[string](firstOfferEnv{e}, "a", m)
 	if !slices.Equal(e.lastResort, []uint32{1}) {
 		t.Errorf("last resorts with OutstandingBeforeParked %v, want [1]", e.lastResort)
@@ -236,7 +236,7 @@ func TestOfferTTLRenew(t *testing.T) {
 func TestOnPaceTickSkipHeld(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
 	t0, hb := time.Unix(10, 0), 700*time.Millisecond
-	peers, pushed := PeerHoldings[string]{}, Pushes[string]{}
+	peers, pushed := peerHoldings[string]{}, pushes[string]{}
 	var held, both Bits
 	held.Set(0)
 	both.Set(0)
@@ -244,12 +244,12 @@ func TestOnPaceTickSkipHeld(t *testing.T) {
 	peers.Absorb("q", g, held, false, false, 1)
 	peers.Absorb("c", g, Bits{}, false, true, 1) // complete: holds every chunk
 	env := fakePaceEnv{fakeGossipEnv: &fakeGossipEnv{}, gone: "x"}
-	var pq PaceQueue[string]
-	pq.Push("x", []GroupBits{{g, both}}, t0)
-	pq.Push("q", []GroupBits{{g, both}}, t0)
-	pq.Push("q", []GroupBits{{g, held}}, t0)
-	pq.Push("c", []GroupBits{{g, both}}, t0)
-	pq.Push("r", []GroupBits{{g, held}}, t0)
+	var pq paceQueue[string]
+	pq.Push("x", []groupBits{{g, both}}, t0)
+	pq.Push("q", []groupBits{{g, both}}, t0)
+	pq.Push("q", []groupBits{{g, held}}, t0)
+	pq.Push("c", []groupBits{{g, both}}, t0)
+	pq.Push("r", []groupBits{{g, held}}, t0)
 	var got []string
 	for range 3 {
 		env.offers = nil
@@ -275,8 +275,8 @@ func TestPaceSkipHeldNode(t *testing.T) {
 		for _, p := range beatPeers {
 			r.drain(p, names)
 		}
-		r.n.pace.Push("D", []GroupBits{{g, bitsOf(0)}}, r.now)
-		r.n.pace.Push("E", []GroupBits{{g, bitsOf(0)}}, r.now)
+		r.n.pace.Push("D", []groupBits{{g, bitsOf(0)}}, r.now)
+		r.n.pace.Push("E", []groupBits{{g, bitsOf(0)}}, r.now)
 		r.n.Heartbeat(r.now, BeatPace)
 		got := r.drain("E", names)
 		if want := map[bool]int{false: 0, true: 1}[on]; len(got) != want {

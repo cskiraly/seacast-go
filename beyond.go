@@ -8,8 +8,8 @@ import "cmp"
 // names it, and the ties to it. The binding calls it where the count becomes known (seacast.md's
 // fill). The queue and the binding's part of close_promises stay the binding's.
 
-// BeyondEnv is what drop_beyond asks of the binding.
-type BeyondEnv interface {
+// beyondEnv is what drop_beyond asks of the binding.
+type beyondEnv interface {
 	// Unqueue removes an ask of chunk i of g still queued to any connection (drop_offer's part
 	// that is the queue's, for every connection).
 	Unqueue(g GroupID, i uint32)
@@ -21,7 +21,7 @@ type BeyondEnv interface {
 // dropBeyond is drop_beyond(g), g's count n now known: each index of g at or past n that a peer
 // offered or the node asked for, in index order, leaves the queue, its tries go and its promises
 // close; then every tie to an index of g at or past n goes.
-func dropBeyond[P cmp.Ordered](env BeyondEnv, offers *Offers[P], asks *Asks[P], ties *Ties[P], g GroupID, n uint32) {
+func dropBeyond[P cmp.Ordered](env beyondEnv, offers *Offers[P], asks *Asks[P], ties *Ties[P], g GroupID, n uint32) {
 	var idx Bits
 	for _, i := range offers.Beyond(g, n) {
 		idx.Set(i)

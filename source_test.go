@@ -10,7 +10,7 @@ import (
 // pushed it, or the chunk is outside its interest.
 func TestWantsFromMe(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
-	peers, pushed := PeerHoldings[string]{}, Pushes[string]{}
+	peers, pushed := peerHoldings[string]{}, pushes[string]{}
 	var held, interest Bits
 	held.Set(0)
 	peers.Absorb("q", g, held, false, false, 1)
@@ -29,14 +29,14 @@ func TestWantsFromMe(t *testing.T) {
 		{"q", 0, &interest, false}, {"q", 1, &interest, false}, {"q", 2, &interest, true}, {"q", 3, &interest, false},
 		{"q", 3, nil, true}, {"x", 2, nil, false}, {"r", 0, &interest, true},
 	} {
-		if got := WantsFromMe(peers, pushed, c.p, g, c.i, c.interest); got != c.want {
+		if got := wantsFromMe(peers, pushed, c.p, g, c.i, c.interest); got != c.want {
 			t.Errorf("WantsFromMe(%s, %d, interest %v) = %v, want %v", c.p, c.i, c.interest != nil, got, c.want)
 		}
 	}
 }
 
 // sendsString writes sends as "peer+index" items.
-func sendsString(sends []SourceSend[string]) string {
+func sendsString(sends []sourceSend[string]) string {
 	var s []string
 	for _, x := range sends {
 		s = append(s, fmt.Sprintf("%s%d", x.Peer, x.Index))
@@ -56,12 +56,12 @@ func TestCopyOrder(t *testing.T) {
 	}
 }
 
-// fakeSourceEnv is a SourceEnv over the peers a, b, c and d: a's interest lacks chunk 3; the
+// fakeSourceEnv is a sourceEnv over the peers a, b, c and d: a's interest lacks chunk 3; the
 // tie-break ranks d over c over b over a; the draw takes the last place left; and each push noted is
 // recorded in pushed and logged.
 type fakeSourceEnv struct {
 	g      GroupID
-	pushed Pushes[string]
+	pushed pushes[string]
 	notes  []string
 }
 
@@ -88,7 +88,7 @@ func (e *fakeSourceEnv) NotePush(p string, i uint32) {
 	e.notes = append(e.notes, fmt.Sprintf("%s%d", p, i))
 }
 
-// TestSourcePlan: each chunk, in index order, goes to the 2 that ChoosePush ranks first at the
+// TestSourcePlan: each chunk, in index order, goes to the 2 that choosePush ranks first at the
 // source among the peers that want it, each choice counting the pushes noted before it; the sends
 // go in copyOrder. Peer d claimed the group complete, c holds chunk 1, and a's interest lacks 3:
 //   - chunk 0: a, b and c want it, knowing 0, 0 and 1: b and a;
@@ -97,12 +97,12 @@ func (e *fakeSourceEnv) NotePush(p string, i uint32) {
 //   - chunk 3: b and c, within the budget.
 func TestSourcePlan(t *testing.T) {
 	g := NewGroupID(TypePayload, [32]byte{7}, 0)
-	peers := PeerHoldings[string]{}
+	peers := peerHoldings[string]{}
 	var one Bits
 	one.Set(1)
 	peers.Absorb("c", g, one, false, false, 1)
 	peers.Absorb("d", g, nil, false, true, 1)
-	env := &fakeSourceEnv{g: g, pushed: Pushes[string]{}}
+	env := &fakeSourceEnv{g: g, pushed: pushes[string]{}}
 	targets, sends := sourcePlan(env, peers, env.pushed, g, 4, 2)
 	if got, want := fmt.Sprint(targets), "[[b a] [a b] [c b] [b c]]"; got != want {
 		t.Fatalf("targets %s, want %s", got, want)

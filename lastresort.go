@@ -20,7 +20,7 @@ type LastResortEnv[P comparable] interface {
 	StopPull(g GroupID) bool
 	// Expired says whether g is past its active lifetime.
 	Expired(g GroupID) bool
-	// Announcers is announcers(a), as for RetryOffer.
+	// Announcers is announcers(a), as for retryOffer.
 	Announcers(g GroupID, i uint32) []P
 	// Parked says whether p is parked for g.
 	Parked(p P, g GroupID) bool
@@ -100,7 +100,7 @@ func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise 
 // held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less than
 // window (IWANT_WINDOW) ago. Otherwise it takes parkedCandidates, passes over those with an ask
 // outstanding (waiting again, window + slack, when none is left, its timer armed meanwhile), asks
-// the one Pick names if MayAsk allows, and counts it if it is parked and the queue took the ask.
+// the one pickAnnouncer names if MayAsk allows, and counts it if it is parked and the queue took the ask.
 // It returns the announcer it asked, whether the queue took the ask or not.
 func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window, slack time.Duration) (pick P, ok bool) {
 	var none P
@@ -127,7 +127,7 @@ func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupI
 		env.AskParkedAfter(g, i, window+slack)
 		return none, false
 	}
-	pick, _ = Pick(free, func(q P) (time.Time, bool) { return asks.Tried(g, i, q) })
+	pick, _ = pickAnnouncer(free, func(q P) (time.Time, bool) { return asks.Tried(g, i, q) })
 	if !asks.MayAsk(g, i, pick, now, window) {
 		return none, false
 	}

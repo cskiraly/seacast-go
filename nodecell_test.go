@@ -49,7 +49,7 @@ func TestNodeCellFillsColumnAndRow(t *testing.T) {
 		}
 	}
 	for _, g := range []GroupID{gc, gr} {
-		if s := r.n.m.Lookup(g); s == nil || s.State != Complete {
+		if s := r.n.m.Lookup(g); s == nil || s.State != groupComplete {
 			t.Errorf("group of type %x: state %v, want complete", g.Type(), s)
 		}
 	}
@@ -150,7 +150,7 @@ func TestNodeDecodeRebuilds(t *testing.T) {
 			t.Errorf("cell %d: rebuilt in the column %v and in its row %v, want %v", i, got, ce.Rebuilt(row, 3), want)
 		}
 	}
-	if s := h.n.m.Lookup(gc); s == nil || s.State != Complete {
+	if s := h.n.m.Lookup(gc); s == nil || s.State != groupComplete {
 		t.Errorf("the column's state: %v, want complete", s)
 	}
 	if got := h.decodedEvents(gc); !slices.Equal(got, []any{"column 3"}) {
@@ -172,7 +172,7 @@ func TestNodeDecodeNothingNew(t *testing.T) {
 	if len(h.n.rebuilt) != 0 {
 		t.Errorf("rebuilt: %v, want nothing", h.n.rebuilt)
 	}
-	if s := h.n.m.Lookup(gc); s == nil || s.State != Complete {
+	if s := h.n.m.Lookup(gc); s == nil || s.State != groupComplete {
 		t.Errorf("the column's state: %v, want complete", s)
 	}
 	if got := h.decodedEvents(gc); !slices.Equal(got, []any{"column 3"}) {
@@ -200,7 +200,7 @@ func TestNodeDecodeFailedWhileValidating(t *testing.T) {
 		t.Fatalf("admission of cell 2: %v, want continue", adm)
 	}
 	h.finish(0)
-	if s := h.n.m.Lookup(gc); s == nil || s.State != Invalid || !h.n.stopPull(gc) {
+	if s := h.n.m.Lookup(gc); s == nil || s.State != groupInvalid || !h.n.stopPull(gc) {
 		t.Fatalf("the column after the failed decode: %+v, want INVALID with its pull stopped", s)
 	}
 	h.n.Validated(h.now, a, c, ObservedAccept)
@@ -216,7 +216,7 @@ func TestNodeDecodeFailedWhileValidating(t *testing.T) {
 	if w := h.drain("q", map[GroupID]string{gc: "c"}); slices.Contains(w, "c/2") {
 		t.Errorf("written to q: %q, want no push of cell 2", w)
 	}
-	if s := h.n.m.Lookup(gc); s == nil || s.State != Invalid {
+	if s := h.n.m.Lookup(gc); s == nil || s.State != groupInvalid {
 		t.Errorf("the column's state: %+v, want INVALID", s)
 	}
 	if got := h.decodedEvents(gc); len(got) != 0 {

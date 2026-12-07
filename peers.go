@@ -11,25 +11,20 @@ type PeerHolding struct {
 	ClaimAll, Complete bool
 }
 
-// PeerHoldings is the peers' holdings, by the binding's peer id and the group.
-//
-// # Experimental
-//
-// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-type PeerHoldings[P comparable] map[P]map[GroupID]*PeerHolding
+// peerHoldings is the peers' holdings, by the binding's peer id and the group.
+type peerHoldings[P comparable] map[P]map[GroupID]*PeerHolding
 
 // Of is p's holding of g; nil when p has said nothing of g.
-func (h PeerHoldings[P]) Of(p P, g GroupID) *PeerHolding { return h[p][g] }
+func (h peerHoldings[P]) Of(p P, g GroupID) *PeerHolding { return h[p][g] }
 
 // Entry is p's holding of g, made empty on first use.
-func (h PeerHoldings[P]) Entry(p P, g GroupID) *PeerHolding {
+func (h peerHoldings[P]) Entry(p P, g GroupID) *PeerHolding {
 	e, _ := entry(h, p, g)
 	return e
 }
 
 // Claimants is the peers whose holding of g claims every index (§4.6's claims), in no set order.
-func (h PeerHoldings[P]) Claimants(g GroupID) []P {
+func (h peerHoldings[P]) Claimants(g GroupID) []P {
 	var out []P
 	for p, gs := range h {
 		if e := gs[g]; e != nil && e.ClaimAll {
@@ -40,11 +35,11 @@ func (h PeerHoldings[P]) Claimants(g GroupID) []P {
 }
 
 // Forget drops what p told the node, when its connection closes.
-func (h PeerHoldings[P]) Forget(p P) { delete(h, p) }
+func (h peerHoldings[P]) Forget(p P) { delete(h, p) }
 
 // Age counts a heartbeat: each entry loses one, and an entry at zero goes; then gone is told of it,
 // with the indices it held, which leave the peer's holders (seacast-lite.md's holders are live).
-func (h PeerHoldings[P]) Age(gone func(p P, g GroupID, held Bits)) {
+func (h peerHoldings[P]) Age(gone func(p P, g GroupID, held Bits)) {
 	age(h, func(e *PeerHolding) *int { return &e.TTL }, func(p P, g GroupID, e *PeerHolding) {
 		if gone != nil {
 			gone(p, g, e.Bits)
@@ -63,25 +58,20 @@ type Push struct {
 	Demoted bool
 }
 
-// Pushes is what the node pushed, by the binding's peer id and the group.
-//
-// # Experimental
-//
-// Notice: this type is for SEACAST's own bindings and research; no compatibility promise: it
-// may change or be removed in any release.
-type Pushes[P comparable] map[P]map[GroupID]*Push
+// pushes is what the node pushed, by the binding's peer id and the group.
+type pushes[P comparable] map[P]map[GroupID]*Push
 
 // Of is what the node pushed p of g; nil when it pushed nothing.
-func (h Pushes[P]) Of(p P, g GroupID) *Push { return h[p][g] }
+func (h pushes[P]) Of(p P, g GroupID) *Push { return h[p][g] }
 
 // Entry is what the node pushed p of g, made empty on first use; made says it was.
-func (h Pushes[P]) Entry(p P, g GroupID) (e *Push, made bool) { return entry(h, p, g) }
+func (h pushes[P]) Entry(p P, g GroupID) (e *Push, made bool) { return entry(h, p, g) }
 
 // Forget drops what the node pushed p, when its connection closes.
-func (h Pushes[P]) Forget(p P) { delete(h, p) }
+func (h pushes[P]) Forget(p P) { delete(h, p) }
 
-// Age counts a heartbeat, as PeerHoldings.Age does.
-func (h Pushes[P]) Age() { age(h, func(e *Push) *int { return &e.TTL }, nil) }
+// Age counts a heartbeat, as peerHoldings.Age does.
+func (h pushes[P]) Age() { age(h, func(e *Push) *int { return &e.TTL }, nil) }
 
 func entry[P comparable, E any](h map[P]map[GroupID]*E, p P, g GroupID) (*E, bool) {
 	gs := h[p]

@@ -35,7 +35,7 @@ func decoding(t *testing.T, cfg Config) *probeRig {
 	t.Helper()
 	pr := newProbeRig(t, cfg, 2*time.Second)
 	pr.at(2500 * time.Millisecond)
-	if s := pr.n.m.Lookup(pr.g); s == nil || s.State != Decoding || pr.decodes() != 1 {
+	if s := pr.n.m.Lookup(pr.g); s == nil || s.State != groupDecoding || pr.decodes() != 1 {
 		t.Fatalf("after the duty: %+v, decodes %d; want DECODING and 1", s, pr.decodes())
 	}
 	return pr

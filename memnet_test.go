@@ -254,20 +254,20 @@ func (n *memNode) onMessage(from int, m Message) {
 // The core's state that the tests read goes through these accessors. When the state moves into the
 // core's Node, only their bodies change, and the tests stay as they are.
 func (n *memNode) Mine() Holdings                 { return n.mine }
-func (n *memNode) Peers() PeerHoldings[int]       { return n.peers }
-func (n *memNode) Pushed() Pushes[int]            { return n.pushed }
+func (n *memNode) Peers() peerHoldings[int]       { return n.peers }
+func (n *memNode) Pushed() pushes[int]            { return n.pushed }
 func (n *memNode) Asks() *Asks[int]               { return &n.asks }
-func (n *memNode) Served() Served[int]            { return n.served }
+func (n *memNode) Served() served[int]            { return n.served }
 func (n *memNode) Offers() *Offers[int]           { return &n.offers }
 func (n *memNode) Promises() *Promises[int]       { return &n.promises }
 func (n *memNode) LastResorts() *LastResorts[int] { return &n.lastResorts }
 func (n *memNode) IHave() *IHaveLimits[int]       { return &n.ihave }
 func (n *memNode) HeldBack() *HeldBack            { return &n.heldBack }
-func (n *memNode) History() *GossipHistory        { return &n.history }
-func (n *memNode) Pace() *PaceQueue[int]          { return &n.pace }
+func (n *memNode) History() *gossipHistory        { return &n.history }
+func (n *memNode) Pace() *paceQueue[int]          { return &n.pace }
 func (n *memNode) Ties() *Ties[int]               { return &n.ties }
 func (n *memNode) Pending() *Pending[int]         { return &n.pending }
-func (n *memNode) Machine() *Machine[struct{}]    { return n.m }
+func (n *memNode) Machine() *machine[struct{}]    { return n.m }
 func (n *memNode) Rel() *Relations[int]           { return n.rel }
 
 // memFault is one Fault against a peer.
@@ -304,10 +304,10 @@ type memNet struct {
 	// relations: the links are joined and grafted through the core's relations, and a forwarding
 	// node pushes to its out-pushees instead of to every link.
 	relations bool
-	// paced: the source paces its holding through the core's Origin ([P4], §4.7): leads and
+	// paced: the source paces its holding through the core's origin ([P4], §4.7): leads and
 	// acknowledgements in place of its whole holding before any chunk.
 	paced bool
-	// retry: an ask on an offer opens a promise and arms the core's RetryOffer (seacast-lite.md
+	// retry: an ask on an offer opens a promise and arms the core's retryOffer (seacast-lite.md
 	// §6.1), and the clock moves to the next timer when the net is quiet.
 	retry bool
 	// lastResort: with the retry, a chunk whose announcers are all parked is asked of them once
@@ -493,13 +493,13 @@ func (n *memNode) publish(chunks []Chunk) {
 	if n.net.sourceR > 0 {
 		nd.Publish(n.net.now, PublishInput{Shards: chunks})
 	} else {
-		nd.publish(chunks, func(GroupID) ([][]int, []SourceSend[int]) {
+		nd.publish(chunks, func(GroupID) ([][]int, []sourceSend[int]) {
 			var targets [][]int
-			var sends []SourceSend[int]
+			var sends []sourceSend[int]
 			for i, c := range chunks {
 				p := nd.links[i%len(nd.links)]
 				targets = append(targets, []int{p})
-				sends = append(sends, SourceSend[int]{Peer: p, Index: c.Index})
+				sends = append(sends, sourceSend[int]{Peer: p, Index: c.Index})
 			}
 			return targets, sends
 		}, nrSourceStripe, nil)
@@ -766,7 +766,7 @@ func (n *memNode) noteAsked(g GroupID, i uint32) {
 // ask is the quiet network's rule: each missing index of the first link that holds it, if MayAsk
 // allows. It says whether the node asked anything.
 func (n *memNode) ask(g GroupID) bool {
-	if s := n.m.Lookup(g); s != nil && s.State == Complete || n.gateClosed {
+	if s := n.m.Lookup(g); s != nil && s.State == groupComplete || n.gateClosed {
 		return false
 	}
 	wants := map[int]*Bits{}
@@ -881,7 +881,7 @@ func (net *memNet) complete() {
 	t := net.t
 	for _, nd := range net.nodes {
 		s := nd.m.Lookup(net.group)
-		if s == nil || s.State != Complete || nd.mine.Count(net.group) != net.n {
+		if s == nil || s.State != groupComplete || nd.mine.Count(net.group) != net.n {
 			t.Fatalf("node %d: %d of %d held, state %v", nd.id, nd.mine.Count(net.group), net.n, s)
 		}
 		if !slices.Equal(nd.events, []Event{EvCompleted}) {
@@ -908,7 +908,7 @@ func heldBy(h Holdings, g GroupID) []uint32 {
 }
 
 // peerHeld is the same for p's holding as h records it.
-func peerHeld(h PeerHoldings[int], p int, g GroupID) []uint32 {
+func peerHeld(h peerHoldings[int], p int, g GroupID) []uint32 {
 	if e := h.Of(p, g); e != nil {
 		return e.Bits.Indices()
 	}
@@ -1271,7 +1271,7 @@ func TestMemNetSeen(t *testing.T) {
 }
 
 // TestMemNetSource runs the source's paced holding ([P4], §4.7, at SOURCE_OFFERS = ACK) through
-// the core's Origin, with the net's paced source. Node 0 publishes 4 chunks to nodes 1 and 2, its
+// the core's origin, with the net's paced source. Node 0 publishes 4 chunks to nodes 1 and 2, its
 // two links, which forward nothing and share no link. The stripe pushes 0 and 2 to node 1, and 1
 // and 3 to node 2. Before its first chunk each hears the lead, a holding naming that chunk alone
 // and not complete: 0 for node 1, 1 for node 2. Each chunk is acknowledged at the first holding
@@ -1313,7 +1313,7 @@ func TestMemNetSource(t *testing.T) {
 	net.logRules()
 }
 
-// TestMemNetRetry runs the retry (seacast-lite.md §6.1) through the core's RetryOffer, with the
+// TestMemNetRetry runs the retry (seacast-lite.md §6.1) through the core's retryOffer, with the
 // net's retry and its asks on an offer. Node 0 links to nodes 1 and 2, and none forwards. Node 2
 // holds the group's one chunk; node 1 holds nothing. Both offer it to node 0, node 1 first: node 0
 // asks node 1, and node 2's offer finds the ask in flight. Node 1 answers nothing, and its promise
@@ -1340,7 +1340,7 @@ func TestMemNetRetry(t *testing.T) {
 	net.send(2, 0, Have{Group: net.group, Bits: b, Offer: true})
 	net.settle()
 	n0 := net.nodes[0]
-	if s := n0.Machine().Lookup(net.group); s == nil || s.State != Complete || !n0.Mine().Held(net.group, 0) {
+	if s := n0.Machine().Lookup(net.group); s == nil || s.State != groupComplete || !n0.Mine().Held(net.group, 0) {
 		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.Mine(), net.group))
 	}
 	if !net.nodes[1].Mine().Held(net.group, 0) {
@@ -1489,7 +1489,7 @@ func TestMemNetLastResort(t *testing.T) {
 	net.send(2, 0, Have{Group: net.group, Bits: one, Offer: true})
 	net.settle()
 	n0, g := net.nodes[0], net.group
-	if s, got := n0.Machine().Lookup(g), heldBy(n0.Mine(), g); s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
+	if s, got := n0.Machine().Lookup(g), heldBy(n0.Mine(), g); s == nil || s.State != groupComplete || !slices.Equal(got, []uint32{0, 1}) {
 		t.Fatalf("node 0: state %v, holding %v; want complete, holding both", s, got)
 	}
 	if a, b, c := net.nodes[2].Served().Of(g, 0), net.nodes[1].Served().Of(g, 0), n0.Served().Of(g, 1); a != 1 || b != 1 || c != 1 {
@@ -1586,7 +1586,7 @@ func TestMemNetHeldBack(t *testing.T) {
 	net.send(1, 0, Have{Group: g, Bits: all, Offer: true})
 	net.settle()
 	s, got := n0.Machine().Lookup(g), heldBy(n0.Mine(), g)
-	if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1, 2, 3, 4}) {
+	if s == nil || s.State != groupComplete || !slices.Equal(got, []uint32{0, 1, 2, 3, 4}) {
 		t.Fatalf("node 0: state %v, holding %v; want complete, holding all five", s, got)
 	}
 	if got := net.nodes[1].Served().Of(g, 0); got != 5 {
@@ -1665,7 +1665,7 @@ func TestMemNetGossip(t *testing.T) {
 	for p := 1; p <= 3; p++ {
 		nd := net.nodes[p]
 		s, got := nd.Machine().Lookup(g), heldBy(nd.Mine(), g)
-		if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
+		if s == nil || s.State != groupComplete || !slices.Equal(got, []uint32{0, 1}) {
 			t.Fatalf("node %d: state %v, holding %v; want complete, holding both", p, s, got)
 		}
 		if got := n0.Served().Of(g, p); got != 2 {
@@ -1739,7 +1739,7 @@ func TestMemNetPacedGossip(t *testing.T) {
 	for p := 1; p <= 3; p++ {
 		nd := net.nodes[p]
 		s, got := nd.Machine().Lookup(g), heldBy(nd.Mine(), g)
-		if s == nil || s.State != Complete || !slices.Equal(got, []uint32{0, 1}) {
+		if s == nil || s.State != groupComplete || !slices.Equal(got, []uint32{0, 1}) {
 			t.Fatalf("node %d: state %v, holding %v; want complete, holding both", p, s, got)
 		}
 		if got := n0.Served().Of(g, p); got != 2 {
@@ -2014,7 +2014,7 @@ func TestMemNetClose(t *testing.T) {
 			n0.IHave().frames, n0.IHave().asked)
 	}
 	net.settle()
-	if s := n0.Machine().Lookup(g); s == nil || s.State != Complete || !n0.Mine().Held(g, 0) {
+	if s := n0.Machine().Lookup(g); s == nil || s.State != groupComplete || !n0.Mine().Held(g, 0) {
 		t.Fatalf("node 0: state %v, holding %v; want complete, holding 0", s, heldBy(n0.Mine(), g))
 	}
 	if got := heldBy(net.nodes[1].Mine(), g); len(got) != 0 {

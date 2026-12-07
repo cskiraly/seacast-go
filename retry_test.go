@@ -7,27 +7,29 @@ import (
 	"time"
 )
 
-// retryEnv is a node for RetryOffer: announcers in order, each parked, tied or with an ask
+// fakeRetryEnv is a node for retryOffer: announcers in order, each parked, tied or with an ask
 // outstanding as set. Its effects are logged in order.
-type retryEnv struct {
+type fakeRetryEnv struct {
 	held, stop, expired bool
 	anns                []string
 	parked, tied, out   map[string]bool
 	log                 []string
 }
 
-func (e *retryEnv) Held(GroupID, uint32) bool                      { return e.held }
-func (e *retryEnv) StopPull(GroupID) bool                          { return e.stop }
-func (e *retryEnv) Expired(GroupID) bool                           { return e.expired }
-func (e *retryEnv) Announcers(GroupID, uint32) []string            { return e.anns }
-func (e *retryEnv) Parked(p string, _ GroupID) bool                { return e.parked[p] }
-func (e *retryEnv) Tied(p string, _ GroupID, _ uint32) bool        { return e.tied[p] }
-func (e *retryEnv) Outstanding(p string, _ GroupID, _ uint32) bool { return e.out[p] }
-func (e *retryEnv) LastResort(_ GroupID, i uint32) {
+func (e *fakeRetryEnv) Held(GroupID, uint32) bool                      { return e.held }
+func (e *fakeRetryEnv) StopPull(GroupID) bool                          { return e.stop }
+func (e *fakeRetryEnv) Expired(GroupID) bool                           { return e.expired }
+func (e *fakeRetryEnv) Announcers(GroupID, uint32) []string            { return e.anns }
+func (e *fakeRetryEnv) Parked(p string, _ GroupID) bool                { return e.parked[p] }
+func (e *fakeRetryEnv) Tied(p string, _ GroupID, _ uint32) bool        { return e.tied[p] }
+func (e *fakeRetryEnv) Outstanding(p string, _ GroupID, _ uint32) bool { return e.out[p] }
+func (e *fakeRetryEnv) LastResort(_ GroupID, i uint32) {
 	e.log = append(e.log, fmt.Sprintf("last resort %d", i))
 }
-func (e *retryEnv) RetryLater(_ GroupID, i uint32) { e.log = append(e.log, fmt.Sprintf("later %d", i)) }
-func (e *retryEnv) Ask(p string, _ GroupID, i uint32) {
+func (e *fakeRetryEnv) RetryLater(_ GroupID, i uint32) {
+	e.log = append(e.log, fmt.Sprintf("later %d", i))
+}
+func (e *fakeRetryEnv) Ask(p string, _ GroupID, i uint32) {
 	e.log = append(e.log, fmt.Sprintf("ask %s %d", p, i))
 }
 
@@ -44,29 +46,29 @@ func TestRetryOffer(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name  string
-		env   retryEnv
+		env   fakeRetryEnv
 		asked []ask
 		want  []string
 	}{
-		{"held", retryEnv{held: true, anns: []string{"a"}}, nil, nil},
-		{"pull stopped", retryEnv{stop: true, anns: []string{"a"}}, nil, nil},
-		{"expired", retryEnv{expired: true, anns: []string{"a"}}, nil, nil},
-		{"an ask in flight", retryEnv{anns: []string{"a", "b"}}, []ask{{"a", w - time.Millisecond}}, nil},
-		{"an ask in flight, every announcer parked", retryEnv{anns: []string{"a"}, parked: map[string]bool{"a": true}},
+		{"held", fakeRetryEnv{held: true, anns: []string{"a"}}, nil, nil},
+		{"pull stopped", fakeRetryEnv{stop: true, anns: []string{"a"}}, nil, nil},
+		{"expired", fakeRetryEnv{expired: true, anns: []string{"a"}}, nil, nil},
+		{"an ask in flight", fakeRetryEnv{anns: []string{"a", "b"}}, []ask{{"a", w - time.Millisecond}}, nil},
+		{"an ask in flight, every announcer parked", fakeRetryEnv{anns: []string{"a"}, parked: map[string]bool{"a": true}},
 			[]ask{{"a", w - time.Millisecond}}, nil},
-		{"the window just closed", retryEnv{anns: []string{"a", "b"}, out: map[string]bool{"a": true}},
+		{"the window just closed", fakeRetryEnv{anns: []string{"a", "b"}, out: map[string]bool{"a": true}},
 			[]ask{{"a", w}}, []string{"ask b 2"}},
-		{"no announcer", retryEnv{}, nil, []string{"last resort 2"}},
-		{"every announcer parked or tied", retryEnv{anns: []string{"a", "b"}, parked: map[string]bool{"a": true},
+		{"no announcer", fakeRetryEnv{}, nil, []string{"last resort 2"}},
+		{"every announcer parked or tied", fakeRetryEnv{anns: []string{"a", "b"}, parked: map[string]bool{"a": true},
 			tied: map[string]bool{"b": true}}, nil, []string{"last resort 2"}},
-		{"the parked and the tied passed over", retryEnv{anns: []string{"a", "b", "c"}, parked: map[string]bool{"a": true},
+		{"the parked and the tied passed over", fakeRetryEnv{anns: []string{"a", "b", "c"}, parked: map[string]bool{"a": true},
 			tied: map[string]bool{"b": true}}, nil, []string{"ask c 2"}},
-		{"every one left outstanding", retryEnv{anns: []string{"a", "b", "c"}, parked: map[string]bool{"c": true},
+		{"every one left outstanding", fakeRetryEnv{anns: []string{"a", "b", "c"}, parked: map[string]bool{"c": true},
 			out: map[string]bool{"a": true, "b": true}}, nil, []string{"later 2"}},
-		{"the outstanding passed over", retryEnv{anns: []string{"a", "b"}, out: map[string]bool{"a": true}}, nil,
+		{"the outstanding passed over", fakeRetryEnv{anns: []string{"a", "b"}, out: map[string]bool{"a": true}}, nil,
 			[]string{"ask b 2"}},
-		{"the first untried", retryEnv{anns: []string{"a", "b", "c"}}, []ask{{"a", time.Second}}, []string{"ask b 2"}},
-		{"the least recently tried", retryEnv{anns: []string{"b", "c", "a"}},
+		{"the first untried", fakeRetryEnv{anns: []string{"a", "b", "c"}}, []ask{{"a", time.Second}}, []string{"ask b 2"}},
+		{"the least recently tried", fakeRetryEnv{anns: []string{"b", "c", "a"}},
 			[]ask{{"a", 3 * time.Second}, {"c", 2 * time.Second}, {"b", time.Second}}, []string{"ask a 2"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -77,7 +79,7 @@ func TestRetryOffer(t *testing.T) {
 				}
 			}
 			env := c.env
-			pick, ok := RetryOffer(&env, &a, g, 2, t0, w)
+			pick, ok := retryOffer(&env, &a, g, 2, t0, w)
 			if !slices.Equal(env.log, c.want) {
 				t.Fatalf("log %q, want %q", env.log, c.want)
 			}
@@ -116,7 +118,7 @@ func TestPick(t *testing.T) {
 		{[]string{"a", "b", "c"}, map[string]int{"a": 3, "b": 1, "c": 1}, "b", true},
 		{[]string{"c", "b", "a"}, map[string]int{"a": 3, "b": 1, "c": 1}, "c", true},
 	} {
-		got, ok := Pick(c.cands, func(p string) (time.Time, bool) {
+		got, ok := pickAnnouncer(c.cands, func(p string) (time.Time, bool) {
 			s, in := c.tried[p]
 			return t0.Add(time.Duration(s) * time.Second), in
 		})

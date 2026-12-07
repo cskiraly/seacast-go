@@ -63,7 +63,7 @@ const (
 )
 
 // PushOrder is choose_push's choice of peers (Config.PushOrder): the order in which a chunk's push
-// candidates take the push budget's places, at the source and at a relay. ChoosePush returns the
+// candidates take the push budget's places, at the source and at a relay. choosePush returns the
 // candidates in that order, and the first budget are its push targets; what becomes of each is the
 // caller's (with SenderInForward, a relay's sender may take a place, and it is not pushed to). At a
 // relay, forward returns the rest as the peers to offer the chunk to instead; the source's plan
@@ -97,7 +97,7 @@ const (
 	// first, so that the order of peers tied on what they hold may differ from chunk to chunk
 	// (seacast-lite.md §5.3's tiebreak; seacast-rs hashes the chunk id's bytes instead). It replaces
 	// a Draws authority's rank and keeps its draws. It acts only when the budget doesn't cover
-	// every candidate (ChoosePush). At the source, which doesn't draw, the rank, then the larger
+	// every candidate (choosePush). At the source, which doesn't draw, the rank, then the larger
 	// peer, decides which of the peers tied on demotion and count it targets. A relay with a budget
 	// above 0 and a peer not demoted draws its targets among those at or below their median count
 	// and fills any places left in rank order (lowerHalf), so with a uniform draw (the node's own)

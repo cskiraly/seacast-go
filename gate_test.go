@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// fakeGateEnv is a GateEnv over fakeTieEnv's groups and log: a copy resumed, the asks before the
+// fakeGateEnv is a gateEnv over fakeTieEnv's groups and log: a copy resumed, the asks before the
 // gate tested and the ledger read are logged, and the ledger of a group is ledger's.
 type fakeGateEnv struct {
 	*fakeTieEnv

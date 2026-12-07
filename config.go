@@ -39,7 +39,7 @@ type Config struct {
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
 	RelationParams RelationParams
 	ForkDigest     [4]byte
-	// Paced is [P4]: the source paces its holding through Origin, a lead before each link's first
+	// Paced is [P4]: the source paces its holding (origin.go), a lead before each link's first
 	// chunk and its acknowledgements after, in place of its whole holding before any chunk.
 	Paced bool
 	// SourceOffersPublish is seacast-lite.md §5.1's SOURCE_OFFERS = PUBLISH, with Paced: the source
@@ -103,7 +103,7 @@ type Config struct {
 	// opening's first asks, of its ledger and of the ties it drops, before the retry looks for an
 	// announcer. A retry is not capped: one window after an ask, or a gate's ask of an index asked
 	// before. Nor are the last resort and the probes. An index the cap held back stays offered, and
-	// is asked of an announcer the retry picks (RetryOffer) once there is room: when a chunk of its
+	// is asked of an announcer the retry picks (retry_offer) once there is room: when a chunk of its
 	// group arrives, and at each heartbeat.
 	AskCap  bool
 	AskCapH int
@@ -146,7 +146,7 @@ type Config struct {
 	// pull stopped; nor is anything the retry would ask meanwhile (a gate's ledger, a dropped tie's
 	// chunk). When the delay has run, one timer per group asks what is offered of it and not held
 	// (its ledger: with AskRarest in a random order, the rarest first; else in index order), each
-	// index within the ask cap (AskCap) and as the retry asks it (RetryOffer, StartEnded): by its
+	// index within the ask cap (AskCap) and as the retry asks it (retry_offer, StartEnded): by its
 	// index, without the IHAVE limits or the host's RequestPolicy. It asks nothing for a group that
 	// expired or whose pull stopped, nor for one whose gate is shut or whose gate's opening is still
 	// in progress: that opening asks its ledger. A claim's probe is not delayed. known_at goes with

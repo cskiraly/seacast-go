@@ -8,10 +8,10 @@ import "cmp"
 // (Relations.Close), the window's line (Window.Close), the queue and the stock state stay the
 // binding's to close.
 
-// PeerState is the core's per-connection state of a node, as the binding holds it.
-type PeerState[P cmp.Ordered] struct {
-	Holdings    PeerHoldings[P]
-	Pushes      Pushes[P]
+// peerState is the core's per-connection state of a node, as the binding holds it.
+type peerState[P cmp.Ordered] struct {
+	Holdings    peerHoldings[P]
+	Pushes      pushes[P]
 	Offers      *Offers[P]
 	Asks        *Asks[P]
 	LastResorts *LastResorts[P]
@@ -23,7 +23,7 @@ type PeerState[P cmp.Ordered] struct {
 // peerGone is p's connection closing: what p told the node of its holdings and what the node pushed
 // it, p's offers, tries and places in the last resort's counts, its open promises (its parks kept),
 // its IHAVE counts for the heartbeat, and its ties and slots. It returns how many promises it closed.
-func peerGone[P cmp.Ordered](s PeerState[P], p P) int {
+func peerGone[P cmp.Ordered](s peerState[P], p P) int {
 	s.Holdings.Forget(p)
 	s.Pushes.Forget(p)
 	s.Offers.Forget(p)

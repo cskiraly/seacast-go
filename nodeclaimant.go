@@ -17,7 +17,7 @@ func (n *Node[P]) claimsIndex(g GroupID, i uint32) bool {
 		return true
 	}
 	s := n.m.Lookup(g)
-	return s != nil && s.State == Decoding
+	return s != nil && s.State == groupDecoding
 }
 
 // probeOfClaim is probe_of_claim: p's ask of index i of g, marked a probe, is its probe of our claim
