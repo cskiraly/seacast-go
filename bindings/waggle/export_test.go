@@ -102,26 +102,49 @@ func DecodeEIP(b *Binding, p peer.ID, op *pb.ObjectPieces) ([]wire.Message, erro
 	return b.eip.decode(p, op)
 }
 
-// Closed has b take p's last connection as closed, as libp2p reports it.
-func Closed(b *Binding, p peer.ID) {
-	b.eip.mu.Lock()
-	defer b.eip.mu.Unlock()
-	b.eip.closes[p]++
-}
+// Reconnected has b take what p tells and sends from now on as a new connection's.
+func Reconnected(b *Binding, p peer.ID) { b.eip.connection(p) }
 
-// ClosedOn has b hear libp2p's notice that a connection to p closed, n saying what is left of p's.
-func ClosedOn(b *Binding, n network.Network, p peer.ID) { b.eip.closed(n, p) }
+// EIPNotifee is what b has libp2p tell it of connections in EIP-8529's format.
+func EIPNotifee(b *Binding) network.Notifiee { return b.eipNotifee() }
 
-// EventDecoded has b's driver report that the node decoded g.
-func EventDecoded(b *Binding, g seacast.GroupID) {
-	b.cfg.Driver.Events(seacast.NodeEvent{Kind: seacast.EventDecoded, Group: g})
+// Event has b's driver report an event of kind about g.
+func Event(b *Binding, kind seacast.NodeEventKind, g seacast.GroupID) {
+	b.cfg.Driver.Events(seacast.NodeEvent{Kind: kind, Group: g})
 }
 
 // Sweep has b forget the groups that are no longer Live.
 func Sweep(b *Binding) { b.eip.sweep() }
 
 // Announcement is what a new link to p would carry first.
-func Announcement(b *Binding, p peer.ID) []*pb.ObjectPieces { return b.eip.announcement(p) }
+func Announcement(b *Binding, p peer.ID) []*pb.ObjectPieces {
+	var ops []*pb.ObjectPieces
+	for _, a := range b.eip.announcement(p) {
+		ops = append(ops, a.op)
+	}
+	return ops
+}
+
+// HandOff hands op, m's form to p, to a Waggle that drops it; false if it wasn't handed.
+func HandOff(b *Binding, p peer.ID, m wire.Message, op *pb.ObjectPieces) bool {
+	return b.eip.handoff(p, m, op, func() {})
+}
+
+// Handed is the chunks of g that b handed to Waggle for p.
+func Handed(b *Binding, p peer.ID, g seacast.GroupID) uint64 {
+	b.eip.mu.Lock()
+	defer b.eip.mu.Unlock()
+	if pe := b.eip.peers[p]; pe != nil {
+		return pe.handed[g]
+	}
+	return 0
+}
+
+// Release is what a batch does with chunk c to p when Waggle doesn't take it.
+func Release(b *Binding, p peer.ID, c seacast.Chunk) { b.eip.release(p, c.Group, c.Index) }
+
+// ReadEIP is b's reader with op, read from p, in EIP-8529's format.
+func ReadEIP(b *Binding, p peer.ID, op *pb.ObjectPieces) error { return b.readEIP(p, op) }
 
 // SendDead sends msgs to p on a link whose sender failed before Waggle took anything: what a batch
 // meets when its link dies while it queues.

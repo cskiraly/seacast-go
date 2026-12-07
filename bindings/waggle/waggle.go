@@ -350,13 +350,18 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 			return nil, fmt.Errorf("%w: type %d is not attached as ObjectIDs", ErrWire, cfg.Types[0])
 		}
 		eip = newEIPWire(cfg.Types[0], ids, cfg.RejectAcrossReconnects)
-		// A group the node decoded is held whole: a new link announces it (eipWire.announcement).
+		// A group the node decoded is held whole, and one that expired not at all: a new link
+		// announces what is held (eipWire.announcement).
 		inner, reg := cfg.Driver.Events, cfg.Driver.Registry
 		cfg.Driver.Events = func(ev seacast.NodeEvent) {
-			if ev.Kind == seacast.EventDecoded && ev.Group.Type() == eip.t {
+			switch {
+			case ev.Group.Type() != eip.t:
+			case ev.Kind == seacast.EventDecoded:
 				if ot, ok := reg.Type(eip.t); ok {
 					eip.decoded(ev.Group, ot.IndexCount(ev.Group))
 				}
+			case ev.Kind == seacast.EventExpired:
+				eip.expired(ev.Group)
 			}
 			if inner != nil {
 				inner(ev)
@@ -530,9 +535,7 @@ func (b *Binding) Run(ctx context.Context) error {
 		wg.Go(func() { b.pruneGate(ctx, gone) })
 	}
 	if b.eip != nil {
-		nb := &network.NotifyBundle{DisconnectedF: func(n network.Network, c network.Conn) {
-			b.eip.closed(n, c.RemotePeer())
-		}}
+		nb := b.eipNotifee()
 		b.h.Network().Notify(nb)
 		defer b.h.Network().StopNotify(nb)
 	}
@@ -649,6 +652,15 @@ func (b *Binding) drop(p peer.ID) {
 	}
 }
 
+// eipNotifee has each connection to a peer that opens or closes start a new connection's record of
+// what the peer tells and sends (eipPeer).
+func (b *Binding) eipNotifee() *network.NotifyBundle {
+	return &network.NotifyBundle{
+		ConnectedF:    func(_ network.Network, c network.Conn) { b.eip.connection(c.RemotePeer()) },
+		DisconnectedF: func(_ network.Network, c network.Conn) { b.eip.connection(c.RemotePeer()) },
+	}
+}
+
 // subscribed reports whether Waggle can send to p on every topic.
 func (b *Binding) subscribed(p peer.ID) bool {
 	for _, t := range b.topics {
@@ -728,6 +740,13 @@ func (b *Binding) unlink(p peer.ID, s *sender) {
 // deliver hands the driver m, read from p, while p's linked sender lives, and otherwise keeps it for
 // p's next link. A JOIN the node would take is kept as p's last, and then not among the messages.
 func (b *Binding) deliver(p peer.ID, m wire.Message) error {
+	_, err := b.deliverKept(p, m)
+	return err
+}
+
+// deliverKept is deliver that also reports whether m reached the driver or was kept for p's next
+// link: false is a message dropped, its peer's early frames full.
+func (b *Binding) deliverKept(p peer.ID, m wire.Message) (bool, error) {
 	if f := b.onRead.Load(); f != nil {
 		(*f)(p, m)
 	}
@@ -742,14 +761,41 @@ func (b *Binding) deliver(p peer.ID, m wire.Message) error {
 		b.joins[p][j.ObjectType] = j
 	}
 	if s := b.linked[p]; s != nil && s.alive() {
-		return b.hand(p, m)
+		return true, b.hand(p, m)
 	}
 	if join {
-		return nil // the next link gets it first
+		return true, nil // the next link gets it first
 	}
 	kept, ok := b.early[p]
 	if (ok || len(b.early) < driver.EarlyPeers) && len(kept) < driver.EarlyFrames {
 		b.early[p] = append(kept, m)
+		return true, nil
+	}
+	return false, nil
+}
+
+// readEIP hands the driver, in order, each message an ObjectPieces p sent in EIP-8529's format stands
+// for (one topic, no gate), and reports a violation. A chunk dropped before the driver is forgotten,
+// so p may send it again. Its error is the driver's stop.
+func (b *Binding) readEIP(p peer.ID, op *pb.ObjectPieces) error {
+	msgs, err := b.eip.decode(p, op)
+	if err != nil {
+		if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
+			b.cfg.Violation(p, err)
+		}
+		return nil
+	}
+	for _, m := range msgs {
+		if b.cfg.Read != nil {
+			b.cfg.Read(p, m, op)
+		}
+		kept, err := b.deliverKept(p, m)
+		if err != nil {
+			return err
+		}
+		if c, ok := m.(wire.Chunk); ok && !kept {
+			b.eip.forget(p, c.Group, c.Index)
+		}
 	}
 	return nil
 }
@@ -803,21 +849,9 @@ func (b *Binding) read(i int, t *gw.Topic) {
 		if op == nil {
 			return // the topic closed
 		}
-		if b.eip != nil { // one topic, no gate: each message the ObjectPieces stands for, in order
-			msgs, err := b.eip.decode(p, op)
-			if err != nil {
-				if errors.Is(err, wire.ErrViolation) && b.cfg.Violation != nil {
-					b.cfg.Violation(p, err)
-				}
-				continue
-			}
-			for _, m := range msgs {
-				if b.cfg.Read != nil {
-					b.cfg.Read(p, m, op)
-				}
-				if b.deliver(p, m) != nil {
-					return
-				}
+		if b.eip != nil {
+			if b.readEIP(p, op) != nil {
+				return
 			}
 			continue
 		}
@@ -999,31 +1033,38 @@ func (s *sender) queue(ctx context.Context, m wire.Message, t seacast.TypeID, op
 		return errFailed
 	default:
 	}
-	s.mu.Lock()
-	s.sent[i]++
-	s.mu.Unlock()
-	s.b.topics[i].SendMessage(s.p, op)
+	send := func() {
+		s.mu.Lock()
+		s.sent[i]++
+		s.mu.Unlock()
+		s.b.topics[i].SendMessage(s.p, op)
+	}
+	if s.b.eip != nil {
+		s.b.eip.handoff(s.p, m, op, send) // in order, with what p was told by then
+		return nil
+	}
+	send()
 	return nil
 }
 
 // announce hands Waggle ops, a new link's first messages (eipWire.announcement), before any batch
 // of the driver's: sendMu is taken here and held until they are queued, so the link's first Send
 // waits for them. It stops once s is no longer p's sender, and fails s if one can't be queued.
-func (s *sender) announce(ops []*pb.ObjectPieces) {
+func (s *sender) announce(ops []announced) {
 	if len(ops) == 0 {
 		return
 	}
 	s.sendMu.Lock()
 	go func() {
 		defer s.sendMu.Unlock()
-		for _, op := range ops {
+		for _, a := range ops {
 			s.b.mu.Lock()
 			current := s.b.senders[s.p] == s
 			s.b.mu.Unlock()
 			if !current {
 				return
 			}
-			if err := s.queue(s.b.ctx, wire.Have{}, s.b.eip.t, op); err != nil {
+			if err := s.queue(s.b.ctx, wire.Have{Group: a.g}, s.b.eip.t, a.op); err != nil {
 				s.b.failed(s.p, s)
 				return
 			}

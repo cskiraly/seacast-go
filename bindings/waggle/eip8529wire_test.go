@@ -38,6 +38,7 @@ type woofType struct {
 	writes      atomic.Int32 // chunks written
 	told        atomic.Int32 // Told calls
 	parses      atomic.Int32 // Parse calls
+	groups      atomic.Int32 // Group calls: a type's per-sender rules record there
 }
 
 func newWoofType() *woofType { return &woofType{dead: map[seacast.GroupID]bool{}} }
@@ -60,6 +61,7 @@ func (w *woofType) Parse(id, pieces []byte) error {
 }
 
 func (w *woofType) Group(_ peer.ID, id []byte) (seacast.GroupID, error) {
+	w.groups.Add(1)
 	if w.ignore.Load() {
 		return "", waggle.ErrIgnore
 	}
@@ -235,8 +237,9 @@ func equalMessage(a, b wire.Message) bool {
 // TestEIP8529Shape: the whole message's shape is checked before anything is recorded. No objectID,
 // metadata of other than 16 bytes, what the type's Parse refuses, or a group of another type is a
 // violation, an id the type's Group ignores is dropped without one, and none of them counts as the
-// peer's have or chunk. A message with no objectID never reaches the type, and a malformed one
-// reaches neither its Told nor its Read.
+// peer's have or chunk. A message with no objectID never reaches the type, a malformed one never
+// reaches its Group (where a type's per-sender rules record the sender's id), and none of them
+// reaches its Told, which comes only after a Read without error.
 func TestEIP8529Shape(t *testing.T) {
 	b, w := woofBinding(t, false)
 	g := aggregate(1)[0].Group
@@ -245,25 +248,29 @@ func TestEIP8529Shape(t *testing.T) {
 		t.Errorf("no objectID: %v and %d Parse calls, want a violation and none", err, w.parses.Load())
 	}
 	for _, c := range []struct {
-		name string
-		op   *pb.ObjectPieces
+		name  string
+		op    *pb.ObjectPieces
+		group bool // it reaches the type's Group
 	}{
-		{"17 metadata bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 17)}},
-		{"15 metadata bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 15)}},
-		{"17 metadata bytes with a chunk", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 17), Pieces: []byte{0, 0, 0, 1}}},
-		{"an objectID of 47 bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g)[:47], Pieces: []byte{0, 0, 0, 1}}},
-		{"pieces past the bound", &pb.ObjectPieces{ObjectID: objectIDOf(g), Pieces: make([]byte, 1025)}},
-		{"a group of another type", md(other, 0b1, 0)},
+		{"17 metadata bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 17)}, false},
+		{"15 metadata bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 15)}, false},
+		{"17 metadata bytes with a chunk", &pb.ObjectPieces{ObjectID: objectIDOf(g), PiecesMetadata: make([]byte, 17), Pieces: []byte{0, 0, 0, 1}}, false},
+		{"an objectID of 47 bytes", &pb.ObjectPieces{ObjectID: objectIDOf(g)[:47], Pieces: []byte{0, 0, 0, 1}}, false},
+		{"pieces past the bound", &pb.ObjectPieces{ObjectID: objectIDOf(g), Pieces: make([]byte, 1025)}, false},
+		{"a group of another type", md(other, 0b1, 0), true},
+		{"a piece the type can't read", &pb.ObjectPieces{ObjectID: objectIDOf(g), Pieces: []byte{1}}, true},
+		{"chunk 64", piece(g, 64), true},
 	} {
+		before := w.groups.Load()
 		if _, err := waggle.DecodeEIP(b, peerP, c.op); !errors.Is(err, wire.ErrViolation) {
 			t.Errorf("%s: %v, want a violation", c.name, err)
+		}
+		if reached := w.groups.Load() != before; reached != c.group {
+			t.Errorf("%s: reached the type's Group %v, want %v", c.name, reached, c.group)
 		}
 	}
 	if n := w.told.Load(); n != 0 {
 		t.Errorf("%d Told calls for malformed messages, want none", n)
-	}
-	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 64)); !errors.Is(err, wire.ErrViolation) {
-		t.Errorf("chunk 64: %v, want a violation", err)
 	}
 	w.ignore.Store(true)
 	if _, err := waggle.DecodeEIP(b, peerP, md(g, 0b1, 0, 0)); !errors.Is(err, waggle.ErrIgnore) {
@@ -327,7 +334,7 @@ func TestEIP8529AcrossReconnects(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		waggle.Closed(b, peerP)
+		waggle.Reconnected(b, peerP)
 		cases := []struct {
 			name string
 			op   *pb.ObjectPieces
@@ -340,7 +347,7 @@ func TestEIP8529AcrossReconnects(t *testing.T) {
 		for _, c := range cases {
 			// Each case on a connection of its own: what it tells is the only thing on it.
 			msgs, err := waggle.DecodeEIP(b, peerP, c.op)
-			waggle.Closed(b, peerP)
+			waggle.Reconnected(b, peerP)
 			if reject {
 				if !errors.Is(err, wire.ErrViolation) {
 					t.Errorf("rejecting across reconnects, %s: %v, want a violation", c.name, err)
@@ -372,32 +379,116 @@ func TestEIP8529AcrossReconnects(t *testing.T) {
 	}
 }
 
-// connectedness is a network.Network that answers Connectedness alone, with c.
-type connectedness struct {
-	network.Network
-	c network.Connectedness
+// connTo is a network.Conn to p, which answers RemotePeer alone.
+type connTo struct {
+	network.Conn
+	p peer.ID
 }
 
-func (n connectedness) Connectedness(peer.ID) network.Connectedness { return n.c }
+func (c connTo) RemotePeer() peer.ID { return c.p }
 
-// TestEIP8529CloseNotice: libp2p's notice that a connection to p closed starts p's next connection
-// only when p has no connection left; while one stays, the rules of the connection still hold.
-func TestEIP8529CloseNotice(t *testing.T) {
+// TestEIP8529ConnectionNotices: each of libp2p's notices that a connection to p opened or closed
+// starts p's next connection, whatever connections are left (a replacement that came up before the
+// old one closed, or overlapping ones); a notice about another peer changes nothing of p's.
+func TestEIP8529ConnectionNotices(t *testing.T) {
+	g := aggregate(1)[0].Group
+	for _, c := range []struct {
+		name   string
+		notice func(network.Notifiee, network.Network, network.Conn)
+	}{
+		{"opened", network.Notifiee.Connected},
+		{"closed", network.Notifiee.Disconnected},
+	} {
+		b, _ := woofBinding(t, false)
+		if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil {
+			t.Fatal(err)
+		}
+		c.notice(waggle.EIPNotifee(b), nil, connTo{p: "q"})
+		if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); !errors.Is(err, wire.ErrViolation) {
+			t.Errorf("a connection to q %s, then p's chunk 1 again: %v, want a violation", c.name, err)
+		}
+		c.notice(waggle.EIPNotifee(b), nil, connTo{p: peerP})
+		if msgs, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil || len(msgs) != 0 {
+			t.Errorf("a connection to p %s, then chunk 1 again: %v, %v; want it dropped, with no violation", c.name, msgs, err)
+		}
+		if n := b.EIP8529Counts().RepeatedAcross; n != 1 {
+			t.Errorf("a connection to p %s: %d counted repeated across, want 1", c.name, n)
+		}
+	}
+}
+
+// TestEIP8529HandOff: at its hand-off to Waggle, a message's metadata carries what p was told by then,
+// so messages encoded in one order and handed in another never show p a have that shrank, nor a
+// request of a chunk announced meanwhile. A chunk handed stays sent to p even if its batch then
+// releases it. A message of a group past its deadline by its hand-off isn't handed.
+func TestEIP8529HandOff(t *testing.T) {
+	b, w := woofBinding(t, false)
+	g := aggregate(1)[0].Group
+	enc := func(m wire.Message) *pb.ObjectPieces {
+		t.Helper()
+		op, _, err := waggle.EncodeTo(b, peerP, m)
+		if op == nil || err != nil {
+			t.Fatalf("encode %+v: %v", m, err)
+		}
+		return op
+	}
+	handed := func(m wire.Message, op *pb.ObjectPieces) waggle.Metadata {
+		t.Helper()
+		if !waggle.HandOff(b, peerP, m, op) {
+			t.Fatalf("%+v not handed", m)
+		}
+		md, err := waggle.ParseMetadata(op.GetPiecesMetadata())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return md
+	}
+	small := enc(wire.Have{Group: g, Bits: wire.Bits{0b1}})   // {0}
+	want := enc(wire.Want{Group: g, Bits: wire.Bits{0b1100}}) // have {0}, request {2, 3}
+	big := enc(wire.Have{Group: g, Bits: wire.Bits{0b110}})   // {0, 1, 2}
+	if md := handed(wire.Have{Group: g}, big); md != (waggle.Metadata{Have: 0b111}) {
+		t.Errorf("the larger have, handed first: %+v", md)
+	}
+	if md := handed(wire.Want{Group: g}, want); md != (waggle.Metadata{Have: 0b111, Request: 0b1000}) {
+		t.Errorf("the want, handed second: %+v, want the have told by then and chunk 2 no longer requested", md)
+	}
+	if md := handed(wire.Have{Group: g}, small); md != (waggle.Metadata{Have: 0b111}) {
+		t.Errorf("the smaller have, handed last: %+v, want it no smaller than the one handed before", md)
+	}
+	c := seacast.Chunk{Group: g, Index: 4, Data: []byte("x")}
+	if !waggle.HandOff(b, peerP, c, enc(c)) {
+		t.Fatal("chunk 4 not handed")
+	}
+	waggle.Release(b, peerP, c)
+	if op, _, _ := waggle.EncodeTo(b, peerP, c); op != nil {
+		t.Error("chunk 4, handed to Waggle and then released by its batch, was written again")
+	}
+	late := seacast.Chunk{Group: g, Index: 5, Data: []byte("x")}
+	op := enc(late)
+	w.kill(g, true)
+	if waggle.HandOff(b, peerP, late, op) {
+		t.Error("chunk 5 was handed after its group's deadline")
+	}
+}
+
+// TestEIP8529DroppedChunk: a chunk the binding drops before the driver (its peer's early frames full,
+// before the link is up) is forgotten, so the peer sending it again is no violation.
+func TestEIP8529DroppedChunk(t *testing.T) {
 	b, _ := woofBinding(t, false)
 	g := aggregate(1)[0].Group
-	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil {
+	for range driver.EarlyFrames / 2 { // an offer and a holding each
+		if err := waggle.ReadEIP(b, peerP, md(g, 0b1, 0)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := waggle.ReadEIP(b, peerP, piece(g, 7)); err != nil {
 		t.Fatal(err)
 	}
-	waggle.ClosedOn(b, connectedness{c: network.Connected}, peerP)
-	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); !errors.Is(err, wire.ErrViolation) {
-		t.Errorf("chunk 1 again while another connection stays: %v, want a violation", err)
+	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 7)); err != nil {
+		t.Errorf("chunk 7 again, after the first copy was dropped: %v, want no violation", err)
 	}
-	waggle.ClosedOn(b, connectedness{c: network.NotConnected}, peerP)
-	if msgs, err := waggle.DecodeEIP(b, peerP, piece(g, 1)); err != nil || len(msgs) != 0 {
-		t.Errorf("chunk 1 again after the last connection closed: %v, %v; want it dropped, with no violation", msgs, err)
-	}
-	if n := b.EIP8529Counts().RepeatedAcross; n != 1 {
-		t.Errorf("%d counted repeated across, want 1", n)
+	if _, err := waggle.DecodeEIP(b, peerP, piece(g, 7)); !errors.Is(err, wire.ErrViolation) {
+		t.Errorf("chunk 7 a third time: %v, want a violation", err)
 	}
 }
 
@@ -537,7 +628,7 @@ func TestEIP8529SendOnce(t *testing.T) {
 	if op, _, _ := waggle.EncodeTo(b, peer.ID("q"), c(0)); op == nil {
 		t.Error("chunk 0 to another peer was not written")
 	}
-	waggle.Closed(b, peerP)
+	waggle.Reconnected(b, peerP)
 	if op, _, _ := waggle.EncodeTo(b, peerP, c(0)); op != nil {
 		t.Error("chunk 0 was written to p again after p reconnected")
 	}
@@ -568,27 +659,36 @@ func TestEIP8529Announcement(t *testing.T) {
 	// g4 decoded and g5's chunk 2 written, with no have written of either: the node holds them all
 	// the same.
 	g4, g5 := aggregate(4)[0].Group, aggregate(5)[0].Group
-	waggle.EventDecoded(b, g4)
+	waggle.Event(b, seacast.EventDecoded, g4)
 	if op, _, _ := waggle.EncodeTo(b, q, seacast.Chunk{Group: g5, Index: 2, Data: []byte("x")}); op == nil {
 		t.Fatal("g5's chunk 2 to q not written")
 	}
 	w.kill(g3, true)
-	got := map[seacast.GroupID]uint64{}
-	for _, op := range waggle.Announcement(b, peerP) {
-		m, err := waggle.ParseMetadata(op.GetPiecesMetadata())
-		if err != nil || m.Request != 0 || len(op.GetPieces()) != 0 {
-			t.Fatalf("announcement %+v, %v", op, err)
+	announced := func(p peer.ID) map[seacast.GroupID]uint64 {
+		t.Helper()
+		got := map[seacast.GroupID]uint64{}
+		for _, op := range waggle.Announcement(b, p) {
+			m, err := waggle.ParseMetadata(op.GetPiecesMetadata())
+			if err != nil || m.Request != 0 || len(op.GetPieces()) != 0 {
+				t.Fatalf("announcement %+v, %v", op, err)
+			}
+			g, _ := newWoofType().Group(p, op.GetObjectID())
+			got[g] = m.Have
 		}
-		g, _ := newWoofType().Group(peerP, op.GetObjectID())
-		got[g] = m.Have
+		return got
 	}
-	if want := map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101, g4: 1<<chunks - 1, g5: 0b100}; !maps.Equal(got, want) {
+	if got, want := announced(peerP), map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101, g4: 1<<chunks - 1, g5: 0b100}; !maps.Equal(got, want) {
 		t.Errorf("announced %v, want %v", got, want)
+	}
+	// g4 expired in the core: the node no longer holds it, and a new peer doesn't hear of it.
+	waggle.Event(b, seacast.EventExpired, g4)
+	if got, want := announced("r"), map[seacast.GroupID]uint64{g1: 0b11, g2: 0b101, g5: 0b100}; !maps.Equal(got, want) {
+		t.Errorf("after g4 expired, announced to a new peer %v, want %v", got, want)
 	}
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g1, Bits: wire.Bits{0b10}}); op != nil {
 		t.Error("a have the announcement already told was written again")
 	}
-	waggle.Closed(b, peerP)
+	waggle.Reconnected(b, peerP)
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g1, Bits: wire.Bits{0b10}}); op != nil {
 		t.Error("what was told p was forgotten when p reconnected")
 	}
@@ -650,6 +750,10 @@ func TestEIP8529Delivers(t *testing.T) {
 	}
 	if nt.rec.Completed(1, g) != 1 {
 		t.Fatalf("node 1 completed the group %d times, want 1", nt.rec.Completed(1, g))
+	}
+	// Node 1's only peer was node 0, so each chunk went from node 0's senders through the hand-off.
+	if h := waggle.Handed(nt.bs[0], nt.hosts[1].ID(), g); h != 1<<chunks-1 {
+		t.Errorf("node 0 handed node 1 chunks %b, want all %d", h, chunks)
 	}
 	nt.connect(1, 2)
 	nt.await(g, 10*time.Second)
