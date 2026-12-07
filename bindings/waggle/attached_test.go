@@ -158,6 +158,68 @@ func TestBindingTwoTypes(t *testing.T) {
 	}
 }
 
+// aggregatesOnly runs the aggregates alone, a payload type of `chunks` chunks.
+type aggregatesOnly struct{}
+
+func (aggregatesOnly) Type(t seacast.TypeID) (seacast.ObjectType, bool) {
+	return seacasttest.PayloadType{N: chunks}, t == typeAggregate
+}
+
+// TestBindingLoneType runs the aggregates alone, attached, on nodes without relations, on a line and
+// on a star of libp2p hosts over Waggle. Each node takes every link as joined on the aggregates
+// (seacast.Config.LoneType), as it would on the payload, so a group published at one node reaches
+// every other, and each completes it once, with no fault; every attachment read is the one written
+// for the reader. On the star the hub pushes each chunk to RNode (2) of its three other leaves, which
+// may differ from chunk to chunk, and offers it to the third, which asks for it only from a link
+// joined on its type.
+func TestBindingLoneType(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		n, src int
+		links  [][2]int
+	}{
+		{"line", 4, 0, [][2]int{{0, 1}, {1, 2}, {2, 3}}},
+		{"star from a leaf", 5, 3, [][2]int{{0, 1}, {0, 2}, {0, 3}, {0, 4}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tags := make([]*tagged, c.n)
+			for i := range tags {
+				tags[i] = newTagged()
+			}
+			nt := newNetWith(t, c.n, func(i int, cfg *waggle.Config) {
+				cfg.Types = []seacast.TypeID{typeAggregate}
+				cfg.Attached = map[seacast.TypeID]waggle.Attached{typeAggregate: tags[i]}
+				cfg.Driver.Node.Relations = false
+				cfg.Driver.Registry = aggregatesOnly{}
+			})
+			for i, a := range tags {
+				a.setSelf(nt.hosts[i].ID())
+			}
+			deg := make([]int, c.n)
+			for _, l := range c.links {
+				nt.connect(l[0], l[1])
+				deg[l[0]]++
+				deg[l[1]]++
+			}
+			nt.settle(deg...)
+			shards := aggregate(byte(c.src))
+			if res, err := nt.bs[c.src].Driver().Publish(context.Background(), seacast.PublishInput{Shards: shards}); err != nil || res.Refused {
+				t.Fatalf("publish the aggregate: %+v, %v", res, err)
+			}
+			nt.await(shards[0].Group, 10*time.Second)
+			nt.noFaults()
+			for i, a := range tags {
+				if n := a.wrong.Load(); n != 0 {
+					t.Errorf("node %d read %d attachments written for another node", i, n)
+				}
+				if i != c.src && a.read.Load() == 0 {
+					t.Errorf("node %d read no chunk of the aggregates", i)
+				}
+			}
+		})
+	}
+}
+
 // TestAttachedToldOfLinks: an attached type that is LinkAware is told of each new link to a peer, so
 // a link that closes and comes up again is told of twice at each end. A link's send whose context
 // has ended asks the type to write nothing, so nothing of a link that went down is marked written.

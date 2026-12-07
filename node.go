@@ -284,7 +284,8 @@ const (
 // NewNode is a node that knows nothing yet: it runs cfg, notifies host, sends through w and runs
 // the types reg names. It panics on a cfg it can't run: with Relations, a RelationParams.M above 1,
 // since the node's relation pools (the forward's, the source's, the repair's) read colour 0 only;
-// and a strategy outside its type's set (AskOrder, RetryPeer, PushOrder, PushTieBreak).
+// a LoneType other than the payload with Relations or on a host mesh; and a strategy outside its
+// type's set (AskOrder, RetryPeer, PushOrder, PushTieBreak).
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
 	if cfg.Relations && cfg.RelationParams.M > 1 {
 		panic("seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour")
@@ -319,6 +320,9 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.unwanted, _ = host.(UnwantedIDs)
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
+	if cfg.LoneType != TypePayload && (cfg.Relations || n.mesh != nil) {
+		panic("seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either")
+	}
 	n.gossipTo, _ = host.(GossipTargets[P])
 	n.linkJoins, _ = host.(LinkJoins)
 	n.nodeIDs, _ = host.(NodeIDs[P])
@@ -1268,8 +1272,8 @@ func (n *Node[P]) scope(g GroupID) []P {
 // joined says whether the link to p has joined type t: p's JOIN received, and ours sent and admitted
 // to the queue, not owed (§4.1's joined). Without the node's relations no link sends a JOIN. On a
 // host's mesh a link has joined t while p subscribes to a topic of t (Subscribed), as a gossipsub
-// link to a topic both ends subscribe to. Without either, every link counts as joined to the
-// payload.
+// link to a topic both ends subscribe to. Without either, every link counts as joined to LoneType,
+// the payload unless set.
 func (n *Node[P]) joined(p P, t TypeID) bool {
 	if n.cfg.Relations {
 		return n.rel.Joined(p, t) && n.w.Joined(n.ends[p], t)
@@ -1286,7 +1290,7 @@ func (n *Node[P]) joined(p P, t TypeID) bool {
 		}
 		return false
 	}
-	return t == TypePayload
+	return t == n.cfg.LoneType
 }
 
 // hold stores c and claims it: the source's own chunks.

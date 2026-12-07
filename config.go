@@ -21,11 +21,18 @@ type Config struct {
 	RNodes map[TypeID]int
 	// Relations: the node keeps its own relations (seacast.md §4.1). It sends its JOIN on each link
 	// it opens, grafts and prunes at each upkeep, and pushes to its out-pushees. Without them, every
-	// link counts as joined to the payload and as a relation both ways, as on a host's mesh.
+	// link counts as joined to LoneType (the payload unless set) and as a relation both ways, as on a
+	// host's mesh.
 	Relations bool
 	// JoinPush: on a host mesh, each relation the host's mesh opens (a GRAFT a frame carries that the
 	// mesh committed, or RelationOpened) runs join_push, as the node's own relations always do.
 	JoinPush bool
+	// LoneType is the type of a node that runs one type other than the payload, without relations and
+	// without a host mesh: every link counts as joined to it (§4.1's joined), as it would to the
+	// payload, so with AskOnOffer its offers are asked for, and the heartbeat's gossip may take every
+	// link (duty and sample permitting). Zero: the payload, as before. NewNode panics on another type with Relations
+	// or on a host mesh.
+	LoneType TypeID
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
 	RelationParams RelationParams
 	ForkDigest     [4]byte

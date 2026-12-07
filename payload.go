@@ -12,12 +12,13 @@ import (
 // families, and its relations are kept in those (custody.go).
 
 // relTypes is the types whose relations the node keeps: each type its registry runs when it runs
-// more than one, and otherwise the payload, as before the node kept relations per type.
+// more than one, and otherwise the payload, as before the node kept relations per type, or the lone
+// type of a node without relations (Config.LoneType).
 func (n *Node[P]) relTypes() []TypeID {
 	if len(n.types) > 1 {
 		return n.types
 	}
-	return []TypeID{TypePayload}
+	return []TypeID{n.cfg.LoneType}
 }
 
 // joinLink sends p the node's JOIN for each of its types (§4.1's send_join).

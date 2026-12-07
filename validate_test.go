@@ -12,9 +12,12 @@ type namedTrace func(TraceEvent[string])
 // TestNewNodePanics pins NewNode's panic values and their order: the first fault in NewNode's
 // order of checks is the one it names, as a string, whatever else the config gets wrong.
 func TestNewNodePanics(t *testing.T) {
+	const aggregates TypeID = 3
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3}
 	const (
 		colours = "seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour"
 		trace   = "seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type"
+		lone    = "seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either"
 		tie     = "seacast: Config.PushTieBreak is not TieDraws"
 		order   = "seacast: Config.PushOrder is not PushFewestHeld"
 		ask     = "seacast: Config.AskOrder is not AskAsListed"
@@ -32,6 +35,8 @@ func TestNewNodePanics(t *testing.T) {
 		{"a push order outside its set before the tie-break", Config{PushOrder: 255, PushTieBreak: 255}, nil, order},
 		{"an ask order outside its set before the retry peer", Config{AskOrder: 255, RetryPeer: 255}, nil, ask},
 		{"a retry peer outside its set before the push order", Config{RetryPeer: 255, PushOrder: 255}, nil, retry},
+		{"the trace before a LoneType with relations", Config{Trace: wrongTrace, LoneType: aggregates, Relations: true, RelationParams: params}, nil, trace},
+		{"a LoneType on a mesh", Config{LoneType: aggregates}, &meshHost{}, lone},
 		{"a number as the trace", Config{Trace: 42}, nil, trace},
 		{"a trace of a named func type", Config{Trace: namedTrace(func(TraceEvent[string]) {})}, nil, trace},
 	} {
