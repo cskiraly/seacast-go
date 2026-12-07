@@ -98,6 +98,11 @@ are checked and, with a `Decoder`, how its groups decode) and, to publish, a gro
 (`PublishInput`). Cutting an object into chunks and committing to them is the application's: `Publish` holds the
 chunks it is given, in index order, and sends them on, and the type checks the chunks the node receives from peers.
 
+The package's example (`example_test.go`, shown on pkg.go.dev) puts these pieces together and runs as pasted. It
+defines an object type of its own and a registry. It joins two nodes by one in-memory link and runs a binding's loop:
+the writer's batches go to the peer as frames, the writer's reports and the decodes' results go back to the node,
+and the timers fire at their deadlines. One node publishes a text, and the other decodes it.
+
 Two more packages sit beside it. Package `wire` holds the messages, their ids and their byte encoding
 (`seacast-bindings.md` §1), with the libp2p stream binding's frame (§2.2); `seacast` names the messages through
 aliases, so a `seacast.Chunk` is a `wire.Chunk`. Package `driver` runs a node and its writer on goroutines, for a
