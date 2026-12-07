@@ -98,10 +98,13 @@ type Config struct {
 	// each (LastResorts).
 	LastResort bool
 	// AskCap caps a group's new asks: an index is not asked while the chunks the node holds of the
-	// group and its indices asked less than Window ago number K + AskCapH or more. The asks capped are those on an offer and those the IHAVE limits
-	// held back; the retry of an index after its window, the last resort and the probes are not. An
-	// index the cap held back stays offered, and is asked of an announcer the retry picks
-	// (RetryOffer) once there is room: when a chunk of its group arrives, and at each heartbeat.
+	// group and its indices asked less than Window ago number K + AskCapH or more. The asks capped
+	// are those on an offer, those the IHAVE limits held back, those at StartDelay's end, and a gate's
+	// opening's first asks, of its ledger and of the ties it drops, before the retry looks for an
+	// announcer. A retry is not capped: one window after an ask, or a gate's ask of an index asked
+	// before. Nor are the last resort and the probes. An index the cap held back stays offered, and
+	// is asked of an announcer the retry picks (RetryOffer) once there is room: when a chunk of its
+	// group arrives, and at each heartbeat.
 	AskCap  bool
 	AskCapH int
 	// OneAskPerPeer keeps at most one ask of a group open at each peer: an ask is open from when it

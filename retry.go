@@ -58,7 +58,11 @@ func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint3
 	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
 		return none, false
 	}
-	if at, in := asks.at[chunkKey{g, i}]; in && now.Sub(at) < window {
+	at, asked := asks.at[chunkKey{g, i}]
+	if asked && now.Sub(at) < window {
+		return none, false
+	}
+	if c, ok := env.(firstAskCapper); ok && !asked && !c.mayFirstAsk(g, i) {
 		return none, false
 	}
 	var cands []P
@@ -87,6 +91,17 @@ func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint3
 	}
 	env.Ask(pick, g, i)
 	return pick, true
+}
+
+// firstAskCapper is a RetryEnv whose node caps a first ask (Config.AskCap): the ask of an index no
+// ask of which is recorded. RetryOffer asks it after its checks and before it looks for an
+// announcer, so that a first ask the cap holds goes neither to the last resort nor to a later look
+// (RetryLater) while the cap is full. seacast-rs's retry_offer reaches its cap (may_ask) after its
+// pick instead, and its later look and its parked ask (ask_parked) reach it again. An index asked
+// before is a retry, which the cap doesn't hold. mayFirstAsk says whether the first ask of chunk i
+// of g may go now, and holds it back for the refill if not.
+type firstAskCapper interface {
+	mayFirstAsk(g GroupID, i uint32) bool
 }
 
 // Pick is untried, else least_recently_tried (RetryUntried, the only RetryPeer): the first

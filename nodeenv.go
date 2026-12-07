@@ -408,7 +408,6 @@ func (e nodeReleaseEnv[P]) Joined(p P, g GroupID) bool        { return e.n.joine
 func (e nodeReleaseEnv[P]) Holds(g GroupID, i uint32) bool    { return e.n.mine.Held(g, i) }
 func (e nodeReleaseEnv[P]) AddOffer(p P, g GroupID, i uint32) { e.n.addOffer(p, g, i) }
 func (e nodeReleaseEnv[P]) Authenticable(g GroupID) bool      { return e.n.authenticable(g) }
-func (e nodeReleaseEnv[P]) RetryOffer(g GroupID, i uint32)    { e.n.retry(g, i) }
 func (e nodeReleaseEnv[P]) ClearAskedParked(g GroupID, i uint32, p P) {
 	e.n.lastResorts.Discard(g, i, p)
 }
@@ -420,9 +419,11 @@ func (e nodeReleaseEnv[P]) DropOffer(p P, g GroupID, i uint32) {
 	e.n.promises.CloseFrom(g, i, p)
 }
 
-// nodeGateEnv is the gate's opening's GateEnv: a release's, a copy resumed through on_validated
-// with level 1, no ask from before the gate to test, the ledger the chunks offered and not held, in
-// index order, and its retry RetryOffer at once.
+// nodeGateEnv is the gate's opening's GateEnv, and drop_stale_waits' StaleEnv: a release's, a copy
+// resumed through on_validated with level 1, no ask from before the gate to test, the ledger the
+// chunks offered and not held, in index order (with AskRarest, the rarest first), and its retry,
+// of the ledger's indices and of a dropped tie's, RetryOffer at once, the ask cap holding a first
+// ask.
 type nodeGateEnv[P cmp.Ordered] struct{ nodeReleaseEnv[P] }
 
 func (e nodeGateEnv[P]) Resume(w Waiting[P]) {
@@ -436,8 +437,14 @@ func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
 	e.n.orderAsks(g, idx) // with AskRarest the fewest offered first, ties in index order
 	return idx
 }
+
+// RetryOffer asks chunk i of g as the retry does, and caps the ask if it is i's first: after the
+// retry's checks, before it looks for an announcer (firstAskCapper). The cap holds the index back
+// for its take-up (askCapRefill), which asks it through the retry once there is room. An index
+// asked before, of a dropped tie say, is a retry, and the cap doesn't hold it.
 func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
-	RetryOffer(nodeRetryEnv[P]{n: e.n, why: AskWhyGate}, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
+	env := nodeRetryEnv[P]{n: e.n, why: AskWhyGate, capFirst: true}
+	RetryOffer(env, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)
 }
 
 // nodeHoldEnv is on_holding's HoldingEnv: a holding lives HaveTTL heartbeats, and there is no window
@@ -590,6 +597,12 @@ type nodeRetryEnv[P cmp.Ordered] struct {
 	parked bool
 	why    AskWhy
 	wait   *bool
+	// capFirst caps a first ask (firstAskCapper): the gate's opening's retries.
+	capFirst bool
+}
+
+func (e nodeRetryEnv[P]) mayFirstAsk(g GroupID, i uint32) bool {
+	return !e.capFirst || e.n.askCapAllows(g, i)
 }
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }
