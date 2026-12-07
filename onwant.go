@@ -3,9 +3,9 @@ package seacast
 // An ask arrives, and serving (seacast.md §4.5's on_want, over seacast-lite.md §4.5's on_iwant):
 // which of a WANT's indices the node answers, which it lacks, and which are a fault. What this file
 // leaves to others: the routed ask (§4.10's hops; an ask is answered here as one not routed), the
-// standing request (the node's, standing.go) and a DECLARED asker's interest (want_p), a probe's own
-// state (§4.6: the probe kept while decoding, its exemption at the writer), the answer once per
-// chunk id in a frame (R4), the asker's receipt, GOSSIP_RETRANSMISSION and SERVE_BUDGET.
+// standing request (the node's, onwantstanding.go) and a DECLARED asker's interest (want_p), a
+// probe's own state (§4.6: the probe kept while decoding, its exemption at the writer), the answer
+// once per chunk id in a frame (R4), the asker's receipt, GOSSIP_RETRANSMISSION and SERVE_BUDGET.
 
 // served is served[p][g] (§4.5, R6): the answers given to each peer for each group, against the
 // type's SERVE_LIMIT. It is keyed by group first, so that a group's counts go with it.

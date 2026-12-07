@@ -28,7 +28,7 @@ const (
 	// names, those the fewest peers offered go first, and ties keep the order they had (EIP-8529's
 	// Request: "SHOULD first request the chunks that the fewest of its peers announced"). A
 	// group's waiting retries and held-back indices go as one list, with OneAskPerPeer also with
-	// the retry whose ask's window ran (rarest.go); without OneAskPerPeer that retry runs alone. A
+	// the retry whose ask's window ran (askrarest.go); without OneAskPerPeer that retry runs alone. A
 	// chunk's count is the peers whose offer of it the node keeps (Offers.Count). A list the node
 	// keeps stays in the order of its last sort, so later ties keep that order. StartDelay's ledger
 	// is drawn in a random order before its sort (seacast-rs's shuffle), so its ties go in that

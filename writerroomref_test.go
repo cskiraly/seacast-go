@@ -1,7 +1,7 @@
 package seacast
 
 // The byte room before its timers became a heap, kept as the reference that TestByteRoomMatchesReference
-// (room_diff_test.go) holds the room to. It is room.go at seacast-go 6007582 from NewByteRoom to the
+// (writerroomdiff_test.go) holds the room to. It is room.go at seacast-go 6007582 from NewByteRoom to the
 // end, with its names changed and nothing else (then gofmt, which realigns one comment):
 //
 //	git show 6007582:room.go | awk '/^\/\/ NewByteRoom is/{p=1} p' | sed -E 's/\bNewByteRoom\b/newRefByteRoom/g;

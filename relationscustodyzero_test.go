@@ -7,8 +7,8 @@ import (
 
 // The zero-custody tests:
 // Config.ZeroCustody makes a count of 0 JOIN as DERIVED 0, a node that custodies no family; without
-// it, 0 JOINs ALL as before. The rig is custody_test.go's: node A, the column type of 4 families
-// (custType, custTable's custody whatever the count) and the payload.
+// it, 0 JOINs ALL as before. The rig is relationscustody_test.go's: node A, the column type of 4
+// families (custType, custTable's custody whatever the count) and the payload.
 
 // zeroCustody is custRigOpts that put the column type in ZeroCustody.
 var zeroCustody = custRigOpts{cfg: func(c *Config) { c.ZeroCustody = map[TypeID]bool{TypeColumn: true} }}

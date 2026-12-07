@@ -42,7 +42,7 @@ type Config struct {
 	// RelationParams are the payload's relation parameters, and ForkDigest the JOIN's digest.
 	RelationParams RelationParams
 	ForkDigest     [4]byte
-	// Paced is [P4]: the source paces its holding (origin.go), a lead before each link's first
+	// Paced is [P4]: the source paces its holding (pushorigin.go), a lead before each link's first
 	// chunk and its acknowledgements after, in place of its whole holding before any chunk.
 	Paced bool
 	// SourceOffersPublish is seacast-lite.md §5.1's SOURCE_OFFERS = PUBLISH, with Paced: the source

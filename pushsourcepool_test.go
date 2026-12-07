@@ -373,9 +373,9 @@ func TestNodeLoneType(t *testing.T) {
 
 // TestNodeLoneTypeAsks: a node that runs one type alone (LoneType, its types that one) asks B for
 // the chunks B offers of a group of that type, the aggregates as the payload, and ignores an offer of
-// a group of another type, the link not joined on it (frame.go's offer_candidates). Package wire has
-// no chunk id for type 3, so the host names a chunk by its group and index, as an attached type does
-// in the Waggle binding.
+// a group of another type, the link not joined on it (onframe.go's offer_candidates). Package wire
+// has no chunk id for type 3, so the host names a chunk by its group and index, as an attached type
+// does in the Waggle binding.
 func TestNodeLoneTypeAsks(t *testing.T) {
 	const aggregates TypeID = 3
 	for _, lone := range []TypeID{TypePayload, aggregates} {

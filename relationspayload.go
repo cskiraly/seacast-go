@@ -6,7 +6,7 @@ import "time"
 // comes up and keeps each type's relations at each heartbeat, per family it has duty in and, at
 // M = 1, one colour. A type without Custody has one family, 0, and is JOINed with interest ALL; a
 // type with Custody, such as the columns, is JOINed as DERIVED where the node custodies some of its
-// families, and its relations are kept in those (custody.go).
+// families, and its relations are kept in those (relationscustody.go).
 
 // relTypes is the types whose relations the node keeps: each type its registry runs when it runs
 // more than one, and otherwise the payload, as before the node kept relations per type, or the lone

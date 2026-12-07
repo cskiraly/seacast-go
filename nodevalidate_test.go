@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// Level 1 on the host's Validator (validate.go). Each scene runs twice where it can: with level 1
-// at once, as the node runs it without a Validator, and with a Validator whose verdicts the test
+// Level 1 on the host's Validator (chunkvalidate.go). Each scene runs twice where it can: with level
+// 1 at once, as the node runs it without a Validator, and with a Validator whose verdicts the test
 // hands back. Once every verdict is in, the two must have done the same.
 
 // valHost is the rig's host with a Validator: it keeps each job for the test to run and hand back.

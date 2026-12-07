@@ -9,15 +9,15 @@ import (
 	"time"
 )
 
-// TestByteRoomMatchesReference drives the byte room and its reference (room_ref_test.go, the room before
-// its timers became a heap) through the same random sequences of Open, Take, Settle, Release, Writing,
-// Leave, Close, Tick and Deadline, and requires the same answers and the same events at every step:
-// each Take's grant, each Deadline's time, each Wake, each TimedOut with its flight and time, and each
-// call of deadlineChanged, in order, each callback named by its queue's attachment. A time is compared
-// whole: its String (the wall reading, the zone's name and offset, the monotonic reading) and its
-// location's identity.
+// TestByteRoomMatchesReference drives the byte room and its reference (writerroomref_test.go, the room
+// before its timers became a heap) through the same random sequences of Open, Take, Settle, Release,
+// Writing, Leave, Close, Tick and Deadline, and requires the same answers and the same events at every
+// step: each Take's grant, each Deadline's time, each Wake, each TimedOut with its flight and time, and
+// each call of deadlineChanged, in order, each callback named by its queue's attachment. A time is
+// compared whole: its String (the wall reading, the zone's name and offset, the monotonic reading) and
+// its location's identity.
 //
-// The room promises the reference's behaviour for times from one clock (room.go), so each sequence
+// The room promises the reference's behaviour for times from one clock (writerroom.go), so each sequence
 // keeps to one: in half the seeds every time is wall-only (as a synctest bubble's clock gives them), in
 // the other half every time carries a monotonic reading (as time.Now gives them in a process).
 //

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// Standing requests (standing.go), on the probe rig: the node holds indices 0 to 3 of the group,
+// Standing requests (onwantstanding.go), on the probe rig: the node holds indices 0 to 3 of the group,
 // which has 8, and its peers are a and c.
 
 // answersOf is the chunks among items that are index i of g and are answers (marked solicited).

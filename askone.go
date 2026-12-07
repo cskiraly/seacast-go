@@ -21,7 +21,7 @@ import (
 // timer (RetrySlack after the window, by when the peer may have taken another ask of the group),
 // the node asks the group's waiting retries first, uncapped as retries are, then its held-back
 // indices while the ask cap has room, each of an announcer with no ask of the group open (with
-// AskRarest, together, and with the timer's retry, the fewest offered first: rarest.go). The
+// AskRarest, together, and with the timer's retry, the fewest offered first: askrarest.go). The
 // heartbeat asks them too.
 
 // peerGroup names a peer's asks of one group.

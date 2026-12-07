@@ -7,7 +7,7 @@ import "slices"
 // decode, K + h: the chunks it holds and the indices it asked less than a window ago and has not
 // received. An index offered past that is held back and stays offered. When a chunk of its group
 // arrives, at each heartbeat, and with OneAskPerPeer at an ask's retry timer, the held-back indices
-// are asked in the order held (with AskRarest, the fewest offered first: rarest.go), while there
+// are asked in the order held (with AskRarest, the fewest offered first: askrarest.go), while there
 // is room, each of an announcer the retry picks. The retry of an index after its window is not
 // capped: it replaces an ask that did not come.
 

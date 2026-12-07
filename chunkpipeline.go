@@ -198,7 +198,7 @@ type gateOpening struct {
 	commits, gate func(GroupID) bool
 	groups        []GroupID
 	// host says the opening waits for the host's FinishGate, and order is the validator's jobs it
-	// waits for, in the order their copies came (validate.go). block says it is an installation's.
+	// waits for, in the order their copies came (chunkvalidate.go). block says it is an installation's.
 	host, block bool
 	order       []uint64
 }

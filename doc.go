@@ -44,6 +44,28 @@
 // requests, but most of a sampler's side (coverage, routed requests, the repair sample) is not yet
 // implemented; sampling.go holds what only sampling needs today.
 //
+// # Files
+//
+// Each file's name starts with the part of the node it holds, so that a listing groups the files:
+//   - node: the [Node], its constructor, its calls and its timers' heap;
+//   - writer: the [Writer], its entries, its queue, its room, its window and its policy;
+//   - ask: the pull, from the ask cap and the ask order to the retries, the promises, the offer
+//     table and the last resort;
+//   - on: the rules a peer's frame starts (on_frame, on_offer, on_chunk, on_holding, on_want, and
+//     the standing requests a WANT may leave);
+//   - chunk: a chunk's way in, from its tie and the pending chunks to level 1, the pipeline and the
+//     gate;
+//   - group: a group's life, from its machine to its decode and its drop, and the live window;
+//   - push: the forwarding, the source's pushes, its origin, and the push phase with the start
+//     delay;
+//   - heartbeat: the heartbeat's phases, its gossip, its pacing and the IHAVE limits;
+//   - relations: the relations, their custody, the payload's relations and the mesh.
+//
+// The other files hold the package's surface: the config and its strategies (config.go,
+// strategy.go), the object types' parameters (params.go), the counters, the trace and the faults
+// (counter.go, trace.go, fault.go), the messages (messages.go), the exchanges (exchange.go), the
+// decoder (store.go), a connection's close (gone.go), and what only sampling needs (sampling.go).
+//
 // # Experimental types
 //
 // A binding drives the protocol through [Node] and [Writer]. Two types of the node's rules are

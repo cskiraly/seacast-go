@@ -750,8 +750,8 @@ func (e nodeGossipEnv[P]) AnnounceAll(p P, offers []Have) {
 
 // nodeRelEnv is the relations' RelationEnv: the types the registry names, the config's relation
 // parameters, the node's JOIN (ALL, or DERIVED with its custody count), its families with duty, and a
-// link's cover of a family from its JOIN (custody.go). A relation's message the writer takes or owes
-// counts as sent.
+// link's cover of a family from its JOIN (relationscustody.go). A relation's message the writer takes
+// or owes counts as sent.
 type nodeRelEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeRelEnv[P]) Now() time.Time                       { return e.n.now }
