@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -150,6 +151,32 @@ func TestPieces(t *testing.T) {
 	}
 	if MaxMessageLen != MaxCompressedLen(MaxPieceLen)+1024 {
 		t.Errorf("MaxMessageLen %d, want max_compressed_len(max_piece_length) + 1024", MaxMessageLen)
+	}
+	// A Snappy block that decompresses, longer than max_compressed_len of its length: each byte a
+	// literal of its own, two bytes for one.
+	raw := p.Bytes()
+	ones := binary.AppendUvarint(nil, uint64(len(raw)))
+	for _, c := range raw {
+		ones = append(ones, 0, c) // the tag of a literal of one byte, then the byte
+	}
+	if d, err := snappy.Decode(nil, ones); err != nil || !bytes.Equal(d, raw) {
+		t.Fatalf("the block of one-byte literals doesn't decompress: %v", err)
+	}
+	if _, err := DecodePieces(ones); !errors.Is(err, ErrMalformed) {
+		t.Errorf("a valid block of %d bytes for %d: %v, want malformed", len(ones), len(raw), err)
+	}
+}
+
+// TestPiecesLengthFirst: a Snappy header that says more than max_piece_length is refused before the
+// node allocates what it says.
+func TestPiecesLengthFirst(t *testing.T) {
+	claim := binary.AppendUvarint(nil, 64<<20)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := DecodePieces(claim)
+	runtime.ReadMemStats(&after)
+	if !errors.Is(err, ErrMalformed) || after.TotalAlloc-before.TotalAlloc > 1<<20 {
+		t.Errorf("a Snappy header of 64 MiB: %v, %d bytes allocated", err, after.TotalAlloc-before.TotalAlloc)
 	}
 }
 

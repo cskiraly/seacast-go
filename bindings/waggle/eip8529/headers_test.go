@@ -205,6 +205,11 @@ func TestHeaderNext(t *testing.T) {
 	if _, err := g.Group("s", d.id.Bytes()); err == nil {
 		t.Error("d's id taken after b's header holds the seat")
 	}
+	// A piece of d that is still on its way goes, unchecked: the seat's header comes first in
+	// EIP-8529's order, an IGNORE, even with a header that isn't d's.
+	if _, admit, err := g.Read("s", gd, nil, c.piece(1, true)); admit || err != nil || len(g.f.checks) != 0 {
+		t.Errorf("a piece of d with c's header after b's passed: admit %v, %v, %d checks", admit, err, len(g.f.checks))
+	}
 }
 
 // TestReadRejects: a piece's REJECTs, in EIP-8529's order.
@@ -218,7 +223,8 @@ func TestReadRejects(t *testing.T) {
 		name   string
 		pieces []byte
 	}{
-		{"chunk 64", EncodePieces(Piece{Header: a.signed, Chunk: ProofChunk{Index: 64}})},
+		// Its low bits are chunk 0's, whose branch it carries: only the index's bound tells.
+		{"chunk 64", EncodePieces(Piece{Header: a.signed, Chunk: ProofChunk{Index: 64, Chunk: a.chunks[0], Branch: a.tree.Branch(0)}})},
 		{"a header that isn't the id's", other.piece(0, true)},
 		{"a chunk whose branch doesn't lead to the header's root", EncodePieces(Piece{Header: a.signed, Chunk: ProofChunk{Index: 0, Chunk: a.chunks[1], Branch: a.tree.Branch(0)}})},
 	} {

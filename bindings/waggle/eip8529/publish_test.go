@@ -43,7 +43,8 @@ func TestPublish(t *testing.T) {
 		signed, proof []byte
 	}{
 		{"a proof over MAX_STARK_PROOF_SIZE", a.signed, proofOf(MaxProofSize + 1)},
-		{"another proof's header", other.signed, proofOf(1000)},
+		// Of a seat with no header held, so that only the root tells.
+		{"another proof's header", signedHeader(10, 9, other.tree.Root(), 8), proofOf(1000)},
 		{"a header cut short", a.signed[:len(a.signed)-1], proofOf(1000)},
 		{"a header of a slot past the window", signedHeader(14, 3, a.tree.Root(), 8), proofOf(1000)},
 		{"another header of a seat whose header is held", other.signed, proofOf(999)},
