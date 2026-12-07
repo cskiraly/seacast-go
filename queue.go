@@ -37,6 +37,9 @@ type boundedQueue struct {
 	sync.Mutex
 	capacity int
 	lanes    [2][]Entry
+	// replays is how many of the normal lane's entries are owed answers replayed (Entry.replay),
+	// which a full queue's Push counts the others without. Push, Remove and Replace keep it.
+	replays  int
 	wireSize func(End, Entry) int
 }
 
@@ -45,19 +48,12 @@ func (q *boundedQueue) At(lane Lane, i int) Entry { return q.lanes[lane][i] }
 
 func (q *boundedQueue) Push(e Entry) PushResult {
 	if n := len(q.lanes[LaneNormal]) + len(q.lanes[LaneUrgent]); n >= q.capacity {
-		if e.replay() {
-			return PushResult{}
-		}
-		for _, x := range q.lanes[LaneNormal] {
-			if x.replay() {
-				n--
-			}
-		}
-		if n >= q.capacity {
+		if e.replay() || n-q.replays >= q.capacity {
 			return PushResult{}
 		}
 	}
 	q.lanes[e.Lane] = append(q.lanes[e.Lane], e)
+	q.countReplay(e.Lane, e, 1)
 	return PushResult{Stored: true}
 }
 
@@ -67,10 +63,22 @@ func (q *boundedQueue) Remove(lane Lane, i int) Entry {
 	copy(l[i:], l[i+1:])
 	l[len(l)-1] = Entry{}
 	q.lanes[lane] = l[:len(l)-1]
+	q.countReplay(lane, e, -1)
 	return e
 }
 
-func (q *boundedQueue) Replace(lane Lane, i int, e Entry) { q.lanes[lane][i] = e }
+func (q *boundedQueue) Replace(lane Lane, i int, e Entry) {
+	q.countReplay(lane, q.lanes[lane][i], -1)
+	q.lanes[lane][i] = e
+	q.countReplay(lane, e, 1)
+}
+
+// countReplay adds d to replays when e, on lane, is a replay on the normal lane.
+func (q *boundedQueue) countReplay(lane Lane, e Entry, d int) {
+	if lane == LaneNormal && e.replay() {
+		q.replays += d
+	}
+}
 
 func (q *boundedQueue) WireSize(end End, e Entry) int {
 	if q.wireSize == nil {
