@@ -1,9 +1,6 @@
 package seacast
 
-import (
-	"slices"
-	"time"
-)
+import "time"
 
 // The node's own relations are kept per type (relTypes): it sends a JOIN for each type when a link
 // comes up and keeps each type's relations at each heartbeat, per family it has duty in and, at
@@ -51,7 +48,7 @@ func (n *Node[P]) gossipEligibleIn(p P, t TypeID, fam FamilyID) bool {
 	}
 	switch {
 	case n.cfg.Relations: // at M = 1, the family's one colour
-		return !slices.Contains(n.rel.OutPushees(t, fam, 0), p) && !slices.Contains(n.rel.InPushers(t, fam, 0), p)
+		return !n.rel.Pushes(p, t, fam, 0) && !n.rel.PushedBy(p, t, fam, 0)
 	case n.dutyFor(t) == DutyForward:
 		return false
 	}
