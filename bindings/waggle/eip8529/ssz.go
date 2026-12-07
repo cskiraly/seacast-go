@@ -130,6 +130,63 @@ func ParsePiece(b []byte) (Piece, error) {
 	return p, nil
 }
 
+const (
+	// SignatureSize is XMSS_SIGNATURE_SIZE: a leanXMSS signature is a ByteVector of it, fixed in
+	// size, so a container holds it with no offset.
+	SignatureSize = 2404
+	// committeeBitsLen is a CommitteeBits, a Bitvector[MAX_COMMITTEES_PER_SLOT_PQ] of 16 bits.
+	committeeBitsLen = 16 / 8
+	// dataLen is an AttestationData: slot, index, beacon_block_root, source and target.
+	dataLen = 8 + 8 + 32 + 40 + 40
+	// signedFixed is SignedAggregateHeader's fixed part: the offset of its message, its signature.
+	signedFixed = 4 + SignatureSize
+	// headerFixed is AggregateHeader's: aggregator_index, the offset of aggregate, proof_chunks_root.
+	headerFixed = 8 + 4 + 32
+	// attestationFixed is Attestation's: the offset of aggregation_bits, data, committee_bits.
+	attestationFixed = 4 + dataLen + committeeBitsLen
+)
+
+// Header is a SignedAggregateHeader as ParseHeader reads it.
+type Header struct {
+	// Message is its AggregateHeader, SSZ serialized: what Checks.HeaderRoot hashes. It shares the
+	// bytes ParseHeader read.
+	Message         []byte
+	Slot            uint64 // aggregate.data.slot
+	Aggregator      uint64 // aggregator_index
+	ProofChunksRoot Root   // proof_chunks_root
+}
+
+// ParseHeader reads a SignedAggregateHeader of at most MaxHeaderSize bytes: the offset of its
+// AggregateHeader, the signature, then the AggregateHeader (aggregator_index, the offset of its
+// Attestation, proof_chunks_root, the Attestation). The Attestation is the PQ fork's progressive
+// container, written as a container of its active fields: the offset of aggregation_bits, the
+// AttestationData, committee_bits, then aggregation_bits, a bit list that ends with its delimiter.
+func ParseHeader(signed []byte) (Header, error) {
+	malformed := func(what string) (Header, error) {
+		return Header{}, fmt.Errorf("%w: a SignedAggregateHeader with %s", ErrMalformed, what)
+	}
+	switch {
+	case len(signed) > MaxHeaderSize:
+		return malformed(fmt.Sprintf("%d bytes", len(signed)))
+	case len(signed) < signedFixed || binary.LittleEndian.Uint32(signed) != signedFixed:
+		return malformed("no AggregateHeader where its fixed part ends")
+	}
+	m := signed[signedFixed:len(signed):len(signed)]
+	if len(m) < headerFixed || binary.LittleEndian.Uint32(m[8:]) != headerFixed {
+		return malformed("no Attestation where the AggregateHeader's fixed part ends")
+	}
+	a := m[headerFixed:]
+	if len(a) < attestationFixed || binary.LittleEndian.Uint32(a) != attestationFixed {
+		return malformed("no aggregation_bits where the Attestation's fixed part ends")
+	}
+	if bits := a[attestationFixed:]; len(bits) == 0 || bits[len(bits)-1] == 0 {
+		return malformed("aggregation_bits without the delimiter bit")
+	}
+	h := Header{Message: m, Aggregator: binary.LittleEndian.Uint64(m), Slot: binary.LittleEndian.Uint64(a[4:])}
+	copy(h.ProofChunksRoot[:], m[12:])
+	return h, nil
+}
+
 // MaxCompressedLen is max_compressed_len, gossipsub's worst case of Snappy compression of n bytes.
 func MaxCompressedLen(n int) int { return 32 + n + n/6 }
 

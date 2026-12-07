@@ -152,3 +152,68 @@ func TestPieces(t *testing.T) {
 		t.Errorf("MaxMessageLen %d, want max_compressed_len(max_piece_length) + 1024", MaxMessageLen)
 	}
 }
+
+// signedHeader is a SignedAggregateHeader of slot and aggregator with root as its proof_chunks_root,
+// for a committee of n validators who all attested, and a signature of the right size.
+func signedHeader(slot, aggregator uint64, root Root, n int) []byte {
+	b := binary.LittleEndian.AppendUint32(nil, signedFixed)
+	b = append(b, bytes.Repeat([]byte{0x5a}, SignatureSize)...)
+	b = binary.LittleEndian.AppendUint64(b, aggregator)
+	b = binary.LittleEndian.AppendUint32(b, headerFixed)
+	b = append(b, root[:]...)
+	b = binary.LittleEndian.AppendUint32(b, attestationFixed)
+	b = binary.LittleEndian.AppendUint64(b, slot)
+	b = append(b, make([]byte, dataLen-8)...)
+	b = append(b, 1, 0) // committee 0
+	bits := make([]byte, n/8+1)
+	for i := range n {
+		bits[i/8] |= 1 << (i % 8)
+	}
+	bits[n/8] |= 1 << (n % 8) // the delimiter
+	return append(b, bits...)
+}
+
+// TestHeader: a header for a committee of 2,048 validators is 2,843 bytes, as EIP-8529 says, and
+// reads back; each break of its layout is malformed, a REJECT.
+func TestHeader(t *testing.T) {
+	root := Root{1, 31: 2}
+	b := signedHeader(77, 5, root, 2048)
+	if len(b) != 2843 {
+		t.Fatalf("a header for 2,048 validators of %d bytes, want 2,843", len(b))
+	}
+	h, err := ParseHeader(b)
+	if err != nil || h.Slot != 77 || h.Aggregator != 5 || h.ProofChunksRoot != root || !bytes.Equal(h.Message, b[signedFixed:]) {
+		t.Fatalf("read %+v, %v", h, err)
+	}
+	if _, err := ParseHeader(signedHeader(1, 1, root, 0)); err != nil {
+		t.Errorf("a header with no attester's bit (the bit list only its delimiter): %v; the layout is the client's to judge", err)
+	}
+	set := func(off int, v uint32) []byte {
+		c := bytes.Clone(b)
+		binary.LittleEndian.PutUint32(c[off:], v)
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		b    []byte
+	}{
+		{"over MAX_SIGNED_AGGREGATE_HEADER_SIZE", signedHeader(1, 1, root, 8*(MaxHeaderSize-2843+257))},
+		{"shorter than its fixed part", b[:signedFixed-1]},
+		{"its message elsewhere", set(0, signedFixed+1)},
+		{"a message shorter than its fixed part", b[:signedFixed+headerFixed-1]},
+		{"its Attestation elsewhere", set(signedFixed+8, headerFixed-1)},
+		{"an Attestation shorter than its fixed part", b[:signedFixed+headerFixed+attestationFixed-1]},
+		{"its aggregation_bits elsewhere", set(signedFixed+headerFixed, attestationFixed+1)},
+		{"no aggregation_bits", b[:signedFixed+headerFixed+attestationFixed]},
+		{"aggregation_bits whose last byte is 0", append(bytes.Clone(b), 0)},
+	} {
+		if _, err := ParseHeader(tc.b); !errors.Is(err, ErrMalformed) {
+			t.Errorf("%s (%d bytes): %v, want malformed", tc.name, len(tc.b), err)
+		}
+	}
+	if max := signedHeader(1, 1, root, 8*(MaxHeaderSize-2843+256)); len(max) != MaxHeaderSize {
+		t.Errorf("the largest header built is %d bytes, want %d", len(max), MaxHeaderSize)
+	} else if _, err := ParseHeader(max); err != nil {
+		t.Errorf("a header of MAX_SIGNED_AGGREGATE_HEADER_SIZE bytes: %v", err)
+	}
+}
