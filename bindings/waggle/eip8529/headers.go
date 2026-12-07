@@ -1,0 +1,107 @@
+package eip8529
+
+import (
+	"github.com/libp2p/go-libp2p/core/peer"
+
+	seacast "github.com/cskiraly/seacast-go"
+)
+
+// candidate is a header that arrived with a chunk whose branch checks against it, for a group whose
+// header the node doesn't hold: the client checks it (Checks.VerifyHeader), or it waits its turn.
+type candidate struct {
+	g      seacast.GroupID
+	id     AggregateID
+	signed []byte
+	root   Root // its proof_chunks_root
+	from   peer.ID
+}
+
+// seatCheck is a seat's headers under the client's check: one at a time (cur), and the latest other
+// that arrived meanwhile (next), checked if cur fails. EIP-8529 bounds what a node keeps of a seat's
+// aggregates before it holds a header; this keeps two headers.
+type seatCheck struct{ cur, next *candidate }
+
+// pending says whether a header of g, of seat s, is under check or waits as the seat's next: g's
+// gate is closed, so its chunks wait (VerdictDefer) and its offers aren't asked. Under t.mu.
+func (t *Type) pending(g seacast.GroupID, s seat) bool {
+	sc := t.checking[s]
+	return sc != nil && (sc.cur.g == g || sc.next != nil && sc.next.g == g)
+}
+
+// offer takes a candidate of seat s: it is checked now if the seat has none under check, and
+// otherwise replaces the seat's next. Under t.mu. It returns the candidate to check now, if any, and
+// a group whose gate opens since the candidate it waited with was replaced, if any.
+func (t *Type) offer(s seat, c *candidate) (start *candidate, reopen seacast.GroupID) {
+	sc := t.checking[s]
+	if sc == nil {
+		t.checking[s] = &seatCheck{cur: c}
+		return c, ""
+	}
+	if old := sc.next; old != nil && old.g != c.g && old.g != sc.cur.g {
+		reopen = old.g
+	}
+	sc.next = c
+	return nil, reopen
+}
+
+// verify has the client check c, of seat s, off the caller's goroutine. Not under t.mu.
+func (t *Type) verify(s seat, c *candidate) {
+	t.cfg.Checks.VerifyHeader(c.id, c.signed, func(err error) { t.checked(s, c, err) })
+}
+
+// checked is the end of c's check, with err nil if it passed. The type's outcome is set first, so
+// that the groups it opens are authenticable when the host runs HeaderValidated (Config.Gate):
+//   - a header that passed is held, and its seat's other aggregates are no longer tracked; its
+//     group's gate opens, and the next's, if another group's, so that its chunks go;
+//   - one that failed is dropped and its sender reported (Config.Violation). The seat's next, if
+//     any, is checked now, and the failed one's group stays closed if it is the next's; otherwise it
+//     opens, and its chunks, with no header, go. Its offers are asked again, which brings another
+//     peer's header.
+//
+// A check whose seat's window ended meanwhile is dropped with it.
+func (t *Type) checked(s seat, c *candidate, err error) {
+	t.mu.Lock()
+	sc := t.checking[s]
+	if sc == nil || sc.cur != c {
+		t.mu.Unlock()
+		return
+	}
+	var open []seacast.GroupID
+	var next *candidate
+	if err == nil {
+		delete(t.checking, s)
+		t.held[s] = c.g
+		for g, a := range t.groups {
+			if a.seat() == s && g != c.g {
+				a.gone = true
+			}
+		}
+		if a := t.groups[c.g]; a != nil {
+			a.signed, a.root = c.signed, c.root
+			a.holders[c.from] = true
+		}
+		open = append(open, c.g)
+		if sc.next != nil && sc.next.g != c.g {
+			open = append(open, sc.next.g)
+		}
+	} else {
+		if next = sc.next; next != nil {
+			sc.cur, sc.next = next, nil
+		} else {
+			delete(t.checking, s)
+		}
+		if next == nil || next.g != c.g {
+			open = append(open, c.g)
+		}
+	}
+	t.mu.Unlock()
+	if err != nil && t.cfg.Violation != nil {
+		t.cfg.Violation(c.from, err)
+	}
+	for _, g := range open {
+		t.cfg.Gate(g.Key())
+	}
+	if next != nil {
+		t.verify(s, next)
+	}
+}

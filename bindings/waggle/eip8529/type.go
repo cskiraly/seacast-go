@@ -18,6 +18,13 @@ type Config struct {
 	Checks Checks
 	// Clock holds the aggregates to their tracking window.
 	Clock Clock
+	// Gate is called when a header's check ended, once the type's outcome is set: the host has the
+	// node run HeaderValidated(key) on its goroutine (driver.Driver.Do), which opens the gate of the
+	// group with that key. It must not block: Read may call it.
+	Gate func(key [32]byte)
+	// Violation, when set, is told of a peer whose header failed the client's check: a REJECT that
+	// came after the binding took the message.
+	Violation func(p peer.ID, err error)
 }
 
 // seat is an aggregate's slot and aggregator. A node holds the header of one aggregate per seat, the
@@ -30,7 +37,21 @@ type aggregate struct {
 	// gone: the type stopped tracking it before its window ended, as another aggregate's header
 	// holds its seat.
 	gone bool
+	// signed is the header the node holds, once one passed its checks, and root its
+	// proof_chunks_root.
+	signed []byte
+	root   Root
+	// holders is the peers known to hold the header: they sent a chunk that checked against it, or
+	// a have (Told). sent is those the type wrote it to, until their next link (Linked).
+	holders, sent map[peer.ID]bool
 }
+
+func newAggregate(id AggregateID) *aggregate {
+	return &aggregate{id: id, holders: map[peer.ID]bool{}, sent: map[peer.ID]bool{}}
+}
+
+// seat is a's slot and aggregator.
+func (a *aggregate) seat() seat { return seat{a.id.Slot, a.id.Aggregator} }
 
 // Type is EIP-8529's aggregate as an object type of the node and an attached type of the Waggle
 // binding in EIP-8529's format (waggle.ObjectIDs): a group is an aggregate, named by its
@@ -42,6 +63,8 @@ type Type struct {
 	groups map[seacast.GroupID]*aggregate
 	// held is the aggregate whose header the node holds, per seat.
 	held map[seat]seacast.GroupID
+	// checking is each seat's headers under the client's check.
+	checking map[seat]*seatCheck
 	// first is the AggregateID each sender sent first per seat: a second one is a REJECT, also after
 	// the type dropped the first's aggregate, until the seat's window ends.
 	first map[peer.ID]map[seat]Root
@@ -52,7 +75,7 @@ type Type struct {
 // New is an aggregate type with cfg.
 func New(cfg Config) *Type {
 	return &Type{cfg: cfg, groups: map[seacast.GroupID]*aggregate{}, held: map[seat]seacast.GroupID{},
-		first: map[peer.ID]map[seat]Root{}}
+		checking: map[seat]*seatCheck{}, first: map[peer.ID]map[seat]Root{}}
 }
 
 // groupOf is the group of the aggregate id names. Its key is the SHA-256 of the whole id, not the
@@ -102,6 +125,11 @@ func (t *Type) sweep(now time.Time) {
 			delete(t.held, s)
 		}
 	}
+	for s := range t.checking {
+		if t.ended(s.slot, now) {
+			delete(t.checking, s)
+		}
+	}
 	for p, seats := range t.first {
 		for s := range seats {
 			if t.ended(s.slot, now) {
@@ -112,4 +140,45 @@ func (t *Type) sweep(now time.Time) {
 			delete(t.first, p)
 		}
 	}
+}
+
+// Verify is level 1 (seacast.ObjectType): a chunk checks against the header held of its aggregate
+// (VerdictAccept, or VerdictReject); it waits while a header of it is under check (VerdictDefer);
+// with no header, or for an aggregate no longer tracked, it goes (VerdictIgnore).
+func (t *Type) Verify(c seacast.Chunk) seacast.Verdict {
+	pc, err := ParseChunk(c.Data)
+	if err != nil || uint32(pc.Index) != c.Index {
+		return seacast.VerdictReject
+	}
+	t.mu.Lock()
+	a := t.groups[c.Group]
+	var root Root
+	switch {
+	case a == nil || a.gone:
+		t.mu.Unlock()
+		return seacast.VerdictIgnore
+	case a.signed != nil:
+		root = a.root
+	case t.pending(c.Group, a.seat()):
+		t.mu.Unlock()
+		return seacast.VerdictDefer
+	default:
+		t.mu.Unlock()
+		return seacast.VerdictIgnore
+	}
+	t.mu.Unlock()
+	if !VerifyBranch(int(pc.Index), pc.Chunk, &pc.Branch, root) {
+		return seacast.VerdictReject
+	}
+	return seacast.VerdictAccept
+}
+
+// Authenticable says whether g's chunks can be checked now (seacast.ObjectType): not while a header
+// of it is under check or waits its turn. Before any header, offers are asked, so that the first pull
+// brings one.
+func (t *Type) Authenticable(g seacast.GroupID) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	a := t.groups[g]
+	return a == nil || !t.pending(g, a.seat())
 }

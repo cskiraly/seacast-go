@@ -84,12 +84,35 @@ func (p Piece) Bytes() []byte {
 		b = binary.LittleEndian.AppendUint32(b, 4)
 		b = append(b, p.Header...)
 	}
-	b = append(b, p.Chunk.Index)
+	return p.Chunk.append(b)
+}
+
+// Bytes is c, SSZ serialized: its index, the offset of its bytes, its branch, its bytes. It is a
+// chunk's data in the node's store.
+func (c ProofChunk) Bytes() []byte { return c.append(make([]byte, 0, chunkFixed+len(c.Chunk))) }
+
+func (c ProofChunk) append(b []byte) []byte {
+	b = append(b, c.Index)
 	b = binary.LittleEndian.AppendUint32(b, chunkFixed)
-	for _, s := range p.Chunk.Branch {
+	for _, s := range c.Branch {
 		b = append(b, s[:]...)
 	}
-	return append(b, p.Chunk.Chunk...)
+	return append(b, c.Chunk...)
+}
+
+// ParseChunk reads a ProofChunk with a chunk of at most MaxChunkSize bytes, which shares b's bytes.
+func ParseChunk(b []byte) (ProofChunk, error) {
+	if len(b) < chunkFixed || binary.LittleEndian.Uint32(b[1:]) != chunkFixed {
+		return ProofChunk{}, fmt.Errorf("%w: a ProofChunk whose chunk isn't where its fixed part ends", ErrMalformed)
+	}
+	if len(b)-chunkFixed > MaxChunkSize {
+		return ProofChunk{}, fmt.Errorf("%w: a ProofChunk with a chunk of %d bytes", ErrMalformed, len(b)-chunkFixed)
+	}
+	c := ProofChunk{Index: b[0], Chunk: b[chunkFixed:len(b):len(b)]}
+	for i := range c.Branch {
+		copy(c.Branch[i][:], b[5+32*i:])
+	}
+	return c, nil
 }
 
 // ParsePiece reads an AggregatePiece: a header list of at most one header, of at most MaxHeaderSize
@@ -115,18 +138,11 @@ func ParsePiece(b []byte) (Piece, error) {
 	default:
 		p.Header = list[4:len(list):len(list)]
 	}
-	c := b[chunkAt:]
-	if len(c) < chunkFixed || binary.LittleEndian.Uint32(c[1:]) != chunkFixed {
-		return malformed("a ProofChunk whose chunk isn't where its fixed part ends")
+	c, err := ParseChunk(b[chunkAt:])
+	if err != nil {
+		return Piece{}, err
 	}
-	if len(c)-chunkFixed > MaxChunkSize {
-		return malformed(fmt.Sprintf("a chunk of %d bytes", len(c)-chunkFixed))
-	}
-	p.Chunk.Index = c[0]
-	for i := range p.Chunk.Branch {
-		copy(p.Chunk.Branch[i][:], c[5+32*i:])
-	}
-	p.Chunk.Chunk = c[chunkFixed:len(c):len(c)]
+	p.Chunk = c
 	return p, nil
 }
 
