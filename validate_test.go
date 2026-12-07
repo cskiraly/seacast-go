@@ -9,6 +9,64 @@ import (
 // namedTrace is a trace function of a named type, which NewNode's type assertion refuses.
 type namedTrace func(TraceEvent[string])
 
+// peerName is a named peer type whose underlying type is ordered, as NewNode takes.
+type peerName string
+
+// TestConfigValidate: Validate reports each fault NewNode refuses that the config shows by itself,
+// all of them where there are several and no other, and nothing for a config NewNode takes.
+func TestConfigValidate(t *testing.T) {
+	const aggregates TypeID = 3
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3}
+	for _, c := range []struct {
+		name string
+		cfg  Config
+		want []error
+	}{
+		{"zero", Config{}, nil},
+		{"relations at M = 1", Config{Relations: true, RelationParams: params}, nil},
+		{"M = 2 without relations", Config{RelationParams: RelationParams{M: 2}}, nil},
+		{"a LoneType without relations", Config{LoneType: aggregates}, nil},
+		{"M = 2 with relations", Config{Relations: true, RelationParams: RelationParams{M: 2}}, []error{errColours}},
+		{"a negative push phase", Config{PushPhase: -1}, []error{errNegativeDelay}},
+		{"a negative start delay", Config{StartDelay: -1}, []error{errNegativeDelay}},
+		{"a LoneType with relations", Config{LoneType: aggregates, Relations: true, RelationParams: params}, []error{errLoneType}},
+		{"a trace for string peers", Config{Trace: func(TraceEvent[string]) {}}, nil},
+		{"a trace for int peers", Config{Trace: func(TraceEvent[int]) {}}, nil},
+		{"a trace that is a number", Config{Trace: 42}, []error{errTrace}},
+		{"a trace that takes nothing", Config{Trace: func() {}}, []error{errTrace}},
+		{"a trace of a named func type", Config{Trace: namedTrace(func(TraceEvent[string]) {})}, []error{errTrace}},
+		{"a trace with a result", Config{Trace: func(TraceEvent[string]) bool { return true }}, []error{errTrace}},
+		{"a trace for unordered peers", Config{Trace: func(TraceEvent[struct{}]) {}}, []error{errTrace}},
+		{"a trace for a named ordered peer type", Config{Trace: func(TraceEvent[peerName]) {}}, nil},
+		{"TieHash, whose fault needs the host", Config{PushTieBreak: TieHash}, nil},
+		{"an ask order outside its set", Config{AskOrder: 255}, []error{errAskOrder}},
+		{"a retry peer outside its set", Config{RetryPeer: 255}, []error{errRetryPeer}},
+		{"a push order outside its set", Config{PushOrder: 255}, []error{errPushOrder}},
+		{"a push tie-break outside its set", Config{PushTieBreak: 255}, []error{errPushTieBreak}},
+		{"AskRarest, the last ask order", Config{AskOrder: AskRarest}, nil},
+		{"the first ask order outside its set", Config{AskOrder: AskRarest + 1}, []error{errAskOrder}},
+		{"the first retry peer outside its set", Config{RetryPeer: RetryUntried + 1}, []error{errRetryPeer}},
+		{"the first push order outside its set", Config{PushOrder: PushFewestHeld + 1}, []error{errPushOrder}},
+		{"the first push tie-break outside its set", Config{PushTieBreak: TieHash + 1}, []error{errPushTieBreak}},
+		{"every fault", Config{LoneType: aggregates, Relations: true, RelationParams: RelationParams{M: 2}, StartDelay: -1,
+			AskOrder: 255, RetryPeer: 255, PushOrder: 255, PushTieBreak: 255, Trace: 42},
+			[]error{errColours, errNegativeDelay, errAskOrder, errRetryPeer, errPushOrder, errPushTieBreak, errTrace,
+				errLoneType}},
+	} {
+		var got []error
+		if err := c.cfg.Validate(); err != nil {
+			j, ok := err.(interface{ Unwrap() []error })
+			if !ok {
+				t.Fatalf("%s: Validate = %v, not a joined error", c.name, err)
+			}
+			got = j.Unwrap()
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: Validate = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 // TestNewNodePanics pins NewNode's panic values and their order: the first fault in NewNode's
 // order of checks is the one it names, as a string, whatever else the config gets wrong.
 func TestNewNodePanics(t *testing.T) {

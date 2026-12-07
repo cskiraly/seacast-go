@@ -5,7 +5,8 @@ import "errors"
 // The selection strategies: each choice of chunks or peers that the protocol leaves to the node has
 // a field of Config or WriterConfig whose type names its strategies. A type's zero value is the
 // strategy the node ran before the choice had a name, so a config that doesn't set the field runs
-// as before. NewNode and NewWriter refuse a value outside its type's set (WriterConfig.Validate).
+// as before. NewNode and NewWriter refuse a value outside its type's set (Config.Validate,
+// WriterConfig.Validate).
 
 // AskOrder is the order of the chunks the node asks for (Config.AskOrder): of the indices of a
 // group it asks for together, which go first. The lists it orders are an offer's candidates (after

@@ -291,17 +291,20 @@ const (
 	nrRules
 )
 
-// NewNode is a node that knows nothing yet: it runs cfg, notifies host, sends through w and runs
-// the types reg names. It panics on a cfg it can't run: with Relations, a RelationParams.M above 1,
-// since the node's relation pools (the forward's, the source's, the repair's) read colour 0 only;
-// a LoneType other than the payload with Relations or on a host mesh; a negative PushPhase or
-// StartDelay; and a strategy outside its type's set (AskOrder, RetryPeer, PushOrder, PushTieBreak).
+// NewNode makes a node that knows nothing yet: it runs cfg, notifies host, sends through w and runs
+// the types reg names. It panics on a cfg it can't run, naming the first of these faults: with
+// Relations, a RelationParams.M above 1, since the node's relation pools (the forward's, the
+// source's, the repair's) read colour 0 only; a negative PushPhase or StartDelay; a strategy
+// outside its type's set (AskOrder, RetryPeer, PushOrder, PushTieBreak); a Trace that is not a
+// func(TraceEvent[P]); a LoneType other than the payload with Relations or on a host mesh; and
+// TieHash on a host without NodeIDs. Config.Validate reports the faults of these that cfg shows by
+// itself, as an error.
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
-	if cfg.Relations && cfg.RelationParams.M > 1 {
-		panic("seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour")
+	if err := cfg.coloursErr(); err != nil {
+		panic(err.Error())
 	}
-	if cfg.PushPhase < 0 || cfg.StartDelay < 0 {
-		panic("seacast: Config.PushPhase or Config.StartDelay is negative")
+	if err := cfg.delayErr(); err != nil {
+		panic(err.Error())
 	}
 	if errs := cfg.strategyErrs(); len(errs) > 0 {
 		panic(errs[0].Error())
@@ -333,14 +336,14 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.unwanted, _ = host.(UnwantedIDs)
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
-	if cfg.LoneType != TypePayload && (cfg.Relations || n.mesh != nil) {
-		panic("seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either")
+	if err := cfg.loneTypeErr(n.mesh != nil); err != nil {
+		panic(err.Error())
 	}
 	n.gossipTo, _ = host.(GossipTargets[P])
 	n.linkJoins, _ = host.(LinkJoins)
 	n.nodeIDs, _ = host.(NodeIDs[P])
 	if cfg.PushTieBreak == TieHash && n.nodeIDs == nil {
-		panic("seacast: Config.PushTieBreak is TieHash on a host without NodeIDs")
+		panic(errTieHash.Error())
 	}
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)

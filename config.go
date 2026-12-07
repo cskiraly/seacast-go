@@ -2,7 +2,10 @@ package seacast
 
 import (
 	"cmp"
+	"errors"
 	"math/rand/v2"
+	"reflect"
+	"strings"
 	"time"
 )
 
@@ -239,6 +242,85 @@ type Config struct {
 	// DeferWindow is DEFER_WINDOW (seacast.md §6.3): how long a claim's probe waits for its answer
 	// (§4.6). Zero: 1 s.
 	DeferWindow time.Duration
+}
+
+// The faults of a Config that NewNode refuses. Their texts are NewNode's panic values.
+var (
+	errColours       = errors.New("seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour")
+	errNegativeDelay = errors.New("seacast: Config.PushPhase or Config.StartDelay is negative")
+	errLoneType      = errors.New("seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either")
+	errTieHash       = errors.New("seacast: Config.PushTieBreak is TieHash on a host without NodeIDs")
+)
+
+// errTrace is a Trace that is no func(TraceEvent[P]) for any peer type: Validate's, since NewNode
+// names the node's peer type. A peer type is one NewNode takes, an ordered type (cmp.Ordered).
+var errTrace = errors.New("seacast: Config.Trace is not a func(TraceEvent[P]) for any peer type P")
+
+// Validate reports, joined, the faults NewNode panics on that c shows by itself: with Relations, a
+// RelationParams.M above 1; a negative PushPhase or StartDelay; a strategy outside its type's set
+// (AskOrder, RetryPeer, PushOrder, PushTieBreak); a Trace that is no func(TraceEvent[P]) for any
+// peer type P; and with Relations, a LoneType other than the payload. It can't see the faults that
+// need the host or the node's peer type, on which NewNode panics too: a Trace for another peer type
+// than the node's, a LoneType on a host mesh, and TieHash on a host without NodeIDs. A nil error
+// doesn't promise that NewNode takes c for every host and peer type.
+func (c Config) Validate() error {
+	errs := append([]error{c.coloursErr(), c.delayErr()}, c.strategyErrs()...)
+	return errors.Join(append(errs, c.traceErr(), c.loneTypeErr(false))...)
+}
+
+// traceErr is the Trace fault Validate can see: a Trace that is not nil and not a func(TraceEvent[P])
+// for some ordered P, the func type unnamed, as NewNode's type assertion and its type parameter need.
+func (c Config) traceErr() error {
+	if c.Trace == nil {
+		return nil
+	}
+	t := reflect.TypeOf(c.Trace)
+	if t.Kind() == reflect.Func && t.Name() == "" && t.NumIn() == 1 && t.NumOut() == 0 && !t.IsVariadic() {
+		in := t.In(0)
+		if in.PkgPath() == traceEventPkg && strings.HasPrefix(in.Name(), "TraceEvent[") {
+			if p, ok := in.FieldByName("Peer"); ok && ordered(p.Type.Kind()) {
+				return nil
+			}
+		}
+	}
+	return errTrace
+}
+
+// ordered reports whether a type of kind k is ordered (cmp.Ordered): one NewNode takes as its peer
+// type.
+func ordered(k reflect.Kind) bool {
+	switch k {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.String:
+		return true
+	}
+	return false
+}
+
+// traceEventPkg is TraceEvent's package path, as reflect gives it.
+var traceEventPkg = reflect.TypeFor[TraceEvent[int]]().PkgPath()
+
+func (c Config) coloursErr() error {
+	if c.Relations && c.RelationParams.M > 1 {
+		return errColours
+	}
+	return nil
+}
+
+func (c Config) delayErr() error {
+	if c.PushPhase < 0 || c.StartDelay < 0 {
+		return errNegativeDelay
+	}
+	return nil
+}
+
+// loneTypeErr is the LoneType fault, mesh saying whether the host has a mesh.
+func (c Config) loneTypeErr(mesh bool) error {
+	if c.LoneType != TypePayload && (c.Relations || mesh) {
+		return errLoneType
+	}
+	return nil
 }
 
 // Host is the binding's side of a node: where its notifications go, and a chunk's id. Its methods
