@@ -38,7 +38,11 @@ type Writer struct {
 	// newly is the node side's scratch for the indices a holding newly names: only the node's
 	// goroutine calls notePeerHas.
 	newly []uint32
-	hooks writerHooks
+	// pickAt and pickHeld are pick's scratch, under mu: each candidate group's place, and the peers'
+	// bitmaps of it.
+	pickAt   map[GroupID]int
+	pickHeld [][]Bits
+	hooks    writerHooks
 }
 
 // writerHooks are the tests' view of what the writer discards with no queue to put it on.
@@ -1851,27 +1855,57 @@ func (w *Writer) choose(q Queue) int {
 }
 
 // pick is PickOrder's choice among the entries ks: with PickRarest the rarest, the earliest on a
-// tie; with PickQueued the earliest.
+// tie; with PickQueued the earliest. An
+// entry's holders are the peers whose bitmap of its group holds its index. The bitmaps of each group
+// are gathered once a call, from the peers that hold any of it, since the candidates mostly share a
+// few groups; and an entry no peer holds is the rarest, so the search ends there.
 func (w *Writer) pick(q Queue, ks []int) int {
 	if w.cfg.pickOrder() != PickRarest {
 		return ks[0]
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.pickAt == nil {
+		w.pickAt = map[GroupID]int{}
+	}
+	held := w.pickHeld[:0]
 	best, bestK := -1, ks[0]
 	for _, k := range ks {
 		e := q.At(LaneNormal, k)
 		c, _ := e.Items[e.chunkItem()].chunk()
+		j, ok := w.pickAt[c.Group]
+		if !ok {
+			j = len(held)
+			w.pickAt[c.Group] = j
+			var bs []Bits
+			if j < cap(held) {
+				bs = held[:j+1][j][:0] // an earlier call's array
+			}
+			for _, m := range w.peerHas {
+				if b := m[c.Group]; len(b) > 0 {
+					bs = append(bs, b)
+				}
+			}
+			held = append(held, bs)
+		}
 		h := 0
-		for _, m := range w.peerHas {
-			if m.has(c.Group, c.Index) {
+		for _, b := range held[j] {
+			if b.Has(c.Index) {
 				h++
 			}
 		}
 		if best < 0 || h < best {
 			best, bestK = h, k
 		}
+		if best == 0 {
+			break
+		}
 	}
+	for j := range held {
+		clear(held[j]) // the peers' bitmaps are not kept past the call
+	}
+	w.pickHeld = held[:0]
+	clear(w.pickAt)
 	return bestK
 }
 
