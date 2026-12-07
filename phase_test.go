@@ -608,8 +608,8 @@ func TestStartDelayKnownPassed(t *testing.T) {
 
 // TestPushPhaseRowPassed: with a live window of 2 slots and both groups placed at slot 10, p's cell
 // 1 of column 3 is the node's first chunk of the column and, through its projection, of row 1, which
-// the node never registers. Both first-chunk times stay at slot 11 and go at slot 12: the column's
-// with its expiry, the row's when the window passes its slot.
+// the node registers as it stores it. Both first-chunk times stay at slot 11 and go at slot 12, with
+// the groups' expiry.
 func TestPushPhaseRowPassed(t *testing.T) {
 	r := phaseCellRig(t, Config{PushPhase: time.Second, LiveWindow: 2})
 	var key [32]byte
@@ -618,8 +618,8 @@ func TestPushPhaseRowPassed(t *testing.T) {
 	r.slots = map[GroupID]uint64{gc: 10, gr: 10}
 	r.n.AdvanceSlot(r.now, 10)
 	r.frame("p", rigCell(gc, 1))
-	if _, ok := r.n.regSlot[gr]; ok {
-		t.Fatal("the row was registered")
+	if _, ok := r.n.regSlot[gr]; !ok {
+		t.Fatal("the row was not registered")
 	}
 	for _, tc := range []struct {
 		slot uint64

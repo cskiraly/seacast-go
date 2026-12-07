@@ -175,8 +175,11 @@ func (e nodeChunkEnv[P]) Rebuilt(g GroupID, i uint32) bool {
 
 // Store keeps c as chunk i of g, rebuilt where it is not from the network, and then without its
 // id recorded (storeAt). It is the first chunk of g for the push phase and the start delay where
-// the node held none before (noteStored).
+// the node held none before (noteStored). g is registered for the live window, since a group the
+// node stores only through another's chunk (a row through a column's cell) meets register nowhere
+// else.
 func (e nodeChunkEnv[P]) Store(g GroupID, i uint32, c Chunk, net bool) {
+	e.n.register(g)
 	e.n.noteStored(g)
 	if net {
 		e.n.keepAt(g, i, c)
