@@ -103,6 +103,18 @@ type Config struct {
 	// retries are asked, then its held-back indices while the ask cap has room; the heartbeat asks
 	// them too.
 	OneAskPerPeer bool
+	// AskOrder is the order of the indices of a group the node asks for together (AskOrder):
+	// AskAsListed, the zero value, is the only one.
+	AskOrder AskOrder
+	// RetryPeer is the choice of the announcer an ask goes to in retry_offer, OneAskPerPeer's
+	// take-up and the last resort (RetryPeer): RetryUntried, the zero value, is the only one.
+	RetryPeer RetryPeer
+	// PushOrder is choose_push's order of a chunk's push candidates, in which they take the push
+	// budget's places (PushOrder): PushFewestHeld, the zero value, is the only one.
+	PushOrder PushOrder
+	// PushTieBreak is choose_push's tie-break among the peers tied on what they hold (PushTieBreak):
+	// TieDraws, the zero value, is the only one.
+	PushTieBreak PushTieBreak
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool

@@ -158,7 +158,8 @@ type link[P cmp.Ordered] struct {
 	cancel context.CancelFunc
 }
 
-// New makes a driver and its node. The node runs once Run is called.
+// New makes a driver and its node. The node runs once Run is called. It panics on a Config.Writer
+// that seacast.NewWriter refuses, and then on a Config the node can't run, as seacast.NewNode does.
 func New[P cmp.Ordered](cfg Config) *Driver[P] {
 	if cfg.QueueCap == 0 {
 		cfg.QueueCap = DefaultQueueCap

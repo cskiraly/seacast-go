@@ -470,7 +470,7 @@ func TestWriterOwedRelations(t *testing.T) {
 // and owed offers on their own when the normal lane is empty, less what was pushed or is held.
 func TestWriterNextToSend(t *testing.T) {
 	const g = GroupID("g")
-	r := newWriterRig(t, wideRoom, WriterConfig{Rarest: true})
+	r := newWriterRig(t, wideRoom, WriterConfig{Pick: PickRarest})
 	e, q := r.end(1, NewQueue(16, nil))
 	other := End{kind: ExchangeLink, number: 2, generation: 1}
 	r.w.attach(other, NewQueue(1, nil))

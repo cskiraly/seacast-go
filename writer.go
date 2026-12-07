@@ -68,8 +68,9 @@ type AskLoss interface {
 }
 
 // WriterConfig is the writer's cards (seacast-lite.md §7.2): Cancel drops a chunk the peer came to
-// hold before its write [c8]; Rarest chooses the rarest chunk first [c9]; Project drops a push the
-// peer reaches its threshold without [c12], with FanIn and Need (the group's threshold). Counted,
+// hold before its write [c8]; Pick chooses the next chunk, PickRarest the rarest first [c9];
+// Project drops a push the peer reaches its threshold without [c12], with FanIn and Need (the
+// group's threshold). Counted,
 // when set, hears each of the writer's counters (Unpushed, OfferOwed, AnswerOwed, OwedSent,
 // ExpiredDiscard, Cancelled) once per count; it is called on any goroutine, under the writer's locks, and must
 // only count. PopStamp, when set, is called at each pop under the writer's lock, and the batch's
@@ -79,16 +80,29 @@ type AskLoss interface {
 // at its pop, with the end, the item, what filter_entry did with it and how long it waited in the
 // queue (writerobs.go); it is called under the writer's locks, and must only record. Measurement only.
 type WriterConfig struct {
-	Cancel, Rarest, Project bool
-	FanIn                   int
-	Need                    func(GroupID) int
-	Counted                 func(Counter)
-	PopStamp                func() uint64
-	Popped                  func(end End, it EntryItem, fate PopFate, waited time.Duration)
+	Cancel bool
+	// Rarest sets PickRarest: the writer chooses the rarest chunk first [c9] when Rarest is set or
+	// Pick is PickRarest.
+	//
+	// Deprecated: set Pick to PickRarest.
+	Rarest  bool
+	Project bool
+	// Pick is the writer's choice of the next chunk among its normal lane (PickOrder): PickQueued,
+	// the zero value, or PickRarest.
+	Pick     PickOrder
+	FanIn    int
+	Need     func(GroupID) int
+	Counted  func(Counter)
+	PopStamp func() uint64
+	Popped   func(end End, it EntryItem, fate PopFate, waited time.Duration)
 }
 
 // NewWriter is a writer over room, on now's clock, whose reports go to post, which must not block.
+// It panics on a cfg whose Pick is outside its set, which WriterConfig.Validate reports.
 func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg WriterConfig) *Writer {
+	if err := cfg.pickErr(); err != nil {
+		panic(err.Error())
+	}
 	w := &Writer{room: room, now: now, post: post, cfg: cfg, ends: map[End]*writerEnd{},
 		peerHas: map[End]groupSet{}, mine: make(groupSet, 8), expired: map[GroupID]bool{},
 		newly: make([]uint32, 0, 64)}
@@ -96,6 +110,11 @@ func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg Writ
 		w.timed = t
 	}
 	return w
+}
+
+// Validate reports, joined (errors.Join), the faults NewWriter panics on: a Pick outside its set.
+func (c WriterConfig) Validate() error {
+	return errors.Join(c.pickErr())
 }
 
 // writerEnd is one end's writer state. The owed work and the push records belong to the exchange,
@@ -1767,11 +1786,12 @@ func (w *Writer) queueOwed(we *writerEnd) {
 }
 
 // choose is seacast.md §4.12's choice among the normal lane: a control-only head goes at once; a
-// source's own chunks first, the rarest with card 9; then the rarest up to the first control-only
-// entry, or the head. A binding's data entry (MarkData, a stock publish) is not control-only: the
-// scans pass over it, and it is no candidate. An entry that carries a relation beside its chunk is
-// a candidate only if no earlier entry carries one: the relations keep their order (§4.1). A
-// replayed answer behind replayLead is no candidate. Under the queue's lock.
+// source's own chunks first, the rarest with PickRarest; then with PickRarest the rarest up to the
+// first control-only entry, else the head. An entry with a binding's data item (MarkData, as a
+// stock publish) is not control-only: without a chunk it is no candidate, and the scans pass over
+// it; with chunks it counts as its first chunk, as any entry does. An entry that carries a
+// relation beside its chunk is a candidate only if no earlier entry carries one: the relations keep
+// their order (§4.1). A replayed answer behind replayLead is no candidate. Under the queue's lock.
 func (w *Writer) choose(q Queue) int {
 	n := q.Len(LaneNormal)
 	if !q.At(LaneNormal, 0).data() {
@@ -1797,7 +1817,7 @@ func (w *Writer) choose(q Queue) int {
 	if len(own) > 0 {
 		return w.pick(q, own)
 	}
-	if !w.cfg.Rarest {
+	if w.cfg.pickOrder() != PickRarest {
 		return 0
 	}
 	var ks []int
@@ -1820,9 +1840,10 @@ func (w *Writer) choose(q Queue) int {
 	return w.pick(q, ks)
 }
 
-// pick is the rarest of the entries ks, the earliest on a tie; without card 9 the earliest.
+// pick is PickOrder's choice among the entries ks: with PickRarest the rarest, the earliest on a
+// tie; with PickQueued the earliest.
 func (w *Writer) pick(q Queue, ks []int) int {
-	if !w.cfg.Rarest {
+	if w.cfg.pickOrder() != PickRarest {
 		return ks[0]
 	}
 	w.mu.Lock()

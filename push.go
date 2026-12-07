@@ -109,11 +109,13 @@ func RankPush[P cmp.Ordered](peers PeerHoldings[P], pushed Pushes[P], g GroupID,
 	return order, known, demoted
 }
 
-// ChoosePush is choose_push (seacast-lite.md §5.3, card 16's safer form): cands in the order the
-// node takes them, its first budget pushed and the rest offered. When the budget covers them all
-// they come back as given. Otherwise they are ranked (RankPush); away from the source the first
-// places are then drawn at random among the peers not demoted whose count is at or below their
-// median, the rest following in rank order. At the source the ranking is the order.
+// ChoosePush is choose_push (seacast-lite.md §5.3, card 16's safer form; PushFewestHeld, the only
+// PushOrder): cands in the order the node takes them, its first budget the push targets (a relay's
+// forward returns the rest as the peers to offer to instead; the source's plan keeps only its
+// targets). When the budget covers them all they come back as given. Otherwise they are ranked
+// (RankPush); away from the source, with a budget above 0 and a peer not demoted, the first places
+// are then drawn at random among the peers not demoted whose count is at or below their median, the
+// rest following in rank order (lowerHalf). At the source the ranking is the order.
 //
 // # Experimental
 //

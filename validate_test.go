@@ -1,0 +1,89 @@
+package seacast
+
+import (
+	"slices"
+	"testing"
+	"time"
+)
+
+// namedTrace is a trace function of a named type, which NewNode's type assertion refuses.
+type namedTrace func(TraceEvent[string])
+
+// TestNewNodePanics pins NewNode's panic values and their order: the first fault in NewNode's
+// order of checks is the one it names, as a string, whatever else the config gets wrong.
+func TestNewNodePanics(t *testing.T) {
+	const (
+		colours = "seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour"
+		trace   = "seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type"
+		tie     = "seacast: Config.PushTieBreak is not TieDraws"
+		order   = "seacast: Config.PushOrder is not PushFewestHeld"
+		ask     = "seacast: Config.AskOrder is not AskAsListed"
+		retry   = "seacast: Config.RetryPeer is not RetryUntried"
+	)
+	wrongTrace := func(TraceEvent[int]) {}
+	for _, c := range []struct {
+		name string
+		cfg  Config
+		host Host
+		want string
+	}{
+		{"M = 2 before a tie-break outside its set", Config{Relations: true, RelationParams: RelationParams{M: 2}, PushTieBreak: 255}, nil, colours},
+		{"a tie-break outside its set before the trace", Config{PushTieBreak: 255, Trace: wrongTrace}, nil, tie},
+		{"a push order outside its set before the tie-break", Config{PushOrder: 255, PushTieBreak: 255}, nil, order},
+		{"an ask order outside its set before the retry peer", Config{AskOrder: 255, RetryPeer: 255}, nil, ask},
+		{"a retry peer outside its set before the push order", Config{RetryPeer: 255, PushOrder: 255}, nil, retry},
+		{"a number as the trace", Config{Trace: 42}, nil, trace},
+		{"a trace of a named func type", Config{Trace: namedTrace(func(TraceEvent[string]) {})}, nil, trace},
+	} {
+		got := func() (r any) {
+			defer func() { r = recover() }()
+			NewNode[string](c.cfg, c.host, nil, nil)
+			return nil
+		}()
+		if got != c.want {
+			t.Errorf("%s: NewNode panicked with %#v, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// TestWriterConfigValidate: Validate reports a Pick outside its set, and NewWriter panics with it,
+// as its text; every Pick in the set, and the deprecated Rarest, it takes.
+func TestWriterConfigValidate(t *testing.T) {
+	clock := func() time.Time { return time.Unix(100, 0) }
+	for _, c := range []struct {
+		name string
+		cfg  WriterConfig
+		want []error
+	}{
+		{"zero", WriterConfig{}, nil},
+		{"PickRarest", WriterConfig{Pick: PickRarest}, nil},
+		{"the deprecated Rarest", WriterConfig{Rarest: true}, nil},
+		{"a Pick outside its set", WriterConfig{Pick: 255}, []error{errPick}},
+		{"the first Pick outside its set", WriterConfig{Pick: PickRarest + 1}, []error{errPick}},
+		{"a Pick outside its set beside Rarest", WriterConfig{Rarest: true, Pick: 255}, []error{errPick}},
+	} {
+		var got []error
+		if err := c.cfg.Validate(); err != nil {
+			j, ok := err.(interface{ Unwrap() []error })
+			if !ok {
+				t.Fatalf("%s: Validate = %v, not a joined error", c.name, err)
+			}
+			got = j.Unwrap()
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: Validate = %v, want %v", c.name, got, c.want)
+		}
+		panicked := func() (r any) {
+			defer func() { r = recover() }()
+			NewWriter(wideRoom(clock), clock, func(End, Report) {}, c.cfg)
+			return nil
+		}()
+		var want any
+		if len(c.want) > 0 {
+			want = c.want[0].Error()
+		}
+		if panicked != want {
+			t.Errorf("%s: NewWriter panicked with %#v, want %#v", c.name, panicked, want)
+		}
+	}
+}

@@ -22,10 +22,10 @@ func TestWriterStockDataNotABarrier(t *testing.T) {
 		want    string
 	}{
 		{"own behind stock", WriterConfig{}, []Entry{stock(1), {ID: 3, Items: []EntryItem{own}}}, "g/5 | stock"},
-		{"rarest past stock", WriterConfig{Rarest: true},
+		{"rarest past stock", WriterConfig{Pick: PickRarest},
 			[]Entry{stock(1), {ID: 2, Items: []EntryItem{pushOf(2, g, 1)}}, {ID: 4, Items: []EntryItem{pushOf(4, g, 2)}}},
 			"g/2 | g/1 | stock"},
-		{"stopped at control", WriterConfig{Rarest: true},
+		{"stopped at control", WriterConfig{Pick: PickRarest},
 			[]Entry{stock(1), {ID: 5, Items: []EntryItem{{ID: 5, Msg: Graft{}}}}, {ID: 4, Items: []EntryItem{pushOf(4, g, 2)}}},
 			"stock | graft | g/2"},
 	} {
@@ -65,7 +65,8 @@ func TestWriterRelationsKeepOrder(t *testing.T) {
 		two  EntryItem // the second entry's chunk, which §4.12 would take first
 	}{
 		{"own", WriterConfig{}, EntryItem{ID: 3, Msg: chunkOf(g, 2), Marks: MarkPush | MarkOweOffer | MarkOwn}},
-		{"rarest", WriterConfig{Rarest: true}, pushOf(3, g, 2)},
+		{"rarest", WriterConfig{Pick: PickRarest}, pushOf(3, g, 2)},
+		{"rarest by the deprecated Rarest", WriterConfig{Rarest: true}, pushOf(3, g, 2)},
 	} {
 		r := newWriterRig(t, wideRoom, c.cfg)
 		e, q := r.end(1, NewQueue(4, nil))

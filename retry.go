@@ -88,9 +88,9 @@ func RetryOffer[P comparable](env RetryEnv[P], asks *Asks[P], g GroupID, i uint3
 	return pick, true
 }
 
-// Pick is untried, else least_recently_tried: the first of cands that tried says was not asked
-// yet, else the one asked longest ago, the first of those asked at the same instant. ok is false
-// for no cands.
+// Pick is untried, else least_recently_tried (RetryUntried, the only RetryPeer): the first
+// of cands that tried says was not asked yet, else the one asked longest ago, the first of those
+// asked at the same instant. ok is false for no cands.
 //
 // # Experimental
 //
