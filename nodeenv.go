@@ -174,8 +174,10 @@ func (e nodeChunkEnv[P]) Rebuilt(g GroupID, i uint32) bool {
 }
 
 // Store keeps c as chunk i of g, rebuilt where it is not from the network, and then without its
-// id recorded (storeAt).
+// id recorded (storeAt). It is the first chunk of g for the push phase and the start delay where
+// the node held none before (noteStored).
 func (e nodeChunkEnv[P]) Store(g GroupID, i uint32, c Chunk, net bool) {
+	e.n.noteStored(g)
 	if net {
 		e.n.keepAt(g, i, c)
 	} else {
@@ -211,8 +213,10 @@ func (e nodeChunkEnv[P]) SendHave(to []P, g GroupID, claim bool) {
 // Forward pushes c to the peers forward chooses, among every link, the node's out-pushees with its
 // relations, or the host's pool on a host mesh, within each peer's interest, and to the host's peers
 // beyond the budget (MeshBeyond), and offers it to the rest, less what offerBits drops; never to the
-// sender, which with SenderInForward may still take a place of the budget. c joins the gossip's
-// history.
+// sender, which with SenderInForward may still take a place of the budget. Past the group's push
+// phase (Config.PushPhase) it pushes to none: the peers forward chooses from are offered it, and the
+// host's peers beyond the budget get no push from the forward (one that is also in the host's pool
+// is offered it, as a pool peer). c joins the gossip's history.
 func (e nodeChunkEnv[P]) Forward(from P, c Chunk, acting []Projection) {
 	n := e.n
 	for _, x := range acting { // on each axis the arrival acts on, with its own type (R4)
@@ -241,7 +245,12 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 		var none P
 		sender = none // a candidate, skipped below
 	}
-	push, offer := forward(n.peers, n.pushed, g, i, sender, pushers, n.rNode(g.Type()),
+	budget, over := n.rNode(g.Type()), n.pushPhaseOver(g)
+	if over {
+		n.count(nrPushPhaseOver)
+		budget = 0 // the chunk is offered only
+	}
+	push, offer := forward(n.peers, n.pushed, g, i, sender, pushers, budget,
 		func(p P) bool { return n.wantsPush(p, g, i) }, n.pushChoice(g, i))
 	for _, p := range push {
 		if p == from {
@@ -251,7 +260,11 @@ func (e nodeChunkEnv[P]) forwardOn(from P, c Chunk, g GroupID, i uint32) {
 		n.count(rule)
 		n.push(p, c)
 	}
-	for _, p := range n.beyond(PushQuery{Group: g, Index: i}) {
+	var beyond []P
+	if !over {
+		beyond = n.beyond(PushQuery{Group: g, Index: i})
+	}
+	for _, p := range beyond {
 		if p != from && !slices.Contains(push, p) {
 			n.count(nrForwardBeyond)
 			n.pushMarked(p, c, MarkPush) // outside the relation: a refusal owes no offer
@@ -288,6 +301,7 @@ func (e nodeChunkEnv[P]) ClosePromises(g GroupID, i uint32) {
 	}
 }
 func (e nodeChunkEnv[P]) Tie(p P, c Chunk) {
+	e.n.noteKnown(c.Group) // a twin tied ahead of its gate meets no meetGate: its group is known here
 	e.n.count(nrTieWait)
 	e.n.ties.Tie(nodeTieEnv[P](e), p, c, 0)
 }
@@ -484,9 +498,10 @@ func (e nodeWantEnv[P]) Held(g GroupID, i uint32) bool {
 	return e.n.fr.askID != "" && e.n.cache != nil
 }
 
-// nodeOfferEnv is on_offer's OfferEnv: nothing waits for a start delay, nothing may be pulled once
-// its group's pull stopped or while its gate is closed, and the ties, the promises, the IHAVE limits and what they hold back are the
-// node's. Its draw is the node's.
+// nodeOfferEnv is on_offer's OfferEnv: an offer waits for its group's start delay with
+// Config.StartDelay, nothing may be pulled once its group's pull stopped or while its gate is
+// closed, and the ties, the promises, the IHAVE limits and what they hold back are the node's. Its
+// draw is the node's.
 type nodeOfferEnv[P cmp.Ordered] struct{ n *Node[P] }
 
 func (e nodeOfferEnv[P]) Expired(g GroupID) bool       { return e.n.isExpired(g) }
@@ -494,7 +509,36 @@ func (e nodeOfferEnv[P]) IndexCount(g GroupID) int     { return e.n.indexCount(g
 func (e nodeOfferEnv[P]) Admitted(p P, g GroupID) bool { return e.n.offerAdmitted(p, g) }
 func (e nodeOfferEnv[P]) offerUnadmitted()             { e.n.count(nrOfferUnadmitted) }
 func (e nodeOfferEnv[P]) outstandingFirst() bool       { return e.n.cfg.OutstandingBeforeParked }
-func (e nodeOfferEnv[P]) Deferred(P, Have) bool        { return false }
+
+// Deferred is deferred_offers, with Config.StartDelay: an offer of g from p that names an index the
+// node wants and doesn't hold records known_at(g), unless recorded, and while g's start delay runs,
+// those indices go into the offer table unasked and g's start timer is armed (startWaits). As in
+// seacast-rs, this comes before the stopped pull's check: an offer of an index a probe exempts from
+// it waits too, and the delay's end asks nothing of a group whose pull stopped.
+func (e nodeOfferEnv[P]) Deferred(p P, m Have) bool {
+	n := e.n
+	if n.cfg.StartDelay <= 0 {
+		return false
+	}
+	var want []uint32
+	for _, i := range m.Bits.Indices() {
+		if e.Wants(m.Group, i) && !e.Holds(m.Group, i) {
+			want = append(want, i)
+		}
+	}
+	if len(want) == 0 {
+		return false
+	}
+	n.noteKnown(m.Group)
+	if !n.startWaits(m.Group) {
+		return false
+	}
+	for _, i := range want {
+		n.addOffer(p, m.Group, i)
+	}
+	n.count(nrStartDeferred)
+	return true
+}
 func (e nodeOfferEnv[P]) Wants(g GroupID, _ uint32) bool {
 	return e.n.ownCovers(g.Type(), e.n.family(g))
 }
@@ -531,7 +575,8 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 
 // nodeRetryEnv is retry_offer's RetryEnv, and the last resort's LastResortEnv: the ties, the park and
 // a chunk's announcers are the node's, among its links, ranked alike (the larger link first beyond
-// the ordered list). The pull stops as the group machine stops it. An ask counts as made only if the
+// the ordered list). The pull stops as the group machine stops it, and has not started while the
+// group's start delay runs (Config.StartDelay, which arms its timer). An ask counts as made only if the
 // writer queued it. parked is the last resort's ask_parked: its wait for a candidate is counted. why
 // is the reason its asks give the trace; the last resort's are AskWhyLastResort. With
 // OneAskPerPeer, a peer with an ask of the group open is outstanding for each of its chunks, and an
@@ -560,7 +605,7 @@ func (e nodeRetryEnv[P]) Tied(p P, g GroupID, i uint32) bool { return e.n.ties.T
 func (e nodeRetryEnv[P]) Outstanding(p P, g GroupID, i uint32) bool {
 	return e.n.outstanding(p, g, i) || e.n.cfg.OneAskPerPeer && e.n.askOpen(p, g)
 }
-func (e nodeRetryEnv[P]) StopPull(g GroupID) bool { return e.n.stopPull(g) }
+func (e nodeRetryEnv[P]) StopPull(g GroupID) bool { return e.n.stopPull(g) || e.n.startWaits(g) }
 
 // stopPull is stop_pull[g] (seacast-lite.md §6.2): the group machine stopped g's asks.
 func (n *Node[P]) stopPull(g GroupID) bool {

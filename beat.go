@@ -65,13 +65,16 @@ func (n *Node[P]) paceOne() bool {
 
 // sweep is BeatSweep, with OfferTTL: each peer's offers of a group past OfferTTL since its last offer
 // of it go, as drop_offer, in the peers' and the groups' order; the tries, last-resort counts, times
-// asked and parks age; and the retry runs for each chunk not held whose ask or promise went.
+// asked and parks age; and the retry runs for each chunk not held whose ask or promise went. Then,
+// with StartDelay, each group an offer of which went drops its known_at if the node no longer
+// tracks it (forgetIdleKnown).
 func (n *Node[P]) sweep() {
 	ttl := n.cfg.OfferTTL
 	if ttl <= 0 {
 		return
 	}
 	var retry []chunkKey
+	var aged []GroupID // with StartDelay, the groups an offer of which went
 	peers := make([]P, 0, len(n.lastOffer))
 	for p := range n.lastOffer {
 		peers = append(peers, p)
@@ -84,6 +87,9 @@ func (n *Node[P]) sweep() {
 				continue
 			}
 			delete(byGroup, g)
+			if n.cfg.StartDelay > 0 {
+				aged = append(aged, g)
+			}
 			for _, i := range n.offers.Indices(p, g) {
 				if n.dropAgedOffer(p, g, i) {
 					retry = append(retry, chunkKey{g, i})
@@ -101,6 +107,9 @@ func (n *Node[P]) sweep() {
 		if !n.mine.Held(k.g, k.i) {
 			n.retry(k.g, k.i)
 		}
+	}
+	for _, g := range aged {
+		n.forgetIdleKnown(g)
 	}
 }
 

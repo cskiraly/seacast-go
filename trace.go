@@ -26,12 +26,15 @@ const (
 	AskWhyLastResort
 	// AskWhyProbe: a claim's probe (defer_on_claim).
 	AskWhyProbe
+	// AskWhyStart: at the end of a group's start delay, an index offered meanwhile (Config.StartDelay).
+	AskWhyStart
 )
 
 var askWhyNames = [...]string{AskWhyOffer: "offer", AskWhyRetry: "retry", AskWhyHeldBack: "heldback",
-	AskWhyRefill: "refill", AskWhyGate: "gate", AskWhyLastResort: "lastresort", AskWhyProbe: "probe"}
+	AskWhyRefill: "refill", AskWhyGate: "gate", AskWhyLastResort: "lastresort", AskWhyProbe: "probe",
+	AskWhyStart: "start"}
 
-// String is w's name: offer, retry, heldback, refill, gate, lastresort or probe.
+// String is w's name: offer, retry, heldback, refill, gate, lastresort, probe or start.
 func (w AskWhy) String() string {
 	if int(w) < len(askWhyNames) && askWhyNames[w] != "" {
 		return askWhyNames[w]

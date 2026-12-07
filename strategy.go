@@ -9,7 +9,7 @@ import "errors"
 
 // AskOrder is the order of the chunks the node asks for (Config.AskOrder): of the indices of a
 // group it asks for together, which go first. The lists it orders are an offer's candidates (after
-// their draw, or the host's order in SelectOffers), a gate's ledger, the IHAVE
+// their draw, or the host's order in SelectOffers), a gate's ledger and StartDelay's, the IHAVE
 // limits' held-back asks at the heartbeat, and the retries waiting for a free announcer
 // (OneAskPerPeer) with the indices held back (AskCap, OneAskPerPeer). The retries of OfferTTL's
 // sweep and the last resort's asks keep their own order whatever it is.
@@ -18,7 +18,7 @@ type AskOrder uint8
 const (
 	// AskAsListed, the zero value, asks each list in its own order:
 	//   - an offer's candidates in the order drawn (on_offer's draw, or the host's in SelectOffers);
-	//   - a gate's ledger in index order;
+	//   - a gate's ledger, and StartDelay's, in index order;
 	//   - the IHAVE limits' held-back asks in the order held;
 	//   - a group's retries waiting for a free announcer in the order they waited, then its indices
 	//     held back in the order held.
@@ -29,7 +29,9 @@ const (
 	// group's waiting retries and held-back indices go as one list, with OneAskPerPeer also with
 	// the retry whose ask's window ran (rarest.go); without OneAskPerPeer that retry runs alone. A
 	// chunk's count is the peers whose offer of it the node keeps (Offers.Count). A list the node
-	// keeps stays in the order of its last sort, so later ties keep that order.
+	// keeps stays in the order of its last sort, so later ties keep that order. StartDelay's ledger
+	// is drawn in a random order before its sort (seacast-rs's shuffle), so its ties go in that
+	// order.
 	AskRarest
 )
 
@@ -37,13 +39,13 @@ const (
 // (Config.RetryPeer): the ask on an offer goes to the peer that offered, and a claim's probe to a
 // claimant the node draws (Draws.OfferDraw), so neither is RetryPeer's. Its users are three:
 // retry_offer (the retry, Window + RetrySlack after an ask, and the asks that go as the retry does:
-// a gate's ledger, the IHAVE limits' and the ask cap's held-back asks); OneAskPerPeer's
-// take-up of a group's waiting retries and held-back indices when an announcer comes free, which
-// asks as retry_offer does; and the last resort's ask of a parked announcer (ask_parked). Each
-// picks among the announcers it may ask: retry_offer among those neither parked nor tied, the last
-// resort among the untied ones unparked meanwhile, or else the parked ones it has not asked yet;
-// and both among those with no ask of the chunk outstanding (with OneAskPerPeer, and no ask of the
-// group open).
+// a gate's ledger, StartDelay's end, the IHAVE limits' and the ask cap's held-back asks);
+// OneAskPerPeer's take-up of a group's waiting retries and held-back indices when an announcer
+// comes free, which asks as retry_offer does; and the last resort's ask of a parked announcer
+// (ask_parked). Each picks among the announcers it may ask: retry_offer among those neither parked
+// nor tied, the last resort among the untied ones unparked meanwhile, or else the parked ones it
+// has not asked yet; and both among those with no ask of the chunk outstanding (with OneAskPerPeer,
+// and no ask of the group open).
 type RetryPeer uint8
 
 const (

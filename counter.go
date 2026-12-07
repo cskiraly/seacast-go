@@ -140,4 +140,10 @@ var counterNames = [nrRules]string{
 	// filtering: a copy was kept for the peer earlier, at this pop or at one whose write has not
 	// failed (its write may still fail) (WriterConfig.SendOnce).
 	nrSentOnce: "SentOnce",
+	// A relay's forward past its group's push phase, the chunk offered only (Config.PushPhase); an
+	// offer whose asks wait for its group's start delay, and a group's start timer that read its
+	// ledger, whatever it then asked (Config.StartDelay).
+	nrPushPhaseOver: "PushPhaseOver",
+	nrStartDeferred: "StartDeferred",
+	nrStartEnded:    "StartEnded",
 }

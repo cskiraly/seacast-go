@@ -16,6 +16,7 @@ func TestNewNodePanics(t *testing.T) {
 	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3}
 	const (
 		colours = "seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour"
+		delay   = "seacast: Config.PushPhase or Config.StartDelay is negative"
 		trace   = "seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type"
 		lone    = "seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either"
 		hash    = "seacast: Config.PushTieBreak is TieHash on a host without NodeIDs"
@@ -31,7 +32,9 @@ func TestNewNodePanics(t *testing.T) {
 		host Host
 		want string
 	}{
-		{"M = 2 before a tie-break outside its set", Config{Relations: true, RelationParams: RelationParams{M: 2}, PushTieBreak: 255}, nil, colours},
+		{"M = 2 before a negative push phase", Config{Relations: true, RelationParams: RelationParams{M: 2}, PushPhase: -1}, nil, colours},
+		{"a negative start delay before the trace", Config{StartDelay: -1, Trace: wrongTrace}, nil, delay},
+		{"a negative start delay before a tie-break outside its set", Config{StartDelay: -1, PushTieBreak: 255}, nil, delay},
 		{"a tie-break outside its set before the trace", Config{PushTieBreak: 255, Trace: wrongTrace}, nil, tie},
 		{"a push order outside its set before the tie-break", Config{PushOrder: 255, PushTieBreak: 255}, nil, order},
 		{"an ask order outside its set before the retry peer", Config{AskOrder: 255, RetryPeer: 255}, nil, ask},

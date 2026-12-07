@@ -155,9 +155,10 @@ func (n *Node[P]) Decoded(now time.Time, tok Token, res DecodeResult) {
 // order drawn, each get the rebuilt chunks they lack within their interest, drawn, up to their
 // shortfall under g's threshold, counting what they hold and what the node pushed them. A target whose
 // holding is complete, or with no interest in g, gets none. A push the queue refuses is owed as an
-// offer, as any push.
+// offer, as any push. Past g's push phase (Config.PushPhase) nothing is pushed: the holding names
+// the chunks rebuilt.
 func (n *Node[P]) pushRebuilt(g GroupID, rebuilt []IndexedChunk) {
-	if !n.cfg.PushRebuilt || len(rebuilt) == 0 || n.isExpired(g) {
+	if !n.cfg.PushRebuilt || len(rebuilt) == 0 || n.isExpired(g) || n.pushPhaseOver(g) {
 		return
 	}
 	n.count(nrRepairGroup)

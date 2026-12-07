@@ -284,8 +284,10 @@ func (n *Node[P]) gateGroups(root [32]byte, gate func(GroupID) bool) []GroupID {
 	return gs
 }
 
-// meetGate records that something met g's closed gate, so that its opening has work to do.
+// meetGate records that something met g's closed gate, so that its opening has work to do. With
+// Config.StartDelay, the node tracks g from then on: known_at(g), unless recorded.
 func (n *Node[P]) meetGate(g GroupID) {
+	n.noteKnown(g)
 	if n.met == nil {
 		n.met = map[GroupID]bool{}
 	}
@@ -468,6 +470,7 @@ func (n *Node[P]) Expire(now time.Time, g GroupID) {
 	delete(n.open, g)
 	delete(n.origin, g)
 	delete(n.met, g)
+	n.forgetPhase(g)
 	n.endValidations(g)
 	n.forgetProbe(g)
 	delete(n.standing, g)

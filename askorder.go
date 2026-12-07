@@ -8,7 +8,7 @@ import (
 // The order of the node's asks (Config.AskOrder) is read here alone: each list of asks the node
 // orders goes through one of these functions, which switch on it. The lists are an offer's
 // candidates, after their draw (orderAsks) or the host's (SelectOffers, orderAsksWithin), a gate's
-// ledger (orderAsks), the IHAVE limits' held-back asks at
+// ledger (orderAsks), StartDelay's ledger (orderStartLedger), the IHAVE limits' held-back asks at
 // the heartbeat (orderAsksWithin), and a group's waiting retries and held-back indices
 // (takeUpTogether). The retries of OfferTTL's sweep and the last resort's asks keep their own order
 // whatever AskOrder is. A new AskOrder gives each of these functions its case.
@@ -18,6 +18,17 @@ import (
 func (n *Node[P]) orderAsks(g GroupID, idx []uint32) {
 	switch n.cfg.AskOrder {
 	case AskRarest:
+		n.rarestFirst(g, idx)
+	}
+}
+
+// orderStartLedger orders idx, the ledger of g that StartDelay's end asks, in place: with AskRarest
+// in the order the node draws, then the fewest offered first (seacast-rs 4d3a340d47's shuffle, then
+// rarest_first); with AskAsListed in index order, as the ledger comes.
+func (n *Node[P]) orderStartLedger(g GroupID, idx []uint32) {
+	switch n.cfg.AskOrder {
+	case AskRarest:
+		drawOrder(idx, nodeOfferEnv[P]{n})
 		n.rarestFirst(g, idx)
 	}
 }

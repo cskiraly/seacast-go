@@ -123,6 +123,32 @@ type Config struct {
 	// PushTieBreak is choose_push's tie-break among the peers tied on what they hold (PushTieBreak):
 	// TieDraws, the zero value, or TieHash.
 	PushTieBreak PushTieBreak
+	// PushPhase bounds a relay's pushes of a group in time (seacast-rs's push_phase, EIP-8529's
+	// PUSH_PHASE): a chunk of g is pushed as the node forwards it or rebuilt it only until PushPhase
+	// has run since the first chunk of g the node stored. From then on a chunk the node forwards is
+	// offered, as with a push budget of 0, and pushed to none of the host's peers beyond the budget
+	// (MeshBeyond) either (PushPhaseOver), and a chunk it rebuilt is pushed to none and named in its
+	// holding. The group's source is not bound by it. Zero: no bound. seacast-rs's phase of zero,
+	// where only the source pushes, is a push budget of 0 for the type (RNodes) with no peers beyond
+	// it (MeshBeyond) and no PushRebuilt, not this.
+	PushPhase time.Duration
+	// StartDelay is seacast-rs's start_delay (EIP-8529's REQUEST_DELAY): the node asks for no chunk
+	// of a group before StartDelay has run since it learned of the group (known_at: the first chunk
+	// of it the node stored, the host's Known, a chunk or an offer that met its gate shut, or the
+	// first offer of it that named an index the node wants and doesn't hold). An offer that comes
+	// earlier goes into the offer table and is not asked (StartDeferred), whether or not the group's
+	// pull stopped; nor is anything the retry would ask meanwhile (a gate's ledger, a dropped tie's
+	// chunk). When the delay has run, one timer per group asks what is offered of it and not held
+	// (its ledger: with AskRarest in a random order, the rarest first; else in index order), each
+	// index within the ask cap (AskCap) and as the retry asks it (RetryOffer, StartEnded): by its
+	// index, without the IHAVE limits or the host's RequestPolicy. It asks nothing for a group that
+	// expired or whose pull stopped, nor for one whose gate is shut or whose gate's opening is still
+	// in progress: that opening asks its ledger. A claim's probe is not delayed. known_at goes with
+	// the group's expiry, or when the live window passes the group's slot, or, for a group the node
+	// holds none of, at the OfferTTL sweep once no start timer waits for the group and no peer offers
+	// it any more. A limit, with LiveWindow 0: a group whose last offer the sweep takes while its start
+	// timer waits keeps known_at, as the sweep doesn't visit it again. Zero: none.
+	StartDelay time.Duration
 	// IHaveLimits: §8.2's limits per peer and heartbeat, MaxIHaveMessages offer frames and
 	// MaxIHaveLength asks (MAX_IHAVE_MESSAGES, MAX_IHAVE_LENGTH).
 	IHaveLimits                      bool
@@ -334,6 +360,7 @@ const (
 	TimerPace       TimerKind = "pace"
 	TimerGroup      TimerKind = "group"
 	TimerProbe      TimerKind = "probe"
+	TimerStart      TimerKind = "start"
 )
 
 // randDraws is the node's draws without a Draws authority.
