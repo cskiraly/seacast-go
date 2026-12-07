@@ -78,8 +78,10 @@ type AskLoss interface {
 // whose write fails or is aborted (Done), is no longer recorded. The record is the end's, so it
 // holds per link, until the group expires: a new link to the peer starts with none. That differs
 // from EIP-8529's rule, which is per peer, on purpose for the simulations, which count their relinks
-// (none expected). The record is kept on the normal lane, where the node sends every chunk; an entry
-// enqueued on the urgent lane is not filtered.
+// (none expected). A per-peer record, which EIP-8529's message format needs, belongs in the binding
+// that writes that format: bindings/waggle keeps one with WireEIP8529 (eip8529wire.go), and checks
+// it after this one. The record is kept on the normal lane, where the node sends every chunk; an
+// entry enqueued on the urgent lane is not filtered.
 //
 // The writer keeps the WriterConfig NewWriter is given; its funcs are the caller's, and none may
 // call the writer or the node. Need is called at a pop, on the goroutine that pops, under the
