@@ -2,9 +2,10 @@ package seacast
 
 import "time"
 
-// The trace (Config.Trace): each ask the node makes, with its reason, and each chunk a peer's frame
-// carries, for a binding's diagnostics. It reads the node's state and changes nothing: what the
-// node sends is the same with it as without it, and the node allocates nothing for it.
+// The trace (NodeOptions.Trace, or Config.Trace): each ask the node makes, with its reason, and
+// each chunk a peer's frame carries, for a binding's diagnostics. It reads the node's state and
+// changes nothing: what the node sends is the same with it as without it, and the node allocates
+// nothing for it.
 
 // AskWhy is why the node made an ask.
 type AskWhy uint8

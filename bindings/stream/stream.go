@@ -63,6 +63,10 @@ type Config struct {
 	// is wire.ErrViolation), before the stream is reset: for the application's peer scoring. It must
 	// not block or call the binding.
 	Violation func(p peer.ID, err error)
+	// Trace, when set, is the node's trace (seacast.NodeOptions.Trace): told of each ask the node
+	// makes and each chunk a peer's frame carries, on the node's goroutine. It must not block or call
+	// the binding. Driver.Node.Trace must then be nil.
+	Trace func(seacast.TraceEvent[peer.ID])
 }
 
 // errSuperseded ends the reader of a stream that is no longer its peer's current one.
@@ -90,8 +94,36 @@ type Binding struct {
 	ends map[peer.ID]uint64
 }
 
-// New makes a binding of h. The node runs once Run is called.
+// New makes a binding of h. The node runs once Run is called. It panics on a Config the node can't
+// run, or whose Driver.Writer seacast.NewWriter refuses, with the text of the first fault Validate
+// returns, as seacast.NewNode does.
 func New(h host.Host, cfg Config) *Binding {
+	b, err := newBinding(h, cfg)
+	if err != nil {
+		panic(firstFault(err))
+	}
+	return b
+}
+
+// Validate returns every fault of c that New panics on, joined (errors.Join): Driver.Writer's
+// (seacast.WriterConfig.Validate), then those the node finds in the node's settings and the trace
+// (seacast.NewNodeWith), the trace given both as Trace and as Driver.Node.Trace among them. New
+// takes a Config whose Validate returns nil.
+func (c Config) Validate() error {
+	_, err := newBinding(nil, c)
+	return err
+}
+
+// firstFault is the text of err's first fault, err being joined (errors.Join) or a single one.
+func firstFault(err error) string {
+	if j, ok := err.(interface{ Unwrap() []error }); ok && len(j.Unwrap()) > 0 {
+		return j.Unwrap()[0].Error()
+	}
+	return err.Error()
+}
+
+// newBinding makes New's binding of h, or returns the faults of cfg.
+func newBinding(h host.Host, cfg Config) (*Binding, error) {
 	if cfg.WriteTimeout == 0 {
 		cfg.WriteTimeout = DefaultWriteTimeout
 	}
@@ -101,15 +133,19 @@ func New(h host.Host, cfg Config) *Binding {
 	if cfg.RelinkDelay == 0 {
 		cfg.RelinkDelay = DefaultRelinkDelay
 	}
+	d, err := driver.NewWith(cfg.Driver, seacast.NodeOptions[peer.ID]{Trace: cfg.Trace})
+	if err != nil {
+		return nil, err
+	}
 	return &Binding{
 		cfg:  cfg,
 		h:    h,
-		d:    driver.New[peer.ID](cfg.Driver),
+		d:    d,
 		outs: map[peer.ID]*sender{},
 		ins:  map[peer.ID]network.Stream{},
 		busy: map[peer.ID]bool{},
 		ends: map[peer.ID]uint64{},
-	}
+	}, nil
 }
 
 // Driver is the binding's driver, for what the application asks of the node: Publish, and Do for

@@ -115,6 +115,103 @@ func TestNewNodePanics(t *testing.T) {
 	}
 }
 
+// TestNewNodeWithErrors: NewNodeWith returns every fault NewNode would panic on, joined in NewNode's
+// order, whose first is NewNode's panic value; a trace hook given both ways; and for a config it
+// takes, a node whose trace is the options' hook.
+func TestNewNodeWithErrors(t *testing.T) {
+	const aggregates TypeID = 3
+	params := RelationParams{M: 1, FLo: 2, FHi: 3, DOut: 2, DOutFast: 2, DOutMax: 3}
+	typed := NodeOptions[string]{Trace: func(TraceEvent[string]) {}}
+	for _, c := range []struct {
+		name string
+		cfg  Config
+		host Host
+		opts NodeOptions[string]
+		want []error
+	}{
+		{"zero", Config{}, nil, NodeOptions[string]{}, nil},
+		{"a typed trace", Config{}, nil, typed, nil},
+		{"the trace as Config.Trace", Config{Trace: func(TraceEvent[string]) {}}, nil, NodeOptions[string]{}, nil},
+		{"the trace both ways", Config{Trace: func(TraceEvent[string]) {}}, nil, typed, []error{errTraceTwice}},
+		{"a wrong Config.Trace beside a typed one", Config{Trace: func(TraceEvent[int]) {}}, nil, typed, []error{errTraceType, errTraceTwice}},
+		{"a LoneType on a mesh", Config{LoneType: aggregates}, &meshHost{}, NodeOptions[string]{}, []error{errLoneType}},
+		{"TieHash with NodeIDs", Config{PushTieBreak: TieHash}, hashHost{}, NodeOptions[string]{}, nil},
+		{"all five", Config{Relations: true, RelationParams: RelationParams{M: 2}, StartDelay: -1,
+			Trace: func(TraceEvent[int]) {}, LoneType: aggregates, PushTieBreak: TieHash}, nil, NodeOptions[string]{},
+			[]error{errColours, errNegativeDelay, errTraceType, errLoneType, errTieHash}},
+		{"the strategies outside their sets, between the delay and the trace", Config{StartDelay: -1, AskOrder: 255,
+			RetryPeer: 255, PushOrder: 255, PushTieBreak: 255, Trace: func(TraceEvent[int]) {}}, nil, NodeOptions[string]{},
+			[]error{errNegativeDelay, errAskOrder, errRetryPeer, errPushOrder, errPushTieBreak, errTraceType}},
+		{"a LoneType with relations, and TieHash", Config{LoneType: aggregates, Relations: true,
+			RelationParams: params, PushTieBreak: TieHash}, nil, typed, []error{errLoneType, errTieHash}},
+	} {
+		n, err := NewNodeWith[string](c.cfg, c.host, nil, nil, c.opts)
+		var got []error
+		if err != nil {
+			j, ok := err.(interface{ Unwrap() []error })
+			if !ok {
+				t.Fatalf("%s: NewNodeWith = %v, not a joined error", c.name, err)
+			}
+			got = j.Unwrap()
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: NewNodeWith = %v, want %v", c.name, got, c.want)
+		}
+		if (n == nil) != (err != nil) {
+			t.Errorf("%s: NewNodeWith gave node %v with error %v", c.name, n != nil, err)
+		}
+		if err == nil && c.opts.Trace != nil && n.trace == nil {
+			t.Errorf("%s: the node has no trace", c.name)
+		}
+		if c.opts.Trace != nil || err == nil {
+			continue
+		}
+		panicked := func() (r any) {
+			defer func() { r = recover() }()
+			NewNode[string](c.cfg, c.host, nil, nil)
+			return nil
+		}()
+		if panicked != got[0].Error() {
+			t.Errorf("%s: NewNode panicked with %#v, NewNodeWith's first fault is %q", c.name, panicked, got[0])
+		}
+	}
+}
+
+// countingRegistry counts the calls of its Type, and runs no type.
+type countingRegistry struct{ calls *int }
+
+func (r countingRegistry) Type(TypeID) (ObjectType, bool) {
+	*r.calls++
+	return nil, false
+}
+
+// TestNewNodeFaultReadsNoRegistry: for a config with a fault, NewNode panics and NewNodeWith returns
+// the fault before either asks the Registry which types it runs, as NewNode did before NewNodeWith;
+// for a config without one, the node asks it of each type.
+func TestNewNodeFaultReadsNoRegistry(t *testing.T) {
+	calls := 0
+	reg := countingRegistry{&calls}
+	bad := Config{StartDelay: -1}
+	func() {
+		defer func() {
+			if r := recover(); r != errNegativeDelay.Error() {
+				t.Errorf("NewNode panicked with %#v, want %q", r, errNegativeDelay)
+			}
+		}()
+		NewNode[string](bad, nil, nil, reg)
+	}()
+	if _, err := NewNodeWith[string](bad, nil, nil, reg, NodeOptions[string]{}); err == nil {
+		t.Error("NewNodeWith took a negative StartDelay")
+	}
+	if calls != 0 {
+		t.Errorf("a config with a fault: the Registry was asked %d times, want 0", calls)
+	}
+	NewNode[string](Config{}, nil, nil, reg)
+	if calls != 256 {
+		t.Errorf("a config without a fault: the Registry was asked %d times, want 256", calls)
+	}
+}
+
 // TestWriterConfigValidate: Validate reports a Pick outside its set, and NewWriter panics with it,
 // as its text; every Pick in the set, and the deprecated Rarest, it takes.
 func TestWriterConfigValidate(t *testing.T) {

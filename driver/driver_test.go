@@ -52,11 +52,26 @@ func (s memSender) Send(_ context.Context, msgs []wire.Message) error {
 
 // newNet runs n drivers, links them in memory along links, and records what their nodes report.
 func newNet(t *testing.T, n, chunks int, links [][2]int) ([]*driver.Driver[int], *seacasttest.Record) {
+	return newNetWith(t, n, chunks, links, nil)
+}
+
+// newNetWith is newNet, with opts, if set, making driver i through NewWith with opts(i).
+func newNetWith(t *testing.T, n, chunks int, links [][2]int,
+	opts func(i int) seacast.NodeOptions[int]) ([]*driver.Driver[int], *seacasttest.Record) {
 	rec := &seacasttest.Record{}
 	var ds []*driver.Driver[int]
 	for i := range n {
-		ds = append(ds, driver.New[int](driver.Config{Node: seacasttest.NodeConfig(),
-			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}, Events: rec.Events(i)}))
+		cfg := driver.Config{Node: seacasttest.NodeConfig(),
+			Registry: seacasttest.Registry{Payload: seacasttest.PayloadType{N: chunks}}, Events: rec.Events(i)}
+		if opts == nil {
+			ds = append(ds, driver.New[int](cfg))
+			continue
+		}
+		d, err := driver.NewWith(cfg, opts(i))
+		if err != nil {
+			t.Fatalf("driver %d: %v", i, err)
+		}
+		ds = append(ds, d)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup

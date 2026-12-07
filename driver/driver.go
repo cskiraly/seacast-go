@@ -177,6 +177,48 @@ type link[P cmp.Ordered] struct {
 // New makes a driver and its node. The node runs once Run is called. It panics on a Config.Writer
 // that seacast.NewWriter refuses, and then on a Config the node can't run, as seacast.NewNode does.
 func New[P cmp.Ordered](cfg Config) *Driver[P] {
+	d := newDriver[P](cfg)
+	d.newWriter()
+	d.node = seacast.NewNode[P](d.cfg.Node, d.nodeHost(), d.w, d.cfg.Registry)
+	return d
+}
+
+// NewWith makes a driver and its node as New does, the node with opts, or returns its faults,
+// joined (errors.Join): those of Config.Writer (seacast.WriterConfig.Validate), then those of cfg's
+// node and opts that seacast.NewNodeWith returns. They are every fault New would panic on, and a
+// trace hook given both ways. With a fault in Config.Writer, the node's faults are found without a
+// writer, and the Registry is not asked.
+func NewWith[P cmp.Ordered](cfg Config, opts seacast.NodeOptions[P]) (*Driver[P], error) {
+	d := newDriver[P](cfg)
+	werr := d.cfg.Writer.Validate()
+	reg := d.cfg.Registry
+	if werr == nil {
+		d.newWriter()
+	} else {
+		reg = nil // no node will run
+	}
+	n, err := seacast.NewNodeWith(d.cfg.Node, d.nodeHost(), d.w, reg, opts)
+	if errs := append(faults(werr), faults(err)...); len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	d.node = n
+	return d, nil
+}
+
+// faults is the faults err joins, err alone if it joins none, or none for nil.
+func faults(err error) []error {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		return j.Unwrap()
+	}
+	if err != nil {
+		return []error{err}
+	}
+	return nil
+}
+
+// newDriver makes a driver of cfg, with its zero fields at their defaults, with no writer or node
+// yet.
+func newDriver[P cmp.Ordered](cfg Config) *Driver[P] {
 	if cfg.QueueCap == 0 {
 		cfg.QueueCap = DefaultQueueCap
 	}
@@ -200,17 +242,25 @@ func New[P cmp.Ordered](cfg Config) *Driver[P] {
 		links: map[P]*link[P]{},
 		early: map[P][]seacast.Frame{},
 	}
-	room := cfg.Room
-	if room == nil {
-		room = seacast.NewByteRoom(cfg.RoomBytes, cfg.RoomTimeout, time.Now, d.signal)
-	}
-	d.w = seacast.NewWriter(room, time.Now, d.post, cfg.Writer)
-	var h seacast.Host = host[P]{d}
-	if cfg.Decode {
-		h = decodingHost[P]{host[P]{d}}
-	}
-	d.node = seacast.NewNode[P](cfg.Node, h, d.w, cfg.Registry)
 	return d
+}
+
+// newWriter makes d's writer, with its room. It panics on a Config.Writer seacast.NewWriter
+// refuses.
+func (d *Driver[P]) newWriter() {
+	room := d.cfg.Room
+	if room == nil {
+		room = seacast.NewByteRoom(d.cfg.RoomBytes, d.cfg.RoomTimeout, time.Now, d.signal)
+	}
+	d.w = seacast.NewWriter(room, time.Now, d.post, d.cfg.Writer)
+}
+
+// nodeHost is the node's host: the driver, with a decode worker with Config.Decode.
+func (d *Driver[P]) nodeHost() seacast.Host {
+	if d.cfg.Decode {
+		return decodingHost[P]{host[P]{d}}
+	}
+	return host[P]{d}
 }
 
 // NodeIDs has f give each peer's node id, from which the node computes a DERIVED peer's interest

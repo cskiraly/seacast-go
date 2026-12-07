@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"cmp"
+	"errors"
 	"iter"
 	"slices"
 	"time"
@@ -173,7 +174,7 @@ type Node[P cmp.Ordered] struct {
 	now time.Time
 	// hooks are a test's views into the node's work.
 	hooks nodeHooks[P]
-	// trace is Config.Trace, typed.
+	// trace is NodeOptions.Trace, or Config.Trace typed.
 	trace func(TraceEvent[P])
 }
 
@@ -299,28 +300,64 @@ const (
 // outside its type's set (AskOrder, RetryPeer, PushOrder, PushTieBreak); a Trace that is not a
 // func(TraceEvent[P]); a LoneType other than the payload with Relations or on a host mesh; and
 // TieHash on a host without NodeIDs. Config.Validate reports the faults of these that cfg shows by
-// itself, as an error.
+// itself, as an error, and NewNodeWith returns them all.
 func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Node[P] {
-	if err := cfg.coloursErr(); err != nil {
-		panic(err.Error())
-	}
-	if err := cfg.delayErr(); err != nil {
-		panic(err.Error())
-	}
-	if errs := cfg.strategyErrs(); len(errs) > 0 {
+	n, errs := newNode(cfg, host, w, reg, NodeOptions[P]{})
+	if len(errs) > 0 {
 		panic(errs[0].Error())
 	}
+	return n
+}
+
+// NodeOptions is what a node may be given beside its Config that names its peer type P. The zero
+// value gives nothing.
+type NodeOptions[P cmp.Ordered] struct {
+	// Trace, where set, is told of each ask the node makes, with its reason, and of each chunk a
+	// peer's frame carries, on the node's goroutine, as Config.Trace is; Config.Trace must then be
+	// nil. It must not block or call the node.
+	Trace func(TraceEvent[P])
+}
+
+// NewNodeWith makes a node as NewNode does, with opts, or returns its faults, joined (errors.Join):
+// every fault that NewNode would panic on, in NewNode's order, and a trace hook given both as
+// Config.Trace and as opts.Trace, whatever Config.Trace's type. That fault comes in the trace's
+// place, after the fault of a Config.Trace of the wrong type and before the LoneType and TieHash
+// faults. Unless the hook is given both ways, the first fault is the one NewNode names.
+func NewNodeWith[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry, opts NodeOptions[P]) (*Node[P], error) {
+	n, errs := newNode(cfg, host, w, reg, opts)
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	return n, nil
+}
+
+// newNode makes the node of NewNode and NewNodeWith, or returns nil and the faults it found, in
+// NewNode's order of checks, without asking reg anything.
+func newNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry, opts NodeOptions[P]) (*Node[P], []error) {
+	var errs []error
+	for _, err := range []error{cfg.coloursErr(), cfg.delayErr()} {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, cfg.strategyErrs()...)
 	n := &Node[P]{mine: Holdings{}, peers: peerHoldings[P]{}, pushed: pushes[P]{}, served: served[P]{},
 		origin: map[GroupID]*origin[P]{}, m: newMachine[struct{}](), rel: NewRelations[P](), w: w,
 		ends: map[P]End{}, endPeer: map[End]P{}, cfg: cfg, host: host, reg: reg, ids: map[string]idRec{},
 		chunks: map[GroupID]map[uint32]Chunk{}, rebuilt: map[GroupID]*Bits{}, draws: randDraws[P]{}, open: map[GroupID]bool{},
 		queued: make(map[askKey[P]]ItemID, 16), recs: make([]ItemReceipt, 0, 8), subs: map[P]map[Topic]Join{}}
+	n.trace = opts.Trace
 	if cfg.Trace != nil {
 		f, ok := cfg.Trace.(func(TraceEvent[P]))
 		if !ok {
-			panic("seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type")
+			errs = append(errs, errTraceType)
 		}
-		n.trace = f
+		if opts.Trace != nil {
+			errs = append(errs, errTraceTwice)
+		}
+		if ok && opts.Trace == nil {
+			n.trace = f
+		}
 	}
 	if s, ok := host.(SeenCache); ok {
 		n.seen = s
@@ -338,16 +375,19 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 	n.pullPolicy, _ = host.(RequestPolicy)
 	n.mesh, _ = host.(Mesh[P])
 	if err := cfg.loneTypeErr(n.mesh != nil); err != nil {
-		panic(err.Error())
+		errs = append(errs, err)
 	}
 	n.gossipTo, _ = host.(GossipTargets[P])
 	n.linkJoins, _ = host.(LinkJoins)
 	n.nodeIDs, _ = host.(NodeIDs[P])
 	if cfg.PushTieBreak == TieHash && n.nodeIDs == nil {
-		panic(errTieHash.Error())
+		errs = append(errs, errTieHash)
 	}
 	n.worker, _ = host.(DecodeWorker)
 	n.validator, _ = host.(Validator)
+	if len(errs) > 0 {
+		return nil, errs // the Registry is the caller's: it is not asked for a node that won't run
+	}
 	if reg != nil {
 		for t := range 256 {
 			if _, ok := reg.Type(TypeID(t)); ok {
@@ -355,7 +395,7 @@ func NewNode[P cmp.Ordered](cfg Config, host Host, w *Writer, reg Registry) *Nod
 			}
 		}
 	}
-	return n
+	return n, errs
 }
 
 // ConnDirection is which side opened a link's connection.

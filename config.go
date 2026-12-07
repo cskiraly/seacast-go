@@ -229,6 +229,8 @@ type Config struct {
 	// another): it is told of each ask the node makes, with its reason, and of each chunk a peer's
 	// frame carries, on the node's goroutine. It must not block or call the node. It changes nothing
 	// the node does, and the node allocates nothing for it.
+	//
+	// Deprecated: give the hook as NodeOptions.Trace to NewNodeWith, whose type the compiler checks.
 	Trace any
 	// HoldTTL is the node's holding's lifetime in heartbeats, renewed by each copy of the group the
 	// node sees; at its end the group expires. PushTTL is a push record's lifetime in heartbeats,
@@ -247,13 +249,19 @@ type Config struct {
 	DeferWindow time.Duration
 }
 
-// The faults of a Config that NewNode refuses. Their texts are NewNode's panic values.
+// The faults of a Config that NewNode refuses, and NewNodeWith returns. Their texts are NewNode's
+// panic values.
 var (
 	errColours       = errors.New("seacast: Config.RelationParams.M is above 1 with Relations; the node's relation pools run one colour")
 	errNegativeDelay = errors.New("seacast: Config.PushPhase or Config.StartDelay is negative")
+	errTraceType     = errors.New("seacast: Config.Trace is not a func(TraceEvent[P]) for the node's peer type")
 	errLoneType      = errors.New("seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either")
 	errTieHash       = errors.New("seacast: Config.PushTieBreak is TieHash on a host without NodeIDs")
 )
+
+// errTraceTwice is a trace hook given both ways, which NewNodeWith refuses: NewNode takes no
+// NodeOptions.
+var errTraceTwice = errors.New("seacast: Config.Trace and NodeOptions.Trace are both set")
 
 // errTrace is a Trace that is no func(TraceEvent[P]) for any peer type: Validate's, since NewNode
 // names the node's peer type. A peer type is one NewNode takes, an ordered type (cmp.Ordered).
@@ -265,7 +273,8 @@ var errTrace = errors.New("seacast: Config.Trace is not a func(TraceEvent[P]) fo
 // peer type P; and with Relations, a LoneType other than the payload. It can't see the faults that
 // need the host or the node's peer type, on which NewNode panics too: a Trace for another peer type
 // than the node's, a LoneType on a host mesh, and TieHash on a host without NodeIDs. A nil error
-// doesn't promise that NewNode takes c for every host and peer type.
+// doesn't promise that NewNode takes c for every host and peer type; NewNodeWith returns every
+// fault, these among them.
 func (c Config) Validate() error {
 	errs := append([]error{c.coloursErr(), c.delayErr()}, c.strategyErrs()...)
 	return errors.Join(append(errs, c.traceErr(), c.loneTypeErr(false))...)

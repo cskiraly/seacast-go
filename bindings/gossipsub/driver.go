@@ -86,6 +86,10 @@ type Config struct {
 	// relays or rebuilt go to the mesh either way. The application sets it where the node's
 	// configured uplink is at least STRIPE_UPLINK.
 	Stripe bool
+	// Trace, when set, is the node's trace (seacast.NodeOptions.Trace): told of each ask the node
+	// makes and each chunk a peer's message carries, on the router's loop. It must not block or call
+	// the driver. Node.Trace must then be nil.
+	Trace func(seacast.TraceEvent[peer.ID])
 }
 
 // The driver's limits.
@@ -242,8 +246,47 @@ var (
 	_ seacast.Validator  = host{}
 )
 
-// New makes a driver and its node. The node runs once the driver is given to a router.
+// New makes a driver and its node. The node runs once the driver is given to a router. It panics on
+// a Config the node can't run, or whose Writer seacast.NewWriter refuses, with the text of the first
+// fault Validate returns, as seacast.NewNode does.
 func New(cfg Config) *Driver {
+	d, err := newDriver(cfg)
+	if err != nil {
+		panic(firstFault(err))
+	}
+	return d
+}
+
+// Validate returns every fault of c that New panics on, joined (errors.Join): Writer's
+// (seacast.WriterConfig.Validate), then those the node finds in its settings, with the binding's own
+// applied, and on this binding's host (seacast.NewNodeWith), the trace given both as Trace and as
+// Node.Trace among them. New takes a Config whose Validate returns nil.
+func (c Config) Validate() error {
+	_, err := newDriver(c)
+	return err
+}
+
+// firstFault is the text of err's first fault, err being joined (errors.Join) or a single one.
+func firstFault(err error) string {
+	if j, ok := err.(interface{ Unwrap() []error }); ok && len(j.Unwrap()) > 0 {
+		return j.Unwrap()[0].Error()
+	}
+	return err.Error()
+}
+
+// faults is the faults err joins, err alone if it joins none, or none for nil.
+func faults(err error) []error {
+	if j, ok := err.(interface{ Unwrap() []error }); ok {
+		return j.Unwrap()
+	}
+	if err != nil {
+		return []error{err}
+	}
+	return nil
+}
+
+// newDriver makes New's driver, or returns the faults of cfg.
+func newDriver(cfg Config) (*Driver, error) {
 	if cfg.QueueCap == 0 {
 		cfg.QueueCap = driver.DefaultQueueCap
 	}
@@ -279,15 +322,26 @@ func New(cfg Config) *Driver {
 		d.vadmit = make(chan struct{}, cfg.Validators+max(cfg.ValidateQueue, 0))
 	}
 	// Every call into the writer runs on the loop and is followed by after, which arms the timer:
-	// the room's deadline needs no signal of its own.
-	room := seacast.NewByteRoom(cfg.RoomBytes, cfg.RoomTimeout, time.Now, func() {})
-	d.w = seacast.NewWriter(room, time.Now, d.post, cfg.Writer)
+	// the room's deadline needs no signal of its own. With a fault in cfg.Writer, the node's faults
+	// are found without a writer, and the Registry is not asked: no node will run.
+	werr := cfg.Writer.Validate()
+	reg := cfg.Registry
+	if werr == nil {
+		room := seacast.NewByteRoom(cfg.RoomBytes, cfg.RoomTimeout, time.Now, func() {})
+		d.w = seacast.NewWriter(room, time.Now, d.post, cfg.Writer)
+	} else {
+		reg = nil
+	}
 	var nh seacast.Host = host{d}
 	if cfg.Decode {
 		nh = decodingHost{host{d}}
 	}
-	d.node = seacast.NewNode[peer.ID](cfg.Node, nh, d.w, cfg.Registry)
-	return d
+	n, err := seacast.NewNodeWith(cfg.Node, nh, d.w, reg, seacast.NodeOptions[peer.ID]{Trace: cfg.Trace})
+	if errs := append(faults(werr), faults(err)...); len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	d.node = n
+	return d, nil
 }
 
 // decodingHost is the node's host with a decode worker (Config.Decode).

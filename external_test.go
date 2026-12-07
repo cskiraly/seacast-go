@@ -1,6 +1,7 @@
 package seacast_test
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -137,5 +138,37 @@ func TestRefusedPublishLeavesNoSlot(t *testing.T) {
 	advance(13)
 	if s, ok := expired[g]; !ok || s != 13 {
 		t.Fatalf("the group expired at slot %d (%v), want 13, once the window passed slot 11", s, ok)
+	}
+}
+
+// TestTypedTrace: a trace hook given to NewNodeWith (NodeOptions.Trace), typed by the node's peer
+// type, is told of each chunk of node 0's publication that reaches node 1, from node 0, in the
+// order they come.
+func TestTypedTrace(t *testing.T) {
+	var rec seacasttest.Record
+	var arrivals []string
+	g := payload(1)[0].Group
+	m := newMemNetWith(t, 2, seacasttest.NodeConfig(), rec.Events, func(i int) seacast.NodeOptions[int] {
+		if i != 1 {
+			return seacast.NodeOptions[int]{}
+		}
+		return seacast.NodeOptions[int]{Trace: func(e seacast.TraceEvent[int]) {
+			if e.Kind == seacast.TraceArrival && e.Group == g {
+				arrivals = append(arrivals, fmt.Sprintf("chunk %d from node %d", e.Index, e.Peer))
+			}
+		}}
+	})
+	m.link(0, 1)
+	m.run(time.Second, func() bool { return false }) // the relations settle
+	if res := m.nodes[0].n.Publish(m.now, seacast.PublishInput{Shards: payload(1)}); res.Outcome != seacast.PublishDone {
+		t.Fatalf("the publish: %+v", res)
+	}
+	if !m.run(5*time.Second, func() bool { return rec.Completed(1, g) > 0 }) {
+		t.Fatal("node 1 did not complete the group")
+	}
+	m.run(2*time.Second, func() bool { return false })
+	want := []string{"chunk 0 from node 0", "chunk 1 from node 0", "chunk 2 from node 0", "chunk 3 from node 0"}
+	if !slices.Equal(arrivals, want) {
+		t.Errorf("node 1's trace: %q, want %q", arrivals, want)
 	}
 }

@@ -148,6 +148,19 @@ type Config struct {
 	// Ethereum node's discv5 id, from its application. Nil: DefaultNodeID. The node's own id,
 	// Driver.Node.NodeID, is NodeID of the host's peer id where it is zero.
 	NodeID func(peer.ID) seacast.NodeID
+	// Trace, when set, is the node's trace (seacast.NodeOptions.Trace): told of each ask the node
+	// makes and each chunk a peer's message carries, on the node's goroutine. It must not block or
+	// call the binding. Driver.Node.Trace must then be nil.
+	Trace func(seacast.TraceEvent[peer.ID])
+}
+
+// Validate returns the faults of c that New returns: ErrSplit or ErrTypes for the first of the
+// binding's own, else every fault of Driver.Writer (seacast.WriterConfig.Validate) and then every
+// fault the node finds in the node's settings and the trace, joined (seacast.NewNodeWith), the trace
+// given both as Trace and as Driver.Node.Trace among them.
+func (c Config) Validate() error {
+	_, err := New(nil, nil, c)
+	return err
 }
 
 // DefaultNodeID is a peer's node id where the application gives none: SHA-256 of its peer id's
@@ -251,7 +264,8 @@ func cellProjects(r seacast.Registry, t seacast.TypeID) bool {
 }
 
 // New makes a binding of w, the Waggle on h. The node runs once Run is called. It gives ErrTypes
-// for a Config whose Types, Attached and driver Registry disagree.
+// for a Config whose Types, Attached and driver Registry disagree, and the faults of Driver.Writer
+// (seacast.WriterConfig.Validate) and of the node's settings that seacast.NewNodeWith returns.
 func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Split > SplitUrgent {
 		return nil, fmt.Errorf("%w: unknown value %d", ErrSplit, cfg.Split)
@@ -364,7 +378,10 @@ func New(h host.Host, w *gw.Waggle, cfg Config) (*Binding, error) {
 	if cfg.Driver.Node.NodeID == (seacast.NodeID{}) && h != nil {
 		cfg.Driver.Node.NodeID = cfg.NodeID(h.ID())
 	}
-	d := driver.New[peer.ID](cfg.Driver)
+	d, err := driver.NewWith(cfg.Driver, seacast.NodeOptions[peer.ID]{Trace: cfg.Trace})
+	if err != nil {
+		return nil, err
+	}
 	if cfg.Written != nil {
 		d.OnWritten(cfg.Written)
 	}

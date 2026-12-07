@@ -88,6 +88,12 @@ func (memHost) ChunkID(c seacast.Chunk) string {
 // newMemNet makes n nodes of cfg with no link, whose payload type has memChunks chunks a group.
 // events, if set, gives node i's host its events. Node i draws from a generator seeded with i.
 func newMemNet(t *testing.T, n int, cfg seacast.Config, events func(i int) func(seacast.NodeEvent)) *memNet {
+	return newMemNetWith(t, n, cfg, events, nil)
+}
+
+// newMemNetWith is newMemNet, with opts, if set, making node i through NewNodeWith with opts(i).
+func newMemNetWith(t *testing.T, n int, cfg seacast.Config, events func(i int) func(seacast.NodeEvent),
+	opts func(i int) seacast.NodeOptions[int]) *memNet {
 	m := &memNet{t: t, now: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)}
 	clock := func() time.Time { return m.now }
 	reg := seacasttest.Registry{Payload: seacasttest.PayloadType{N: memChunks}}
@@ -100,7 +106,14 @@ func newMemNet(t *testing.T, n int, cfg seacast.Config, events func(i int) func(
 		if events != nil {
 			h.events = events(i)
 		}
-		mn.n = seacast.NewNode[int](cfg, h, mn.w, reg)
+		if opts == nil {
+			mn.n = seacast.NewNode[int](cfg, h, mn.w, reg)
+		} else {
+			var err error
+			if mn.n, err = seacast.NewNodeWith(cfg, h, mn.w, reg, opts(i)); err != nil {
+				t.Fatalf("node %d: %v", i, err)
+			}
+		}
 		m.nodes = append(m.nodes, mn)
 	}
 	return m
