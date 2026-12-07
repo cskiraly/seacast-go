@@ -169,6 +169,68 @@ type writerEnd struct {
 	droppedAsks map[ItemID]struct{}
 	// queuedAt is when each chunk item in the queue entered it, with WriterConfig.Popped only.
 	queuedAt map[ItemID]time.Time
+	// asked is the groups of which the queue may hold a node's ask that stop-pull drops
+	// (stopAskGroup). It holds every such group and may hold more: pushFragment adds the group of each
+	// such ask it stores, the drop of a group's asks takes the group out once it has taken them, the
+	// expiry takes out a group the queue holds none of, and a queue attached starts it over from
+	// what that queue holds. The drops pass by a queue whose asked lacks the group.
+	asked map[GroupID]struct{}
+}
+
+// stopAskGroup is the group of it when it is a node's ask that stop-pull drops (seacast.md §4.6):
+// not the host's stock ask, nor a probe's.
+func stopAskGroup(it EntryItem) (GroupID, bool) {
+	if a := it.Ask; a != nil && !a.Ask.Stock && !a.Ask.Flags.Probe {
+		return a.Ask.Cell.Group, true
+	}
+	return "", false
+}
+
+// noteAsked adds to we.asked the groups of e's asks that stop-pull drops. Under we's lock.
+func noteAsked(we *writerEnd, e Entry) {
+	for _, it := range e.Items {
+		if g, ok := stopAskGroup(it); ok {
+			if we.asked == nil {
+				we.asked = map[GroupID]struct{}{}
+			}
+			we.asked[g] = struct{}{}
+		}
+	}
+}
+
+// startAsked starts we.asked over from what we.q holds: a queue attached may come with entries.
+// Under we's lock.
+func startAsked(we *writerEnd) {
+	clear(we.asked)
+	if we.q == nil {
+		return
+	}
+	we.q.Lock()
+	defer we.q.Unlock()
+	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
+		for k := range we.q.Len(lane) {
+			noteAsked(we, we.q.At(lane, k))
+		}
+	}
+}
+
+// holdsStopAsk says whether q holds a node's ask of g that stop-pull drops. Under the end's lock.
+func holdsStopAsk(q Queue, g GroupID) bool {
+	if q == nil {
+		return false
+	}
+	q.Lock()
+	defer q.Unlock()
+	for _, lane := range [2]Lane{LaneUrgent, LaneNormal} {
+		for k := range q.Len(lane) {
+			for _, it := range q.At(lane, k).Items {
+				if ag, ok := stopAskGroup(it); ok && ag == g {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ErrStaleQueue is Dispatch's answer for a queue no longer attached.
@@ -221,7 +283,7 @@ func (w *Writer) open(end End) {
 	if w.ends[end] == nil {
 		w.ends[end] = &writerEnd{end: end, owed: make(groupSet, 4), pushed: make(groupSet, 4),
 			sentTo: groupSet{}, offeredTo: make(groupSet, 4), joined: map[TypeID]bool{},
-			wake: make(chan struct{}, 1), urgent: make(chan struct{}, 1)}
+			wake: make(chan struct{}, 1), urgent: make(chan struct{}, 1), asked: make(map[GroupID]struct{}, 4)}
 		w.peerHas[end] = make(groupSet, 4)
 	}
 }
@@ -239,6 +301,7 @@ func (w *Writer) attach(end End, q Queue) QueueRef {
 	old, oldQ := we.ref, we.q
 	we.ref, we.q = ref, q
 	reports := w.retire(we, old, oldQ)
+	startAsked(we) // after the retire, which empties the queue replaced, if q is that queue again
 	held := we.grant
 	we.grant = nil
 	we.mu.Unlock()
@@ -271,6 +334,7 @@ func (w *Writer) detach(ref QueueRef) {
 	if cur {
 		reports = w.retire(we, ref, we.q)
 		we.q = nil
+		clear(we.asked)
 		held, we.grant = we.grant, nil
 	}
 	we.mu.Unlock()
@@ -342,6 +406,7 @@ func (w *Writer) close(end End) {
 	we.mu.Lock()
 	ref, had := we.ref, we.q != nil
 	we.q = nil
+	clear(we.asked)
 	held := we.grant
 	we.grant = nil
 	we.mu.Unlock()
@@ -450,6 +515,7 @@ func (w *Writer) forgetGroup(g GroupID) {
 		we.mu.Lock()
 		delete(we.sentTo, g)
 		delete(we.offeredTo, g)
+		pruneAsked(we, g)
 		ref, attached := we.ref, we.q != nil
 		we.mu.Unlock()
 		if forgetting && attached {
@@ -578,11 +644,26 @@ func (w *Writer) noteExpired(g GroupID) {
 	delete(w.mine, g)
 }
 
-// forgetExpired drops g's expiry, which the window has passed: the node keeps g out.
+// forgetExpired drops g's expiry, which the window has passed: the node keeps g out. A queue's
+// asked loses g once the queue holds no ask of g, which an ask queued at the expiry kept there.
 func (w *Writer) forgetExpired(g GroupID) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	delete(w.expired, g)
+	w.mu.Unlock()
+	for _, we := range w.endList() {
+		we.mu.Lock()
+		pruneAsked(we, g)
+		we.mu.Unlock()
+	}
+}
+
+// pruneAsked takes g out of we.asked when the queue holds no ask of g that stop-pull drops: g
+// expired, so no drop of its asks will take it out. One the queue still holds (the writer drops it
+// unwritten at its pop) keeps g there. Under we's lock.
+func pruneAsked(we *writerEnd, g GroupID) {
+	if _, ok := we.asked[g]; ok && !holdsStopAsk(we.q, g) {
+		delete(we.asked, g)
+	}
 }
 
 func (w *Writer) live(g GroupID) bool {
@@ -942,6 +1023,7 @@ func (w *Writer) pushFragment(we *writerEnd, frag Entry, pos []int, rec []ItemRe
 	}
 	if res.Stored {
 		w.stampQueued(we, frag)
+		noteAsked(we, frag)
 	}
 	if res.Stored && frag.Lane == LaneUrgent {
 		we.signalUrgent() // a room's wait ends for it (Dispatch)
@@ -1632,20 +1714,40 @@ func dropAsks(ends []*writerEnd, drop func(AskItem) bool) []endAsk {
 	return out
 }
 
+// dropStopAsks takes the node's asks of g that stop-pull drops (stopAskGroup), and that drop names
+// besides, out of the queues of ends, unwritten, and returns them. A queue whose asked lacks g holds
+// none and is passed by. With whole, drop names every one of them, and g leaves the asked of each
+// queue it took them from.
+func dropStopAsks(ends []*writerEnd, g GroupID, drop func(AskItem) bool, whole bool) []endAsk {
+	var out []endAsk
+	for _, we := range ends {
+		we.mu.Lock()
+		if _, ok := we.asked[g]; ok {
+			takeQueued(we, func(it EntryItem) bool {
+				ag, ok := stopAskGroup(it)
+				return ok && ag == g && drop(*it.Ask)
+			}, func(it EntryItem) { out = append(out, endAsk{we.end, *it.Ask}) })
+			if whole {
+				delete(we.asked, g)
+			}
+		}
+		we.mu.Unlock()
+	}
+	return out
+}
+
 // dropQueuedAsks is stop_pull at the writers: the node's asks of g leave every queue unwritten, a
 // probe's excepted (gated, seacast.md §4.6, which exempts the probe's asks). It returns the asks
 // taken.
 func (w *Writer) dropQueuedAsks(g GroupID) []endAsk {
-	return dropAsks(w.endList(), func(a AskItem) bool { return a.Ask.Cell.Group == g && !a.Ask.Flags.Probe })
+	return dropStopAsks(w.endList(), g, func(AskItem) bool { return true }, true)
 }
 
 // dropCellAsks takes the node's asks of chunk i of g out of every queue, unwritten, a probe's
 // excepted: the cell passed stop-pull while our probe of it waited, and is pulled from nobody once
 // the probe is settled (gated, seacast.md §4.6). It returns the asks taken.
 func (w *Writer) dropCellAsks(g GroupID, i uint32) []endAsk {
-	return dropAsks(w.endList(), func(a AskItem) bool {
-		return a.Ask.Cell.Group == g && a.Ask.Cell.Index == i && !a.Ask.Flags.Probe
-	})
+	return dropStopAsks(w.endList(), g, func(a AskItem) bool { return a.Ask.Cell.Index == i }, false)
 }
 
 // dropTiedAsks takes the node's asks of chunk i of g out of end's queue, unwritten, a probe's too: the
