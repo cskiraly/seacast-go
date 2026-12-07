@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -38,11 +39,83 @@ type Writer struct {
 	// newly is the node side's scratch for the indices a holding newly names: only the node's
 	// goroutine calls notePeerHas.
 	newly []uint32
-	// pickAt and pickHeld are pick's scratch, under mu: each candidate group's place, and the peers'
-	// bitmaps of it.
-	pickAt   map[GroupID]int
-	pickHeld [][]Bits
-	hooks    writerHooks
+	// holders is, for each group and index, how many peers' records in peerHas hold the index: what
+	// pick counts, kept with peerHas by every change to it (holderCount's methods), under mu.
+	holders map[GroupID]holderCount
+	hooks   writerHooks
+}
+
+// holderCount is one group's holders by index, and their sum, which says when the group's entry can
+// go.
+type holderCount struct {
+	n     []int32
+	total int
+}
+
+// grow makes room for indices below n.
+func (hc *holderCount) grow(n int) {
+	if n > len(hc.n) {
+		hc.n = append(hc.n, make([]int32, n-len(hc.n))...)
+	}
+}
+
+// addHolders counts the indices that enc newly sets in a peer's bitmap had: enc's set indices that
+// had are not. Under w.mu, before the bitmap takes enc.
+func (w *Writer) addHolders(g GroupID, had Bits, enc []byte) {
+	top := -1 // the highest index enc newly sets
+	for i := len(enc) - 1; i >= 0 && top < 0; i-- {
+		x := enc[i]
+		if i < len(had) {
+			x &^= had[i]
+		}
+		if x != 0 {
+			top = i*8 + 7 - bits.LeadingZeros8(x)
+		}
+	}
+	if top < 0 {
+		return
+	}
+	hc := w.holders[g]
+	hc.grow(top + 1)
+	for i, x := range enc {
+		if i < len(had) {
+			x &^= had[i]
+		}
+		for x != 0 {
+			hc.n[i*8+bits.TrailingZeros8(x)]++
+			hc.total++
+			x &= x - 1
+		}
+	}
+	w.holders[g] = hc
+}
+
+// dropHolders uncounts every index a peer's bitmap of g holds, as the bitmap goes. Under w.mu.
+func (w *Writer) dropHolders(g GroupID, had Bits) {
+	hc, ok := w.holders[g]
+	if !ok {
+		return
+	}
+	for i, x := range had {
+		for x != 0 {
+			hc.n[i*8+bits.TrailingZeros8(x)]--
+			hc.total--
+			x &= x - 1
+		}
+	}
+	if hc.total == 0 {
+		delete(w.holders, g)
+	} else {
+		w.holders[g] = hc
+	}
+}
+
+// holdersOf is how many peers' records hold index i of g. Under w.mu.
+func (w *Writer) holdersOf(g GroupID, i uint32) int {
+	if hc := w.holders[g]; uint64(i) < uint64(len(hc.n)) {
+		return int(hc.n[i])
+	}
+	return 0
 }
 
 // writerHooks are the tests' view of what the writer discards with no queue to put it on.
@@ -119,7 +192,7 @@ func NewWriter(room Room, now func() time.Time, post func(End, Report), cfg Writ
 	}
 	w := &Writer{room: room, now: now, post: post, cfg: cfg, ends: map[End]*writerEnd{},
 		peerHas: map[End]groupSet{}, mine: make(groupSet, 8), expired: map[GroupID]bool{},
-		newly: make([]uint32, 0, 64)}
+		holders: map[GroupID]holderCount{}, newly: make([]uint32, 0, 64)}
 	if t, ok := room.(TimedRoom); ok {
 		w.timed = t
 	}
@@ -398,6 +471,9 @@ func (w *Writer) close(end End) {
 	w.mu.Lock()
 	we := w.ends[end]
 	delete(w.ends, end)
+	for g, b := range w.peerHas[end] {
+		w.dropHolders(g, b)
+	}
 	delete(w.peerHas, end)
 	w.mu.Unlock()
 	if we == nil {
@@ -449,6 +525,7 @@ func (w *Writer) notePeerHas(end End, g GroupID, bits Bits) {
 		w.mu.Unlock()
 		return
 	}
+	w.addHolders(g, m[g], bits.Bytes())
 	m.union(g, bits.Bytes())
 	idx := bits.AppendIndices(w.newly[:0])
 	w.newly = idx[:0]
@@ -475,8 +552,21 @@ func (w *Writer) notePeerClaims(end End, g GroupID, n int) {
 	if m == nil {
 		return
 	}
+	n = min(n, MaxHaveBytes*8) // Set ignores an index past the bound
+	if n <= 0 {
+		return
+	}
+	hc := w.holders[g]
+	hc.grow(n)
 	for i := range n {
-		m.set(g, uint32(i))
+		if !m.has(g, uint32(i)) {
+			hc.n[i]++
+			hc.total++
+			m.set(g, uint32(i))
+		}
+	}
+	if hc.total > 0 {
+		w.holders[g] = hc
 	}
 }
 
@@ -485,6 +575,7 @@ func (w *Writer) notePeerClaims(end End, g GroupID, n int) {
 func (w *Writer) forgetPeerHas(end End, g GroupID) {
 	w.mu.Lock()
 	if m := w.peerHas[end]; m != nil {
+		w.dropHolders(g, m[g])
 		delete(m, g)
 	}
 	we := w.ends[end]
@@ -509,6 +600,7 @@ func (w *Writer) forgetGroup(g GroupID) {
 	for _, m := range w.peerHas {
 		delete(m, g)
 	}
+	delete(w.holders, g)
 	w.mu.Unlock()
 	fr, forgetting := w.room.(ForgettingRoom)
 	for _, we := range w.endList() {
@@ -1957,57 +2049,22 @@ func (w *Writer) choose(q Queue) int {
 }
 
 // pick is PickOrder's choice among the entries ks: with PickRarest the rarest, the earliest on a
-// tie; with PickQueued the earliest. An
-// entry's holders are the peers whose bitmap of its group holds its index. The bitmaps of each group
-// are gathered once a call, from the peers that hold any of it, since the candidates mostly share a
-// few groups; and an entry no peer holds is the rarest, so the search ends there.
+// tie; with PickQueued the earliest. An entry's holders are the peers whose record holds its index,
+// which holders counts.
 func (w *Writer) pick(q Queue, ks []int) int {
 	if w.cfg.pickOrder() != PickRarest {
 		return ks[0]
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.pickAt == nil {
-		w.pickAt = map[GroupID]int{}
-	}
-	held := w.pickHeld[:0]
 	best, bestK := -1, ks[0]
 	for _, k := range ks {
 		e := q.At(LaneNormal, k)
 		c, _ := e.Items[e.chunkItem()].chunk()
-		j, ok := w.pickAt[c.Group]
-		if !ok {
-			j = len(held)
-			w.pickAt[c.Group] = j
-			var bs []Bits
-			if j < cap(held) {
-				bs = held[:j+1][j][:0] // an earlier call's array
-			}
-			for _, m := range w.peerHas {
-				if b := m[c.Group]; len(b) > 0 {
-					bs = append(bs, b)
-				}
-			}
-			held = append(held, bs)
-		}
-		h := 0
-		for _, b := range held[j] {
-			if b.Has(c.Index) {
-				h++
-			}
-		}
-		if best < 0 || h < best {
+		if h := w.holdersOf(c.Group, c.Index); best < 0 || h < best {
 			best, bestK = h, k
 		}
-		if best == 0 {
-			break
-		}
 	}
-	for j := range held {
-		clear(held[j]) // the peers' bitmaps are not kept past the call
-	}
-	w.pickHeld = held[:0]
-	clear(w.pickAt)
 	return bestK
 }
 
