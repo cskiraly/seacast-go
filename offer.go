@@ -268,3 +268,16 @@ func drawOrder[T any](xs []T, r interface{ Intn(k int) int }) {
 		xs[k], xs[j] = xs[j], xs[k]
 	}
 }
+
+// rarestFirst orders idx, indices of g, by how many peers offered each, fewest first, keeping the
+// order of ties: AskRarest's order (EIP-8529's Request rule). It sorts idx in place.
+func (n *Node[P]) rarestFirst(g GroupID, idx []uint32) {
+	if len(idx) < 2 {
+		return
+	}
+	count := make(map[uint32]int, len(idx))
+	for _, i := range idx {
+		count[i] = n.offers.Count(g, i)
+	}
+	slices.SortStableFunc(idx, func(a, b uint32) int { return cmp.Compare(count[a], count[b]) })
+}

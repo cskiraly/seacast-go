@@ -18,7 +18,8 @@ type GateEnv[P cmp.Ordered] interface {
 	// DropOutside is drop_outside(g) (seacast.md §4.5): the asks that came before the gate, tested
 	// now. The payload's gate has none (on_block_installed).
 	DropOutside(g GroupID)
-	// Ledger is ledger(g): the indices of g offered and not held, in index order.
+	// Ledger is ledger(g): the indices of g offered and not held, in index order (the node's, with
+	// AskRarest: those the fewest peers offered first, ties in index order).
 	Ledger(g GroupID) []uint32
 }
 

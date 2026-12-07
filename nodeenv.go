@@ -145,13 +145,12 @@ func (e nodeChunkEnv[P]) forwardEveryID() bool                 { return e.n.cfg.
 func (e nodeChunkEnv[P]) markRejectedIn(g GroupID, mid string) { e.n.markRejected(g, mid) }
 func (e nodeChunkEnv[P]) Duty(g GroupID) Duty                  { return e.n.dutyFor(g.Type()) }
 
-// CheckCompletion is the group machine's completion check, after which the asks the ask cap held
-// back of g are taken up, after g's retries waiting for an announcer free (OneAskPerPeer): a chunk
-// of g arrived, and there may be room for them.
+// CheckCompletion is the group machine's completion check, after which g's retries waiting for an
+// announcer free (OneAskPerPeer) and the asks held back of g are taken up (takeUp): a chunk of g
+// arrived, and there may be room for them.
 func (e nodeChunkEnv[P]) CheckCompletion(g GroupID) {
 	e.n.m.CheckCompletion(e.n.env(), g)
-	e.n.retryWaiting(g)
-	e.n.askCapRefill(g)
+	e.n.takeUp(g)
 }
 
 // ignored is level 1's ignore of p's copy c, under id mid: it is counted, and it is p's answer
@@ -416,7 +415,9 @@ func (e nodeGateEnv[P]) Resume(w Waiting[P]) {
 }
 func (e nodeGateEnv[P]) DropOutside(GroupID) {}
 func (e nodeGateEnv[P]) Ledger(g GroupID) []uint32 {
-	return e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
+	idx := e.n.offers.Ledger(g, e.n.links, func(i uint32) bool { return e.n.mine.Held(g, i) })
+	e.n.orderAsks(g, idx) // with AskRarest the fewest offered first, ties in index order
+	return idx
 }
 func (e nodeGateEnv[P]) RetryOffer(g GroupID, i uint32) {
 	RetryOffer(nodeRetryEnv[P]{n: e.n, why: AskWhyGate}, &e.n.asks, g, i, e.n.now, e.n.cfg.Window)

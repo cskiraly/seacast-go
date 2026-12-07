@@ -103,15 +103,16 @@ type Config struct {
 	AskCapH int
 	// OneAskPerPeer keeps at most one ask of a group open at each peer: an ask is open from when it
 	// is made until its chunk arrives from that peer or Window has run since. Every ask is subject
-	// to it but a claim's probe. On an offer the peer is asked for one index, the first drawn that may
-	// be asked; the others are held back on the ask cap's list. A retry goes to an announcer with no
-	// ask of the group open, and with none waits for one to come free. When a peer comes free for a
-	// group (its chunk arrived, or its ask's window ran, at the ask's retry), the group's waiting
-	// retries are asked, then its held-back indices while the ask cap has room; the heartbeat asks
-	// them too.
+	// to it but a claim's probe. On an offer the peer is asked for one index, the first drawn (with
+	// AskRarest, the first in its order) that may be asked; the others are held back on the ask
+	// cap's list. A retry goes to an announcer with no ask of the group open, and with none waits for
+	// one to come free. When a peer comes free for a group (its chunk arrived, or its ask's window
+	// ran, taken up at the ask's retry), the group's waiting retries are asked, then its held-back
+	// indices while the ask cap has room (with AskRarest, together, and with the retry); the
+	// heartbeat asks them too.
 	OneAskPerPeer bool
 	// AskOrder is the order of the indices of a group the node asks for together (AskOrder):
-	// AskAsListed, the zero value, is the only one.
+	// AskAsListed, the zero value, or AskRarest.
 	AskOrder AskOrder
 	// RetryPeer is the choice of the announcer an ask goes to in retry_offer, OneAskPerPeer's
 	// take-up and the last resort (RetryPeer): RetryUntried, the zero value, is the only one.

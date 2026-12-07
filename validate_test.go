@@ -20,7 +20,7 @@ func TestNewNodePanics(t *testing.T) {
 		lone    = "seacast: Config.LoneType is set with Relations or on a host mesh; it is for a node without either"
 		tie     = "seacast: Config.PushTieBreak is not TieDraws"
 		order   = "seacast: Config.PushOrder is not PushFewestHeld"
-		ask     = "seacast: Config.AskOrder is not AskAsListed"
+		ask     = "seacast: Config.AskOrder is not AskAsListed or AskRarest"
 		retry   = "seacast: Config.RetryPeer is not RetryUntried"
 	)
 	wrongTrace := func(TraceEvent[int]) {}

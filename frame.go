@@ -311,10 +311,11 @@ func (fr *IncomingFrame[P]) recordOffer(h Have) []uint32 {
 }
 
 // SelectOffers makes the frame's asks of its candidates: the stock messages the host chose to ask,
-// each charged against the IHAVE limits first, then the chunk candidates in the order drawn. Over
-// a limit a chunk is held back; otherwise the host's request policy and MayAsk decide its ask,
-// which is charged. It returns the asks made, which the reply carries (End); the slice is the
-// frame's, valid until End.
+// each charged against the IHAVE limits first, then the chunk candidates in the order drawn (with
+// AskRarest, a group's candidates in its places of that order, those the fewest peers offered
+// first, ties in the order drawn; drawnChunks is not changed). Over a limit a chunk is held back;
+// otherwise the host's request policy and MayAsk decide its ask, which is charged. It returns the
+// asks made, which the reply carries (End); the slice is the frame's, valid until End.
 func (fr *IncomingFrame[P]) SelectOffers(selectedStock, drawnChunks []OfferCandidate) []AskItem {
 	fr.check()
 	if !fr.live {
@@ -326,6 +327,8 @@ func (fr *IncomingFrame[P]) SelectOffers(selectedStock, drawnChunks []OfferCandi
 		fr.asks = append(fr.asks, AskItem{Item: n.item(), Ask: WireAsk{WireID: s.WireID, Stock: true},
 			Purpose: AskOnOffer})
 	}
+	drawnChunks = orderAsksWithin(n, drawnChunks, func(c OfferCandidate) chunkKey { return chunkKey{c.Cell.Group, c.Cell.Index} },
+		true)
 	for _, c := range drawnChunks {
 		fr.selectChunk(c)
 	}

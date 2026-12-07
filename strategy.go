@@ -23,6 +23,14 @@ const (
 	//   - a group's retries waiting for a free announcer in the order they waited, then its indices
 	//     held back in the order held.
 	AskAsListed AskOrder = iota
+	// AskRarest: of the indices of a group the node asks for together, in each list AskOrder
+	// names, those the fewest peers offered go first, and ties keep the order they had (EIP-8529's
+	// Request: "SHOULD first request the chunks that the fewest of its peers announced"). A
+	// group's waiting retries and held-back indices go as one list, with OneAskPerPeer also with
+	// the retry whose ask's window ran (rarest.go); without OneAskPerPeer that retry runs alone. A
+	// chunk's count is the peers whose offer of it the node keeps (Offers.Count). A list the node
+	// keeps stays in the order of its last sort, so later ties keep that order.
+	AskRarest
 )
 
 // RetryPeer is the choice of the announcer an ask goes to where the node picks it
@@ -107,7 +115,7 @@ const (
 
 // The faults of a strategy outside its type's set, which NewNode and NewWriter refuse.
 var (
-	errAskOrder     = errors.New("seacast: Config.AskOrder is not AskAsListed")
+	errAskOrder     = errors.New("seacast: Config.AskOrder is not AskAsListed or AskRarest")
 	errRetryPeer    = errors.New("seacast: Config.RetryPeer is not RetryUntried")
 	errPushOrder    = errors.New("seacast: Config.PushOrder is not PushFewestHeld")
 	errPushTieBreak = errors.New("seacast: Config.PushTieBreak is not TieDraws")
@@ -117,7 +125,7 @@ var (
 // strategyErrs is the faults of c's strategies, in Config's field order.
 func (c Config) strategyErrs() []error {
 	var errs []error
-	if c.AskOrder > AskAsListed {
+	if c.AskOrder > AskRarest {
 		errs = append(errs, errAskOrder)
 	}
 	if c.RetryPeer > RetryUntried {
