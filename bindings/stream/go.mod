@@ -3,7 +3,7 @@ module github.com/cskiraly/seacast-go/bindings/stream
 go 1.26.6
 
 require (
-	github.com/cskiraly/seacast-go v0.4.0
+	github.com/cskiraly/seacast-go v0.8.0
 	github.com/libp2p/go-libp2p v0.51.0
 	github.com/multiformats/go-multistream v0.6.1
 )

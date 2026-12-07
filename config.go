@@ -151,7 +151,10 @@ type Config struct {
 	// StartDelay is seacast-rs's start_delay (EIP-8529's REQUEST_DELAY): the node asks for no chunk
 	// of a group before StartDelay has run since it learned of the group (known_at: the first chunk
 	// of it the node stored, the host's Known, a chunk or an offer that met its gate shut, or the
-	// first offer of it that named an index the node wants and doesn't hold). An offer that comes
+	// first offer of it that named an index the node wants and doesn't hold). seacast-rs also stamps
+	// known_at when a DECLARED peer asks for an index of the group (on_want) and when the node
+	// declares a sample of it (sample, §4.10's first phase, not built here); seacast-go doesn't, so
+	// with DECLARED peers its delay can start later. An offer that comes
 	// earlier goes into the offer table and is not asked (StartDeferred), whether or not the group's
 	// pull stopped; nor is anything the retry would ask meanwhile (a gate's ledger, a dropped tie's
 	// chunk). When the delay has run, one timer per group asks what is offered of it and not held

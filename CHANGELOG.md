@@ -3,6 +3,125 @@
 This file says what each release of seacast-go changed. The bindings are modules of their own, tagged
 `bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release. The dates are the tags'.
 
+## v0.8.0 (2026-12-07)
+
+v0.8.0 adds the options a node needs to run as EIP-8529 (WOOF) describes, gives each choice that the protocol leaves
+to the node a typed option, checks a node's configuration before it runs, and makes the writer, the queue, the
+relations and the driver's hand-over cheaper. It unexports the rule types and functions that no importer names, and
+the driver's link calls take a context; the breaks are listed below.
+
+Each choice of chunks or peers that the protocol leaves to the node is now a field whose type names its strategies.
+The zero value of each type is what the node did before, so a configuration that doesn't set the field runs as
+before: `Config.AskOrder` (`AskAsListed`, `AskRarest`), `Config.RetryPeer` (`RetryUntried`), `Config.PushOrder`
+(`PushFewestHeld`), `Config.PushTieBreak` (`TieDraws`, `TieHash`) and `WriterConfig.Pick` (`PickQueued`,
+`PickRarest`). `NewNode` and `NewWriter` refuse a value outside its type's set. `WriterConfig.Rarest` is deprecated:
+set `Pick` to `PickRarest`, which `Rarest` still sets.
+
+The options for EIP-8529 are set as seacast-rs's `TypeParams::woof` preset sets them, and each is off by default:
+- `Config.LoneType`: on a node without relations and without a host mesh, the one type every link counts as joined
+  on, so that offers of it are asked for and every link is eligible for the heartbeat's gossip. Before, such a node
+  took every link as joined on the payload alone. `NewNode` refuses it with relations or on a host mesh.
+- `WriterConfig.SendOnce`: the writer sends a chunk to a peer at most once, pushed or served, an answer to the peer's
+  probe among them (EIP-8529's "MUST NOT send a peer a chunk it sent the peer before"; seacast-rs's `send_once`). A
+  later copy is dropped at its pop (the `SentOnce` counter, the `PopSentOnce` pop fate). A chunk the binding leaves
+  unwritten, or whose write fails, is not recorded. The record is per link, not per peer as EIP-8529 says, and goes
+  with the group's expiry: a new link to the peer starts with none.
+- `AskRarest`: the node asks first for the chunks of a group that the fewest of its peers offered (EIP-8529's request
+  rule), and ties keep their order. The order holds in every list of the group's asks: an offer's candidates after
+  their draw, the indices held back, the retries that waited for a free announcer, a gate's ledger, the host's
+  candidates in `SelectOffers` and the IHAVE limits' held-back asks. With `OneAskPerPeer` it decides which index a
+  free peer is asked for. `Offers.Count` is new: the number of peers whose offer of a chunk the node keeps.
+- `TieHash`: `choose_push` breaks ties between peers that hold the same, at the source and at a relay, by the first 8
+  bytes of SHA-256 of the chunk's group id, its index and the peer's node id, larger first (seacast-lite.md §5.3's
+  tiebreak), so that the order of tied peers may differ from chunk to chunk. A peer whose node id the host doesn't
+  know ranks 0, and `NewNode` panics on a host without node ids: the Waggle binding always has them, the gossipsub
+  binding's `New` panics, and the stream binding ranks every peer 0 unless the application calls `Driver().NodeIDs`
+  before `Run`.
+- `Config.PushPhase` (seacast-rs's `push_phase`, EIP-8529's `PUSH_PHASE`): once `PushPhase` has run since the node
+  stored its first chunk of a group, the node pushes none of the group's chunks it forwards or rebuilds, the host's
+  peers beyond the budget included: it offers a forwarded chunk instead (`PushPhaseOver`), and its holding names a
+  rebuilt one. The group's source is not bound.
+- `Config.StartDelay` (seacast-rs's `start_delay`, EIP-8529's `REQUEST_DELAY`): the node asks for no chunk of a
+  group until `StartDelay` has run since it learned of the group. Offers that come earlier wait in the offer table
+  (`StartDeferred`), and so does what the retry would ask. Then one timer per group (`TimerStart`) asks what is
+  offered and not held, within the ask cap, the rarest first with `AskRarest` (`StartEnded`, and `AskWhyStart` in
+  the trace). A claim's probe is not delayed. seacast-rs also starts the delay when a declared peer asks for an index
+  of the group or when the node declares a sample of it; seacast-go doesn't, so with declared peers its delay can
+  start later.
+
+v0.8.0 checks a configuration before a node runs it. `Config.Validate` reports the faults a configuration shows by
+itself, and `WriterConfig.Validate` a writer's. `NewNodeWith` makes the node `NewNode` makes, but returns every fault
+of the configuration, joined, where `NewNode` panics with the first. Its `NodeOptions[P]` carries the trace hook as a
+function the compiler checks (`NodeOptions.Trace`), so `Config.Trace`, an `any` checked at run time, is deprecated.
+`driver.NewWith` builds the driver's node through `NewNodeWith` and returns the writer's faults first; `driver.New`
+still panics. Each binding's `Config` gains a typed `Trace`, and a `Validate` that returns the faults its `New` finds
+against the binding's host.
+
+v0.8.0 changes what a node does in five places:
+- `Publish` checks its input before it registers the input's group. An empty input, one that is not one group's
+  chunks in index order, and one of an expired group register, store and send nothing. `PublishResult.Outcome` says
+  how a publish ended: `PublishDone`, `PublishNoPeer`, `PublishEmpty`, `PublishRefused` or `PublishExpired`.
+  `Refused` stays.
+- A chunk stored under a group it projects into registers that group for the live window, so that with a live window
+  and no `HoldTTL` a row the node met only through a column's cell no longer outlives its slot.
+- A projection into a group whose slot is ahead of the node's is skipped and counted (`FutureProjection`); the chunk
+  fills its other groups as before.
+- A gate's first asks are held under the ask cap (`AskCap`), as seacast-rs's `retry_offer` holds them. `AskCapHeld`
+  counts each hold, so an index held back again at a gate's replay counts again, as on the offer path.
+- A driver call whose context ends after its hand-over, but before the node's goroutine starts it, no longer runs,
+  and returns the context's error.
+
+v0.8.0 breaks the API in these places:
+- The rule types and functions that no importer names, the group machine and `EntryKind` are unexported: the types
+  `BeyondEnv`, `ChunkEnv`, `DropGroupEnv`, `GateEnv`, `GossipEnv`, `GossipHistory`, `GroupBits`, `HoldingEnv`,
+  `OfferEnv`, `Origin`, `PaceEnv`, `PaceJob`, `PaceQueue`, `PeerHoldings`, `PeerState`, `Pushes`, `RetryEnv`,
+  `Served`, `SourceEnv`, `SourceSend` and `WantEnv`; the functions `ChoosePush`, `ForwardCandidates`, `GuardFails`,
+  `Known`, `OwedOffer`, `PaceStale`, `Pick`, `Projected`, `RankPush`, `Rarest`, `RetryOffer` and `WantsFromMe`; the
+  group machine's `Machine`, `NewMachine`, `Env`, `Group` and `GroupState`, with `Collecting`, `Complete`, `Decoding`
+  and `Invalid`; and `EntryKind`, with `Candidate`, `Skip` and `Stop`. Two experimental types stay exported,
+  `PushChoice` and `Asks` (the package doc's "Experimental types").
+- `CellStore` is removed. Nothing implemented or named it.
+- `driver.Driver`'s `LinkUp`, `LinkDown` and `Receive` take a context first, as `Do` and `Publish` do. The context
+  bounds only the wait for the node's goroutine. This breaks their callers, method values of them, and interfaces
+  that list them.
+- `PublishResult` gains `Outcome`, and each binding's `Config` gains `Trace`, so unkeyed literals of them no longer
+  compile.
+- `Counters` is 99, not 94: five counters come after the others, `SentOnce`, `PushPhaseOver`, `StartDeferred`,
+  `StartEnded` and `FutureProjection`.
+- The gossipsub binding's `Mux.Add` refuses a driver that a mux runs or a router attached, with the new
+  `ErrDriverReused`; before, it took such a driver, and a router's loop could then panic. A router's `Attach` of a
+  driver that a mux runs, or of one attached before, panics. `Driver.Do` no longer runs its function when its
+  context ended before the router's loop took it.
+- The Waggle binding's `New` returns the node's configuration faults as an error, where it panicked, and refuses one
+  configuration that v0.7.1 accepted (below).
+
+v0.8.0 makes the node cheaper to run without changing what it decides. The byte room keeps its timers in a heap, so
+`Deadline` no longer scans them all. The node asks the relations whether a peer pushes, not for the lists of all who
+do, and the relations keep each list of pushers and pushees until they change. The writer gathers each group's
+bitmaps once in its pick and stops at an entry no peer holds; passes by the queues that hold no ask of the group at
+stop-pull; counts each index's holders as the records change; keeps a group's expiry out of the ends' locks; and
+learns whether a push of a chunk is still queued from an index of the queued pushes, where it scanned the queue. The
+queue counts the normal lane's replays as entries come and go, so that a full `Push` reads a count. The driver hands
+each call to the node's goroutine in a pooled call, with no new closure or channel.
+
+v0.8.0 also changes the package's layout, with no change to its API. `writer.go` and `node.go` are each split along
+their sections into seven files, which move whole declarations. The package's files are then renamed so that each
+name starts with the part of the node it holds (`node`, `writer`, `ask`, `on`, `chunk`, `group`, `push`, `heartbeat`,
+`relations`), and no name keeps an underscore; the package doc's "Files" section says what each prefix holds. The
+package has a runnable example and a test that runs two nodes through the exported API alone. The exported API's doc
+comments are complete, and those that misstated the code are corrected. The core's go line is 1.26.0, and CI checks
+the allocation baseline without the race detector.
+
+The Waggle binding sets `Config.LoneType` when `Config.Types` is one type other than the payload on a node without
+relations, so such a node now runs; v0.7.1's binding refused it. `New` returns `ErrTypes` for a lone type it can't
+run: with relations, without a `Registry`, a column or a row alone whose type projects, or a `Driver.Node.LoneType`
+that `Types` doesn't run alone. It also refuses a type other than the payload, the columns and the rows that is not
+attached, which v0.7.1 accepted: each of its chunks failed to encode and took the link down, with no fault reported.
+An attachment set to nil counts as none.
+
+Bindings: `bindings/stream/v0.3.0`, `bindings/waggle/v0.5.0` and `bindings/gossipsub/v0.4.0`, each requiring
+v0.8.0.
+
 ## v0.7.1 (2026-12-06)
 
 v0.7.1 changes no library code and no API; it removes three unused test helpers (`hexBytes`, `le32` and `header`).
