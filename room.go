@@ -2,6 +2,7 @@ package seacast
 
 import (
 	"cmp"
+	"container/heap"
 	"context"
 	"slices"
 	"sync"
@@ -84,21 +85,45 @@ type Flight struct {
 // deadlineChanged, when given, is called when the earliest deadline changes; it must not block.
 func NewByteRoom(bytes int, timeout time.Duration, now func() time.Time, deadlineChanged func()) TimedRoom {
 	return &byteRoom{w: NewWindow[uint64](bytes, timeout), now: now, changed: deadlineChanged,
-		keys: map[QueueRef]uint64{}, ends: map[uint64]*roomEnd{}, flights: map[windowKey[uint64]]Flight{}}
+		keys: map[QueueRef]uint64{}, ends: map[uint64]*roomEnd{}, flights: map[windowKey[uint64]]Flight{},
+		owner: map[windowKey[uint64]]roomTimer{}, ghosts: map[windowKey[uint64]][]roomTimer{}, compactAt: 64}
 }
 
+// The room's timers. A copy's timer is live while the copy is in flight; Deadline is the earliest live
+// timer's due time, and Tick runs the live ones due, earliest first and in the order armed on a tie.
+// The timers are a heap on (due, order armed). A dead timer leaves it when it comes to the top, and when
+// the entries beyond the live timers are most the heap is rebuilt without them, so each timer costs a
+// push, a pop and a share of a rebuild.
+//
+// The room behaves as the list it replaced (every timer in the order armed, the dead dropped at each
+// Tick, Deadline the first earliest live one), given that every time it is given comes from one clock,
+// all carrying a monotonic reading or none (time.Now in a process, or in a synctest bubble), so that
+// time.Compare orders them, its due times too (time.Add keeps a monotonic reading unless the timeout
+// nears a Duration's limit, about 292 years), and that its callbacks return.
+//
+// Which timer runs a copy's timeout is the first armed among the live timers naming it. A copy sent
+// again at the very time of an earlier copy of the same chunk to the same peer has the same due time,
+// and the earlier copy's timer, which the list kept until the next Tick, names it too: that timer runs
+// the timeout. owner holds the timer that runs each copy's timeout, and ghosts holds, for each copy that
+// ended by its peer's holding since the last Tick, the timer that would have run its timeout; a copy
+// sent again at the same time takes that timer back. Tick ends every ghost, as the list dropped every
+// dead timer at a Tick.
 type byteRoom struct {
-	mu      sync.Mutex
-	w       *Window[uint64]
-	now     func() time.Time
-	changed func()
-	keys    map[QueueRef]uint64
-	ends    map[uint64]*roomEnd
-	next    uint64
-	timers  []roomTimer                  // armed, in the order armed
-	flights map[windowKey[uint64]]Flight // each copy in flight, as it left
-	at      time.Time                    // the time the window's env reports while a call settles
-	current uint64                       // the end whose timer Tick is running
+	mu        sync.Mutex
+	w         *Window[uint64]
+	now       func() time.Time
+	changed   func()
+	keys      map[QueueRef]uint64
+	ends      map[uint64]*roomEnd
+	next      uint64
+	timers    roomTimers                        // armed: earliest due first, then the order armed
+	compactAt int                               // the entries beyond the live timers, above half the heap, that make it rebuild
+	armed     uint64                            // the timers armed so far: the next one's place in that order
+	owner     map[windowKey[uint64]]roomTimer   // each copy in flight: the timer that runs its timeout
+	ghosts    map[windowKey[uint64]][]roomTimer // copies released since the last Tick: their timers
+	flights   map[windowKey[uint64]]Flight      // each copy in flight, as it left
+	at        time.Time                         // the time the window's env reports while a call settles
+	current   uint64                            // the end whose timer Tick is running
 }
 
 type roomEnd struct {
@@ -108,7 +133,30 @@ type roomEnd struct {
 
 type roomTimer struct {
 	due time.Time
+	seq uint64 // its place in the order armed
 	t   WindowTimer[uint64]
+}
+
+func (t roomTimer) key() windowKey[uint64] { return windowKey[uint64]{t.t.Peer, t.t.Group, t.t.Index} }
+
+// roomTimers is container/heap's: the earliest due first, the first armed on a tie.
+type roomTimers []roomTimer
+
+func (h roomTimers) Len() int { return len(h) }
+func (h roomTimers) Less(i, j int) bool {
+	if c := h[i].due.Compare(h[j].due); c != 0 {
+		return c < 0
+	}
+	return h[i].seq < h[j].seq
+}
+func (h roomTimers) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *roomTimers) Push(x any)   { *h = append(*h, x.(roomTimer)) }
+func (h *roomTimers) Pop() any {
+	old := *h
+	t := old[len(old)-1]
+	old[len(old)-1] = roomTimer{}
+	*h = old[:len(old)-1]
+	return t
 }
 
 // byteGrant is the bytes a writer took.
@@ -204,8 +252,15 @@ func (r *byteRoom) Release(q QueueRef, g GroupID, indices []uint32, at time.Time
 	before, had := r.deadline()
 	r.at = at
 	for _, i := range indices {
+		key := windowKey[uint64]{k, g, i}
+		if _, ok := r.w.sent[key]; ok {
+			if t, ok := r.owner[key]; ok {
+				r.ghosts[key] = append(r.ghosts[key], t)
+			}
+			delete(r.owner, key)
+		}
 		r.w.Release(roomEnv{r}, k, g, i)
-		delete(r.flights, windowKey[uint64]{k, g, i})
+		delete(r.flights, key)
 	}
 	r.notify(before, had)
 }
@@ -233,6 +288,7 @@ func (r *byteRoom) Close(q QueueRef) {
 	for _, key := range out {
 		f := r.flights[key]
 		delete(r.flights, key)
+		delete(r.owner, key) // k is never used again, so no copy of this key is sent again
 		if en != nil && en.events.TimedOut != nil {
 			en.events.TimedOut(f, r.at)
 		}
@@ -249,21 +305,49 @@ func (r *byteRoom) Deadline() (time.Time, bool) {
 	return r.deadline()
 }
 
+// deadline drops the dead timers at the heap's top, or all of them once they are most; the one left at
+// the top is the earliest live. Each copy in flight has one owner and its timer in the heap, so the
+// heap's entries beyond the owners are dead timers or second copies of a timer taken back.
 func (r *byteRoom) deadline() (time.Time, bool) {
-	var at time.Time
-	ok := false
-	for _, t := range r.timers {
-		if r.live(t) && (!ok || t.due.Before(at)) {
-			at, ok = t.due, true
-		}
+	if extra := len(r.timers) - len(r.owner); extra > r.compactAt && extra > len(r.timers)/2 {
+		r.compact()
 	}
-	return at, ok
+	for len(r.timers) > 0 && !r.live(r.timers[0]) {
+		heap.Pop(&r.timers)
+	}
+	if len(r.timers) == 0 {
+		return time.Time{}, false
+	}
+	return r.timers[0].due, true
 }
 
-// live says whether t's copy is still in flight, sent at the time t names.
+// compact rebuilds the heap from its live timers, one entry each. A dead timer dropped is never needed
+// again, since a copy sent again takes a ghost's timer back by pushing it anew. That push leaves two
+// equal entries when the first was still in the heap; Tick may run both, and the second finds the copy
+// already timed out, as the list's second timer for it did.
+func (r *byteRoom) compact() {
+	kept := r.timers[:0]
+	seen := make(map[uint64]struct{}, len(r.owner))
+	for _, t := range r.timers {
+		if _, dup := seen[t.seq]; !dup && r.live(t) {
+			seen[t.seq] = struct{}{}
+			kept = append(kept, t)
+		}
+	}
+	clear(r.timers[len(kept):])
+	r.timers = kept
+	heap.Init(&r.timers)
+}
+
+// live says whether t's copy is still in flight, sent at the time t names, and t runs its timeout.
 func (r *byteRoom) live(t roomTimer) bool {
-	c, ok := r.w.sent[windowKey[uint64]{t.t.Peer, t.t.Group, t.t.Index}]
-	return ok && c.at.Equal(t.t.At)
+	key := t.key()
+	c, ok := r.w.sent[key]
+	if !ok || !c.at.Equal(t.t.At) {
+		return false
+	}
+	o, ok := r.owner[key]
+	return ok && o.seq == t.seq
 }
 
 // Tick runs the timeouts due by now, earliest first, in the order armed on a tie.
@@ -271,21 +355,28 @@ func (r *byteRoom) Tick(now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	before, had := r.deadline()
-	var due, rest []roomTimer
-	for _, t := range r.timers {
-		switch {
-		case !r.live(t):
-		case !t.due.After(now):
-			due = append(due, t)
-		default:
-			rest = append(rest, t)
-		}
+	if len(r.ghosts) > 0 {
+		r.ghosts = map[windowKey[uint64]][]roomTimer{}
 	}
-	r.timers = rest
-	slices.SortStableFunc(due, func(a, b roomTimer) int { return a.due.Compare(b.due) })
+	var due []roomTimer
+	for len(r.timers) > 0 {
+		t := r.timers[0]
+		if !r.live(t) {
+			heap.Pop(&r.timers)
+			continue
+		}
+		if t.due.After(now) {
+			break
+		}
+		due = append(due, t)
+		heap.Pop(&r.timers)
+	}
 	for _, t := range due {
 		r.at, r.current = t.due, t.t.Peer
 		r.w.Timer(roomEnv{r}, t.t)
+		if _, ok := r.w.sent[t.key()]; !ok {
+			delete(r.owner, t.key())
+		}
 	}
 	r.notify(before, had)
 }
@@ -304,8 +395,34 @@ func (r *byteRoom) notify(before time.Time, had bool) {
 type roomEnv struct{ r *byteRoom }
 
 func (e roomEnv) Now() time.Time { return e.r.at }
+
+// After arms t's timer, or takes back the timer of a copy of the same chunk to the same peer sent at the
+// same time and released since the last Tick: the first armed of those runs the timeout.
 func (e roomEnv) After(d time.Duration, t WindowTimer[uint64]) {
-	e.r.timers = append(e.r.timers, roomTimer{t.At.Add(d), t})
+	r := e.r
+	rt := roomTimer{t.At.Add(d), r.armed, t}
+	r.armed++
+	key := rt.key()
+	if gs := r.ghosts[key]; len(gs) > 0 {
+		kept := gs[:0]
+		found := false
+		for _, g := range gs {
+			if !g.t.At.Equal(t.At) {
+				kept = append(kept, g)
+				continue
+			}
+			if !found || g.seq < rt.seq {
+				rt, found = g, true
+			}
+		}
+		if len(kept) == 0 {
+			delete(r.ghosts, key)
+		} else {
+			r.ghosts[key] = kept
+		}
+	}
+	r.owner[key] = rt
+	heap.Push(&r.timers, rt)
 }
 func (e roomEnv) Writing(k uint64) bool { return e.r.ends[k] != nil && e.r.ends[k].writing }
 func (e roomEnv) Wake(k uint64) {
