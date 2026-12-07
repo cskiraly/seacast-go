@@ -3,6 +3,7 @@ package stream_test
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,6 +67,26 @@ func newNetWith(t *testing.T, n int, set func(i int, h host.Host, c *stream.Conf
 		wg.Go(func() { b.Run(ctx) })
 	}
 	return nt
+}
+
+// deadline is when a test that waits for an event gives up: the test's own deadline less 5 s to
+// report, or a minute from now without one. Under load an event comes late, but it comes.
+func deadline(t *testing.T) time.Time {
+	if d, ok := t.Deadline(); ok {
+		return d.Add(-5 * time.Second)
+	}
+	return time.Now().Add(time.Minute)
+}
+
+// waitFor polls cond until it holds, and fails the test at deadline: it waits for an event, not for
+// a time.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := deadline(t); !cond(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatalf("%s did not come before the test's deadline", what)
+		}
+	}
 }
 
 // connect has host a dial host b.
@@ -239,29 +260,65 @@ func TestBindingOneWayReset(t *testing.T) {
 // TestDoCallsPeers has a Do call Peers while the binding brings a link up: the node's goroutine is
 // busy in the Do, which polls Peers until the link shows, so the link's LinkUp waits for the Do. The
 // Do sees the link and returns. A binding that holds what Peers takes across LinkUp hangs here, and
-// the test fails on its timeout.
+// the test fails at its deadline.
+//
+// The peer is a bare host that takes the binding's stream and writes nothing. A binding there would
+// link too and write its JOIN, which node 0's reader hands the node under lmu. Node 0's connect
+// takes lmu before the link shows, so the link would wait for the Do, and the Do for the link: lmu
+// waits for the node by design, and only what Peers takes must not.
+//
+// The Do calls Peers on a goroutine of its own and gives up at the deadline: a binding that hangs
+// here fails the test by name, and its Do returns, which frees the link and the test's cleanup.
 func TestDoCallsPeers(t *testing.T) {
-	nt := newNet(t, 2)
+	nt := newNet(t, 1)
+	bare, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"), libp2p.DisableRelay())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bare.Close() })
+	bare.SetStreamHandler(stream.ProtocolID, func(s network.Stream) {
+		_, _ = io.Copy(io.Discard, s)
+		s.Reset()
+	})
+	end := deadline(t)
 	started, done := make(chan struct{}), make(chan bool, 1)
 	go nt.bs[0].Driver().Do(context.Background(), func(*seacast.Node[peer.ID], time.Time) {
 		close(started)
-		end := time.Now().Add(5 * time.Second)
-		for len(nt.bs[0].Peers()) == 0 && time.Now().Before(end) {
+		k := peersBy(nt.bs[0], end)
+		for ; k == 0 && time.Now().Before(end); k = peersBy(nt.bs[0], end) {
 			time.Sleep(10 * time.Millisecond)
 		}
-		done <- len(nt.bs[0].Peers()) == 1
+		done <- k == 1
 	})
-	<-started
-	nt.connect(0, 1)
+	select {
+	case <-started:
+	case <-time.After(time.Until(end)):
+		t.Fatal("the Do did not start before the test's deadline")
+	}
+	if err := nt.hosts[0].Connect(t.Context(), peer.AddrInfo{ID: bare.ID(), Addrs: bare.Addrs()}); err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case saw := <-done:
 		if !saw {
 			t.Fatal("the Do never saw the link")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the Do did not return within 10 s")
+	case <-time.After(time.Until(end) + time.Second):
+		t.Fatal("the Do did not return before the test's deadline")
 	}
-	nt.settle(1, 1)
+}
+
+// peersBy is the number of b's linked peers, or -1 if Peers doesn't answer by end. It calls Peers on
+// a goroutine of its own, so that a Peers that waits for the node can't hold its caller past end.
+func peersBy(b *stream.Binding, end time.Time) int {
+	c := make(chan int, 1)
+	go func() { c <- len(b.Peers()) }()
+	select {
+	case k := <-c:
+		return k
+	case <-time.After(time.Until(end)):
+		return -1
+	}
 }
 
 // streams counts host a's streams of the protocol with host b, outbound and inbound, but skip.
@@ -377,6 +434,45 @@ type gated struct {
 	refuse, always   bool
 	calls            atomic.Int32
 	entered, release chan struct{}
+	// retry, when set, is sent the time of the second NewStream, which then waits for retryGo.
+	retry   chan time.Time
+	retryGo chan struct{}
+	// first, when set, is closed once the first NewStream returns, with its error in firstErr; and
+	// firstReset once the binding resets the stream it opened.
+	first, firstReset chan struct{}
+	firstErr          error
+
+	mu       sync.Mutex
+	arrivals []time.Time // when each inbound stream reached the binding's handler
+}
+
+// SetStreamHandler notes when each inbound stream reaches handler, the binding's.
+func (h *gated) SetStreamHandler(pid protocol.ID, handler network.StreamHandler) {
+	h.Host.SetStreamHandler(pid, func(s network.Stream) {
+		h.mu.Lock()
+		h.arrivals = append(h.arrivals, time.Now())
+		h.mu.Unlock()
+		handler(s)
+	})
+}
+
+// lastArrival is when the latest inbound stream reached the binding's handler.
+func (h *gated) lastArrival() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.arrivals[len(h.arrivals)-1]
+}
+
+// watchedReset is a stream that closes reset when it is reset.
+type watchedReset struct {
+	network.Stream
+	once  *sync.Once
+	reset chan struct{}
+}
+
+func (s watchedReset) Reset() error {
+	s.once.Do(func() { close(s.reset) })
+	return s.Stream.Reset()
 }
 
 func (h *gated) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (network.Stream, error) {
@@ -388,10 +484,25 @@ func (h *gated) NewStream(ctx context.Context, p peer.ID, pids ...protocol.ID) (
 		case <-ctx.Done():
 		}
 	}
+	if n == 2 && h.retry != nil {
+		h.retry <- time.Now()
+		select {
+		case <-h.retryGo:
+		case <-ctx.Done():
+		}
+	}
 	if h.always || (n == 1 && h.refuse) {
 		return nil, msmux.ErrNotSupported[protocol.ID]{Protos: pids}
 	}
-	return h.Host.NewStream(ctx, p, pids...)
+	s, err := h.Host.NewStream(ctx, p, pids...)
+	if n == 1 && h.first != nil {
+		h.firstErr = err
+		if err == nil {
+			s = watchedReset{Stream: s, once: &sync.Once{}, reset: h.firstReset}
+		}
+		close(h.first)
+	}
+	return s, err
 }
 
 // newGated makes a gated host whose first NewStream waits for release.
@@ -404,8 +515,8 @@ func (h *gated) wait(t *testing.T) {
 	t.Helper()
 	select {
 	case <-h.entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("node 0 opened no stream")
+	case <-time.After(time.Until(deadline(t))):
+		t.Fatal("node 0 opened no stream before the test's deadline")
 	}
 }
 
@@ -421,19 +532,15 @@ func at0(g *gated, d time.Duration) func(int, host.Host, *stream.Config) host.Ho
 	}
 }
 
-// arrived waits until node 1's link is up and its stream has reached node 0's host, then a little
-// for node 0's handler to take it.
+// arrived waits until node 1's link is up and its stream has reached node 0's host, and node 0's
+// handler has taken it.
 func (nt *net) arrived() {
 	nt.t.Helper()
-	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
-		if _, in := nt.streams(0, 1, nil); in == 1 && len(nt.bs[1].Peers()) == 1 {
-			break
-		}
-	}
-	if _, in := nt.streams(0, 1, nil); in != 1 || len(nt.bs[1].Peers()) != 1 {
-		nt.t.Fatalf("node 1's stream did not reach node 0: %d inbound, node 1 lists %d", in, len(nt.bs[1].Peers()))
-	}
-	time.Sleep(200 * time.Millisecond)
+	id1 := nt.hosts[1].ID()
+	waitFor(nt.t, "node 1's stream, taken at node 0", func() bool {
+		_, in := nt.streams(0, 1, nil)
+		return in == 1 && len(nt.bs[1].Peers()) == 1 && nt.bs[0].Took(id1)
+	})
 }
 
 // TestRefusedOpenRetried holds node 0's first open to node 1 while node 1's link comes up and its
@@ -467,25 +574,61 @@ func TestRefusalRetriedOnce(t *testing.T) {
 }
 
 // TestCrossedOpenWaits holds node 0's first open while a second stream opened by hand on node 1's
-// host ends the link, then releases it: node 0 drops the stream it opened across the ending and
-// opens again only after RelinkDelay.
+// host ends the link, and releases it once node 0 has counted the ending: the open succeeds, node 0
+// drops the stream it opened across the ending (it resets it), and opens again only RelinkDelay
+// after the ending, timed from when the second stream reached node 0's handler, just before the
+// binding counts the ending. (The ending's own relink finds the open pending, or the drop arms
+// another.) The test holds that second open: until it goes, node 0 has no outbound stream to
+// node 1. The opens it holds may take until the test's deadline (OpenTimeout). The binding counts
+// the ending after the stream's arrival, so a reopen early by less than the handler's delay between
+// the two would pass: the test logs that delay, the time from the arrival until it saw the count.
 func TestCrossedOpenWaits(t *testing.T) {
 	const delay = time.Second
 	g := newGated(false)
-	nt := newNetWith(t, 2, at0(g, delay))
+	g.retry, g.retryGo = make(chan time.Time, 1), make(chan struct{})
+	g.first, g.firstReset = make(chan struct{}), make(chan struct{})
+	nt := newNetWith(t, 2, func(i int, h host.Host, c *stream.Config) host.Host {
+		c.OpenTimeout = time.Until(deadline(t))
+		return at0(g, delay)(i, h, c)
+	})
 	nt.connect(0, 1)
 	g.wait(t)
 	nt.arrived()
+	id1 := nt.hosts[1].ID()
+	ends := nt.bs[0].EndsOf(id1)
 	extra := nt.openExtra(1, 0)
-	time.Sleep(delay + 500*time.Millisecond)
+	waitFor(t, "node 0's count of the ending", func() bool { return nt.bs[0].EndsOf(id1) > ends })
+	ended := g.lastArrival()
+	t.Logf("the ending's count was seen %v after the stream's arrival", time.Since(ended))
 	close(g.release)
-	time.Sleep(400 * time.Millisecond)
-	if out, _ := nt.streams(0, 1, extra); out != 0 {
-		t.Fatalf("node 0 has %d outbound streams to node 1 400 ms after the release, want none before RelinkDelay", out)
+	for _, w := range []struct {
+		ch   chan struct{}
+		what string
+	}{{g.first, "node 0's first open"}, {g.firstReset, "node 0's reset of its first open's stream"}} {
+		select {
+		case <-w.ch:
+		case <-time.After(time.Until(deadline(t))):
+			t.Fatalf("%s did not come before the test's deadline", w.what)
+		}
+		if g.firstErr != nil {
+			t.Fatalf("node 0's first open failed: %v; want it to succeed, and its stream dropped as crossed", g.firstErr)
+		}
 	}
-	nt.oneEachWay(extra, 2*delay+5*time.Second)
-	time.Sleep(time.Second)
-	nt.await(nt.publish(0, 1), 10*time.Second)
+	var at time.Time
+	select {
+	case at = <-g.retry:
+	case <-time.After(time.Until(deadline(t))):
+		t.Fatal("node 0 did not open again before the test's deadline")
+	}
+	if gap := at.Sub(ended); gap < delay {
+		t.Errorf("node 0 opened again %v after the ending, want RelinkDelay (%v) at least", gap, delay)
+	}
+	if out, _ := nt.streams(0, 1, extra); out != 0 {
+		t.Fatalf("node 0 has %d outbound streams to node 1 while its second open is held, want none", out)
+	}
+	close(g.retryGo)
+	nt.oneEachWay(extra, time.Until(deadline(t)))
+	nt.await(nt.publish(0, 1), time.Until(deadline(t)))
 	nt.noFaults()
 }
 

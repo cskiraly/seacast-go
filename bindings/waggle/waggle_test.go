@@ -14,6 +14,7 @@ import (
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	wlibp2p "github.com/sukunrt/go-waggle/libp2p"
 	"github.com/sukunrt/go-waggle/pb"
@@ -129,6 +130,11 @@ func newNet(t *testing.T, n int) *net { return newNetWith(t, n, nil) }
 
 // newNetWith is newNet with set changing node i's waggle.Config first, if set is not nil.
 func newNetWith(t *testing.T, n int, set func(i int, c *waggle.Config)) *net {
+	return newNetOn(t, n, set, nil)
+}
+
+// newNetOn is newNetWith with node i's binding run on wrap's host, if wrap is not nil.
+func newNetOn(t *testing.T, n int, set func(i int, c *waggle.Config), wrap func(i int, h host.Host) host.Host) *net {
 	nt := &net{t: t, rec: &seacasttest.Record{}}
 	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
@@ -168,7 +174,11 @@ func newNetWith(t *testing.T, n int, set func(i int, c *waggle.Config)) *net {
 		if set != nil {
 			set(i, &cfg)
 		}
-		b, err := waggle.New(h, w, cfg)
+		bh := host.Host(h)
+		if wrap != nil {
+			bh = wrap(i, h)
+		}
+		b, err := waggle.New(bh, w, cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -412,26 +422,69 @@ func (nt *net) hasLinked(want []int) bool {
 	return true
 }
 
+// sweeps is a host whose Network counts the binding's calls of Peers: the watch makes one at the
+// start of each look.
+type sweeps struct {
+	host.Host
+	n *atomic.Int32
+}
+
+func (h sweeps) Network() network.Network { return sweptNet{h.Host.Network(), h.n} }
+
+type sweptNet struct {
+	network.Network
+	n *atomic.Int32
+}
+
+func (s sweptNet) Peers() []peer.ID {
+	s.n.Add(1)
+	return s.Network.Peers()
+}
+
+// deadline is when a test that waits for an event gives up: the test's own deadline less 5 s to
+// report, or a minute from now without one.
+func deadline(t *testing.T) time.Time {
+	if d, ok := t.Deadline(); ok {
+		return d.Add(-5 * time.Second)
+	}
+	return time.Now().Add(time.Minute)
+}
+
 // TestDoCallsPeers has a Do call Peers while the binding brings a link up: the node's goroutine is
 // busy in the Do, which polls Peers until the link shows, so the link's LinkUp waits for the Do.
-// Meanwhile node 2, linked to node 0 before, publishes. Node 1 connects only once node 0's driver
-// is being handed a message of node 2's, a delivery that waits for the node's goroutine too, and
-// the watch has swept since. The Do sees the link and returns. A binding that holds what Peers takes across LinkUp, or
-// waits for a delivery before it looks at the peers, hangs here, and the test fails on its timeout.
+// Meanwhile node 2, connected to node 0 before, publishes. Node 1 connects only once node 0's
+// driver is being handed a message of node 2's (the publish's, or another such as a JOIN: every
+// delivery waits for the node's goroutine), and the watch has looked at the peers twice since, so
+// that one whole look met the delivery. The Do sees the link and returns. A binding that holds
+// what Peers takes across LinkUp, or waits for a delivery before it looks at the peers again,
+// hangs here, and the test fails at its deadline. The Do calls Peers on a goroutine of its own and
+// gives up at the deadline, so that its return frees the binding and the test's cleanup. The links
+// are waited for until the deadline, not for set times.
 func TestDoCallsPeers(t *testing.T) {
-	nt := newNet(t, 3)
+	var looks atomic.Int32
+	nt := newNetOn(t, 3, nil, func(i int, h host.Host) host.Host {
+		if i == 0 {
+			return sweeps{h, &looks}
+		}
+		return h
+	})
+	end := deadline(t)
 	nt.connect(0, 2)
-	nt.settle(1, 0, 1)
+	nt.linkedBy(end, 1, 0, 1)
 	started, done := make(chan struct{}), make(chan bool, 1)
 	go nt.bs[0].Driver().Do(context.Background(), func(*seacast.Node[peer.ID], time.Time) {
 		close(started)
-		end := time.Now().Add(5 * time.Second)
-		for len(nt.bs[0].Peers()) < 2 && time.Now().Before(end) {
+		k := peersBy(nt.bs[0], end)
+		for ; k >= 0 && k < 2 && time.Now().Before(end); k = peersBy(nt.bs[0], end) {
 			time.Sleep(10 * time.Millisecond)
 		}
-		done <- len(nt.bs[0].Peers()) == 2
+		done <- k == 2
 	})
-	<-started
+	select {
+	case <-started:
+	case <-time.After(time.Until(end)):
+		t.Fatal("the Do did not start before the test's deadline")
+	}
 	handed, id2 := make(chan struct{}), nt.hosts[2].ID()
 	var once sync.Once
 	waggle.OnHand(nt.bs[0], func(p peer.ID, _ wire.Message) {
@@ -442,20 +495,49 @@ func TestDoCallsPeers(t *testing.T) {
 	nt.publish(2, 1)
 	select {
 	case <-handed:
-	case <-time.After(5 * time.Second):
+	case <-time.After(time.Until(end)):
 		t.Fatal("node 0's driver was handed nothing of node 2's during the Do")
 	}
-	time.Sleep(3 * waggle.DefaultPoll)
+	for since := looks.Load(); looks.Load() < since+2; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("node 0's watch did not look at the peers twice while the delivery waited")
+		}
+	}
 	nt.connect(0, 1)
 	select {
 	case saw := <-done:
 		if !saw {
 			t.Fatal("the Do never saw the link")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the Do did not return within 10 s")
+	case <-time.After(time.Until(end) + time.Second):
+		t.Fatal("the Do did not return before the test's deadline")
 	}
-	nt.settle(2, 1, 1)
+	nt.linkedBy(end, 2, 1, 1)
+}
+
+// linkedBy waits until each node has its count of linked peers, and fails the test at end.
+func (nt *net) linkedBy(end time.Time, want ...int) {
+	nt.t.Helper()
+	for !nt.hasLinked(want) {
+		if time.Now().After(end) {
+			nt.linked("at the deadline", want...)
+			nt.t.FailNow()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// peersBy is the number of b's linked peers, or -1 if Peers doesn't answer by end. It calls Peers on
+// a goroutine of its own, so that a Peers that waits for the node can't hold its caller past end.
+func peersBy(b *waggle.Binding, end time.Time) int {
+	c := make(chan int, 1)
+	go func() { c <- len(b.Peers()) }()
+	select {
+	case k := <-c:
+		return k
+	case <-time.After(time.Until(end)):
+		return -1
+	}
 }
 
 // twoTypes runs the payload and the column.
