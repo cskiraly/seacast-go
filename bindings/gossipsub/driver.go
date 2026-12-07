@@ -378,7 +378,8 @@ func (d *Driver) noteSent(groups []seacast.GroupID) {
 	}
 }
 
-// Publish publishes one group's chunks (seacast.md §4.7).
+// Publish publishes one group's chunks (seacast.md §4.7), as Do runs a call: on an error it
+// returns the zero result, and nothing is published.
 func (d *Driver) Publish(ctx context.Context, in seacast.PublishInput) (seacast.PublishResult, error) {
 	var res seacast.PublishResult
 	err := d.Do(ctx, func(n *seacast.Node[peer.ID], now time.Time) { res = n.Publish(now, in) })

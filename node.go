@@ -695,13 +695,39 @@ type BatchScheduler interface {
 	All() iter.Seq2[End, Entry]
 }
 
-// PublishResult is a publish's outcome. PeersAdmitted is the peers at least one of whose entries
-// the writer admitted: by Admitted.RPCOK with a Scheduler, and by each push's receipt without one.
-// Refused says the input was not one group's chunks, chunk i at place i: nothing was published.
+// PublishResult is a publish's outcome.
 type PublishResult struct {
+	// PeersAdmitted is the number of peers at least one of whose entries the writer admitted: by
+	// Admitted.RPCOK with a Scheduler, and by each push's receipt without one.
 	PeersAdmitted int
-	Refused       bool
+	// Refused says the node refused the input (Outcome is PublishRefused).
+	Refused bool
+	// Outcome says how the publish ended. A driver whose Publish returns an error returns the zero
+	// result with it, whose Outcome is none of the values below.
+	Outcome PublishOutcome
 }
+
+// PublishOutcome is how a publish ended. Its zero value is no outcome: a result the node didn't make.
+type PublishOutcome uint8
+
+// For the last three outcomes, the node stores, registers and sends nothing: the publish only
+// takes its time as the node's clock.
+const (
+	// PublishDone is a group the node took up, with PeersAdmitted at least 1.
+	PublishDone PublishOutcome = iota + 1
+	// PublishNoPeer is a group the node took up with PeersAdmitted 0: the writer admitted no entry
+	// of it, as for a node with no link. The node holds the chunks, and may still send their holding
+	// or offers.
+	PublishNoPeer
+	// PublishEmpty is an input that held no chunk.
+	PublishEmpty
+	// PublishRefused is an input whose chunks are not all of one group, or whose chunk at place k
+	// has an index other than k. A group's first n chunks in order are not refused: the node takes
+	// them up as the group, of n chunks.
+	PublishRefused
+	// PublishExpired is a group that has expired, which the node doesn't take up again.
+	PublishExpired
+)
 
 // Publish is the source (seacast-lite.md §5.1): it holds every chunk and pushes each to the links
 // sourcePlan chooses, SourceR of them (R_NODE when zero). A group that expired is not published. Without Paced its whole holding goes to
@@ -709,18 +735,20 @@ type PublishResult struct {
 // its lead. With a Scheduler the pushes go in its order, and with Paced a link's lead goes in the
 // first entry the scheduler yields for it. With Paced and SourceOffersPublish the offers follow the
 // pushes (offerAtPublish). An input that is not one group's chunks, chunk i at place i, is refused.
+// For an input that is empty, refused or of an expired group, the node stores, registers and sends
+// nothing (PublishOutcome).
 func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 	n.now = now
 	if len(in.Shards) == 0 {
-		return PublishResult{}
+		return PublishResult{Outcome: PublishEmpty}
 	}
-	n.register(in.Shards[0].Group)
 	if !byIndex(in.Shards) {
-		return PublishResult{Refused: true}
+		return PublishResult{Refused: true, Outcome: PublishRefused}
 	}
 	if n.isExpired(in.Shards[0].Group) {
-		return PublishResult{} // publish: an expired group is not taken up again
+		return PublishResult{Outcome: PublishExpired} // publish: an expired group is not taken up again
 	}
+	n.register(in.Shards[0].Group)
 	r := n.cfg.SourceR
 	if r == 0 {
 		r = n.cfg.RNode
@@ -734,7 +762,10 @@ func (n *Node[P]) Publish(now time.Time, in PublishInput) PublishResult {
 		targets, sends := sourcePlan(nodeSourceEnv[P]{n, g}, n.peers, n.pushed, g, count, r)
 		return n.withBeyond(g, targets, sends)
 	}, rule, in.Scheduler)
-	return PublishResult{PeersAdmitted: admitted}
+	if admitted == 0 {
+		return PublishResult{Outcome: PublishNoPeer}
+	}
+	return PublishResult{PeersAdmitted: admitted, Outcome: PublishDone}
 }
 
 // byIndex says whether chunks are one group's, chunk i at place i: the plan counts the group's chunks

@@ -12,7 +12,8 @@ import (
 // is shut, and the gate's opening asks 0 and 1 of B and holds back 2 and 3 for the cap's take-up.
 // That holds for the gate's ledger (the installed
 // block commits g) and for a dropped tie (the block commits row, under the same root, and not g: C's
-// tie to g goes, and the gate's retry asks each of its indices).
+// tie to g goes, and the gate's retry asks each of its indices). Once the asks' windows have closed
+// with no chunk, the heartbeat asks B for 2 and 3, the cap's refill.
 func TestAskCapAtGate(t *testing.T) {
 	var key [32]byte
 	key[0] = 1
@@ -47,7 +48,13 @@ func TestAskCapAtGate(t *testing.T) {
 					got, *whys, counts["AskCapHeld"])
 			}
 			if len(r.n.capped) != 1 || r.n.capped[0].g != g || !slices.Equal(r.n.capped[0].idx, []uint32{2, 3}) {
-				t.Fatalf("held back %v, want 2 and 3 of g", r.n.capped)
+				t.Fatalf("held back %s, want 2 and 3 of g", heldBack(r.n.capped))
+			}
+			r.n.Heartbeat(r.now.Add(r.n.cfg.Window+10*time.Millisecond), BeatLimits)
+			if got := r.asked("B", g); !slices.Equal(got, []string{"2", "3"}) || counts["AskCapRefill"] != 2 ||
+				len(r.n.capped) != 0 {
+				t.Fatalf("the heartbeat once the windows closed asked B for %v, AskCapRefill %d, held back %s; want 2 and 3, 2, and none",
+					got, counts["AskCapRefill"], heldBack(r.n.capped))
 			}
 		})
 	}
