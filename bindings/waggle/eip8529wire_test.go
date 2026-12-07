@@ -845,6 +845,17 @@ func TestEIP8529Announcement(t *testing.T) {
 	if got, ok := announced(peerP)[g4]; ok {
 		t.Errorf("after g4 expired and its chunk 3 was written, announced to p as %b, want it not announced", got)
 	}
+	// Nor does a have of g4 written after the expiry, nor a decode of g4 reported after it.
+	if op, _, _ := waggle.EncodeTo(b, q, wire.Have{Group: g4, Bits: wire.Bits{0b10000}}); op == nil {
+		t.Fatal("g4's have to q not written")
+	}
+	if got, ok := announced("s")[g4]; ok {
+		t.Errorf("after g4 expired and a have of it was written, announced to a new peer as %b, want it not announced", got)
+	}
+	waggle.Event(b, seacast.EventDecoded, g4)
+	if got, ok := announced("u")[g4]; ok {
+		t.Errorf("after g4 expired and was reported decoded, announced to a new peer as %b, want it not announced", got)
+	}
 	if op, _, _ := waggle.EncodeTo(b, peerP, wire.Have{Group: g1, Bits: wire.Bits{0b10}}); op != nil {
 		t.Error("a have the announcement already told was written again")
 	}
