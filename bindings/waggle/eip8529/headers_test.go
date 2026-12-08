@@ -322,16 +322,62 @@ func TestHeaderOutcomes(t *testing.T) {
 		t.Errorf("c passed: opened %v, b live %v, c's chunk %v", g.opened, g.Live(gb), g.Verify(cb))
 	}
 
-	// d's check ends after its seat's window ended and the type dropped what it kept of it.
-	d := newAgg(10, 6, 500)
-	gd := g.group(t, "p", d)
+	// d's and e's checks end after their seats' windows, before the type swept: d's header passes and
+	// isn't held, e's fails and its sender is reported; no gate opens.
+	d, e := newAgg(10, 6, 500), newAgg(10, 7, 500)
+	gd, ge := g.group(t, "p", d), g.group(t, "p", e)
 	g.read(t, "p", gd, d.piece(0, true))
+	g.read(t, "p", ge, e.piece(0, true))
 	*g.now = g.cfg.Clock.Genesis.Add(13*12*time.Second + 500*time.Millisecond + time.Nanosecond)
-	g.group(t, "p", newAgg(13, 6, 500)) // its sweep
 	g.opened = nil
 	g.answer(t, nil)
-	if len(g.opened) != 0 || len(g.blamed) != 1 || g.Live(gd) || g.Offerable(gd) {
-		t.Errorf("a check that ended after its window: opened %v, blamed %v, live %v, offerable %v", g.opened, g.blamed, g.Live(gd), g.Offerable(gd))
+	g.answer(t, errors.New("bad signature"))
+	g.mu.Lock()
+	_, held := g.held[seat{10, 6}]
+	checking := len(g.checking)
+	g.mu.Unlock()
+	if held || checking != 0 || len(g.opened) != 0 || !slices.Equal(g.blamed, []peer.ID{"p", "p"}) || g.Offerable(gd) {
+		t.Errorf("checks that ended after their window: d held %v, %d checks, opened %v, blamed %v, d offerable %v",
+			held, checking, g.opened, g.blamed, g.Offerable(gd))
+	}
+	g.group(t, "p", newAgg(13, 6, 500)) // its sweep
+	if g.Live(gd) || g.Live(ge) {
+		t.Error("an aggregate tracked after its window and a sweep")
+	}
+}
+
+// TestReadDuringCheck: with no header held, under check or carried, a chunk goes (an IGNORE) before
+// its index is looked at; with a header of its group under check, as the seat's current one or its
+// next, a headerless chunk is checked against that header's root and waits.
+func TestReadDuringCheck(t *testing.T) {
+	g := newGated()
+	a, b := newAgg(10, 3, 1000), newAgg(10, 3, 999)
+	ga, gb := g.group(t, "p", a), g.group(t, "r", b)
+	bad := func(x *agg) []ProofChunk {
+		return []ProofChunk{
+			{Index: 64, Chunk: x.chunks[0], Branch: x.tree.Branch(0)},
+			{Index: 2, Chunk: x.chunks[3], Branch: x.tree.Branch(2)},
+		}
+	}
+	for _, pc := range bad(a) {
+		if _, admit, err := g.Read("q", ga, nil, EncodePieces(Piece{Chunk: pc})); admit || err != nil {
+			t.Errorf("chunk %d with no header: admit %v, %v; want an IGNORE", pc.Index, admit, err)
+		}
+	}
+	g.read(t, "p", ga, a.piece(0, true)) // a's header under check
+	g.read(t, "r", gb, b.piece(0, true)) // b's waits as the next
+	for _, x := range []struct {
+		g seacast.GroupID
+		a *agg
+	}{{ga, a}, {gb, b}} {
+		for _, pc := range bad(x.a) {
+			if _, _, err := g.Read("q", x.g, nil, EncodePieces(Piece{Chunk: pc})); !errors.Is(err, wire.ErrViolation) {
+				t.Errorf("chunk %d during the check: %v, want REJECT", pc.Index, err)
+			}
+		}
+		if c, admit := g.read(t, "q", x.g, x.a.piece(1, false)); !admit || g.Verify(c) != seacast.VerdictDefer {
+			t.Errorf("a valid chunk during the check: admit %v, verdict %v", admit, g.Verify(c))
+		}
 	}
 }
 

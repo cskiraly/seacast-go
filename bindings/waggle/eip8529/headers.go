@@ -28,6 +28,22 @@ func (t *Type) pending(g seacast.GroupID, s seat) bool {
 	return sc != nil && (sc.cur.g == g || sc.next != nil && sc.next.g == g)
 }
 
+// pendingRoot is the proof_chunks_root of g's header under check or waiting as its seat's next, if
+// there is one. Two headers of one group have one root: the group's key names the header's
+// hash_tree_root, which commits to it. Under t.mu.
+func (t *Type) pendingRoot(g seacast.GroupID, s seat) (Root, bool) {
+	sc := t.checking[s]
+	switch {
+	case sc == nil:
+		return Root{}, false
+	case sc.cur.g == g:
+		return sc.cur.root, true
+	case sc.next != nil && sc.next.g == g:
+		return sc.next.root, true
+	}
+	return Root{}, false
+}
+
 // offer takes a candidate of seat s: it is checked now if the seat has none under check, and
 // otherwise replaces the seat's next. Under t.mu. It returns the candidate to check now, if any, and
 // a group whose gate opens since the candidate it waited with was replaced, if any.
@@ -82,12 +98,21 @@ func (t *Type) verify(s seat, c *candidate) {
 //     opens, and its chunks, with no header, go. Its offers are asked again, which brings another
 //     peer's header.
 //
-// A check whose seat's window ended meanwhile is dropped with it.
+// A check whose seat's window ended meanwhile is dropped with it, whether or not the type swept it:
+// no header is held and no gate opens, and a header that failed is still reported.
 func (t *Type) checked(s seat, c *candidate, err error) {
 	t.mu.Lock()
 	sc := t.checking[s]
 	if sc == nil || sc.cur != c {
 		t.mu.Unlock()
+		return
+	}
+	if t.ended(s.slot, t.cfg.Clock.Now()) {
+		delete(t.checking, s)
+		t.mu.Unlock()
+		if err != nil && t.cfg.Violation != nil {
+			t.cfg.Violation(c.from, err)
+		}
 		return
 	}
 	var open []seacast.GroupID

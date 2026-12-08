@@ -93,15 +93,18 @@ func (t *Type) Live(g seacast.GroupID) bool {
 }
 
 // Read is the chunk a message of g from p carries (waggle.Attached), after EIP-8529's checks of a
-// piece:
-//   - an index past 63: REJECT;
-//   - with the header held, the piece's header, if any, is ignored unchecked, and the chunk's
-//     branch checks against the held root (REJECT); p then holds the header;
+// piece, in its order:
+//   - with no header held, none under check and none carried, or of an aggregate no longer
+//     tracked: the chunk goes (admit false, an IGNORE);
+//   - with the header held, the piece's header, if any, is ignored unchecked; the index is below
+//     64 and the chunk's branch checks against the held root (each a REJECT); p then holds the
+//     header;
+//   - with a header of g under check and none carried, the same against that header's root: the
+//     chunk waits with the header;
 //   - with none held, a header the piece carries: its hash_tree_root (the client's) is the id's
-//     root, its slot and aggregator are the id's, and the chunk's branch checks against its
-//     proof_chunks_root (each a REJECT). It is then checked by the client (Checks.VerifyHeader), or
-//     waits as its seat's next, and the chunk waits with it;
-//   - with none held or under check and none carried: the chunk goes (admit false, an IGNORE).
+//     root and its slot and aggregator are the id's; the index is below 64, and the chunk's branch
+//     checks against its proof_chunks_root (each a REJECT). It is then checked by the client
+//     (Checks.VerifyHeader), or waits as its seat's next, and the chunk waits with it.
 //
 // A chunk's data is its ProofChunk (ProofChunk.Bytes).
 func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chunk, bool, error) {
@@ -110,10 +113,6 @@ func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chu
 		return seacast.Chunk{}, false, err
 	}
 	pc := piece.Chunk
-	if pc.Index >= TotalChunks {
-		return seacast.Chunk{}, false, fmt.Errorf("%w: eip8529: chunk %d of %d", wire.ErrViolation, pc.Index, TotalChunks)
-	}
-	chunk := seacast.Chunk{Group: g, Index: uint32(pc.Index), Data: pc.Bytes()}
 	t.mu.Lock()
 	a := t.groups[g]
 	switch {
@@ -121,11 +120,17 @@ func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chu
 		t.mu.Unlock()
 		return seacast.Chunk{}, false, nil
 	case a.signed != nil:
-		return t.readHeld(p, a, pc, chunk)
+		return t.readHeld(p, a, g, pc)
 	case piece.Header == nil:
-		pending := t.pending(g, a.seat())
+		root, pending := t.pendingRoot(g, a.seat())
 		t.mu.Unlock()
-		return chunk, pending, nil
+		if !pending {
+			return seacast.Chunk{}, false, nil
+		}
+		// Unchecked, the copy would hold the chunk's id in the node's deferred store, and once
+		// rejected there, mark it seen, so that no valid copy of the index is taken.
+		chunk, err := chunkOf(g, pc, root)
+		return chunk, err == nil, err
 	}
 	id := a.id
 	t.mu.Unlock()
@@ -143,8 +148,10 @@ func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chu
 	case h.Slot != id.Slot || h.Aggregator != id.Aggregator:
 		return seacast.Chunk{}, false, fmt.Errorf("%w: eip8529: a header of slot %d and aggregator %d under an id of slot %d and aggregator %d",
 			wire.ErrViolation, h.Slot, h.Aggregator, id.Slot, id.Aggregator)
-	case !VerifyBranch(int(pc.Index), pc.Chunk, &pc.Branch, h.ProofChunksRoot):
-		return seacast.Chunk{}, false, fmt.Errorf("%w: eip8529: chunk %d's branch doesn't lead to its header's root", wire.ErrViolation, pc.Index)
+	}
+	chunk, err := chunkOf(g, pc, h.ProofChunksRoot)
+	if err != nil {
+		return seacast.Chunk{}, false, err
 	}
 	t.mu.Lock()
 	switch {
@@ -152,7 +159,7 @@ func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chu
 		t.mu.Unlock()
 		return seacast.Chunk{}, false, nil
 	case a.signed != nil: // held meanwhile: the same root, as the root commits to it
-		return t.readHeld(p, a, pc, chunk)
+		return t.readHeld(p, a, g, pc)
 	}
 	s := a.seat()
 	start, reopen := t.offer(s, &candidate{g: g, id: id, signed: bytes.Clone(piece.Header), root: h.ProofChunksRoot, from: p})
@@ -166,17 +173,30 @@ func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chu
 	return chunk, true, nil
 }
 
-// readHeld is Read's chunk of a, whose header is held: under t.mu, which it releases.
-func (t *Type) readHeld(p peer.ID, a *aggregate, pc ProofChunk, chunk seacast.Chunk) (seacast.Chunk, bool, error) {
+// readHeld is Read's chunk of a, group g, whose header is held: under t.mu, which it releases.
+func (t *Type) readHeld(p peer.ID, a *aggregate, g seacast.GroupID, pc ProofChunk) (seacast.Chunk, bool, error) {
 	root := a.root
 	t.mu.Unlock()
-	if !VerifyBranch(int(pc.Index), pc.Chunk, &pc.Branch, root) {
-		return seacast.Chunk{}, false, fmt.Errorf("%w: eip8529: chunk %d's branch doesn't lead to its header's root", wire.ErrViolation, pc.Index)
+	chunk, err := chunkOf(g, pc, root)
+	if err != nil {
+		return seacast.Chunk{}, false, err
 	}
 	t.mu.Lock()
 	a.holders[p] = true
 	t.mu.Unlock()
 	return chunk, true, nil
+}
+
+// chunkOf is pc as a chunk of g, after the chunk's checks against root, a header's
+// proof_chunks_root: its index is below 64, then its branch leads to root (each a REJECT).
+func chunkOf(g seacast.GroupID, pc ProofChunk, root Root) (seacast.Chunk, error) {
+	if pc.Index >= TotalChunks {
+		return seacast.Chunk{}, fmt.Errorf("%w: eip8529: chunk %d of %d", wire.ErrViolation, pc.Index, TotalChunks)
+	}
+	if !VerifyBranch(int(pc.Index), pc.Chunk, &pc.Branch, root) {
+		return seacast.Chunk{}, fmt.Errorf("%w: eip8529: chunk %d's branch doesn't lead to its header's root", wire.ErrViolation, pc.Index)
+	}
+	return seacast.Chunk{Group: g, Index: uint32(pc.Index), Data: pc.Bytes()}, nil
 }
 
 // Write is chunk c as written to p (waggle.Attached): an AggregatePiece, with the header unless p is
