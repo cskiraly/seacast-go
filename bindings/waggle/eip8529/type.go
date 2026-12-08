@@ -58,6 +58,9 @@ type aggregate struct {
 	// retained is the chunks reported to Config.Retained, a bit per index; Publish sets every bit,
 	// so that the aggregator's own chunks are not reported.
 	retained uint64
+	// unsent: the header held is the aggregator's own, from a Publish whose chunks no driver took
+	// yet, so that a Publish of the aggregate may try again (ErrAlreadyTracked).
+	unsent bool
 }
 
 func newAggregate(id AggregateID) *aggregate {

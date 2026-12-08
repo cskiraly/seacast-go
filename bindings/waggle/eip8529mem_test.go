@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -340,6 +341,41 @@ func TestEIP8529MemRetained(t *testing.T) {
 			if len(log) != eip8529.TotalChunks+1 || log[len(log)-1] != "decoded" || len(seen) != eip8529.TotalChunks+1 {
 				t.Errorf("node %d: %d entries, %d distinct, want %d, the last \"decoded\": %v", i, len(log), len(seen),
 					eip8529.TotalChunks+1, log)
+			}
+		}
+	})
+}
+
+// TestEIP8529MemPublishTracked: Publish refuses an aggregate whose header the type holds
+// (eip8529.ErrAlreadyTracked), at the aggregator once its driver took the chunks and at the nodes
+// that received it, and the driver gets nothing. A Publish whose context ended before the driver
+// took the chunks may be made again.
+func TestEIP8529MemPublishTracked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemWoofNet(t, 3, lineOf(3), nil, nil)
+		proof := make([]byte, 50_000)
+		chunks := eip8529.Chunks(proof)
+		signed := signedAggregateHeader(10, 3, eip8529.NewTree(&chunks).Root())
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, _, err := m.ws[0].t.Publish(ended, m.bs[0].Driver(), signed, proof); !errors.Is(err, context.Canceled) {
+			t.Fatalf("a publish whose context ended: %v", err)
+		}
+		_, _, g := m.publish(0, 10, 3, proof)
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		for i := range m.ws {
+			_, res, err := m.ws[i].t.Publish(context.Background(), m.bs[i].Driver(), signed, proof)
+			if !errors.Is(err, eip8529.ErrAlreadyTracked) || res != (seacast.PublishResult{}) {
+				t.Errorf("node %d published the aggregate again: %+v, %v", i, res, err)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		m.clean()
+		for i := range m.ws {
+			if done := m.rec.Completed(i, g); done != 1 {
+				t.Errorf("node %d completed the group %d times", i, done)
 			}
 		}
 	})

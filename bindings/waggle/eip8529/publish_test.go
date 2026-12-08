@@ -144,3 +144,26 @@ func TestDecode(t *testing.T) {
 		t.Error("a later decode set")
 	}
 }
+
+// TestPublishTracked: Publish refuses an aggregate whose header a peer sent and that passed its
+// checks (ErrAlreadyTracked), and publishes one the type tracks without its header: known by its
+// id alone, or while a peer's header of it is under check.
+func TestPublishTracked(t *testing.T) {
+	g := newGated()
+	a, b, c := newAgg(10, 3, 1000), newAgg(10, 4, 900), newAgg(10, 5, 800)
+	ga := g.group(t, "p", a)
+	g.read(t, "p", ga, a.piece(0, true))
+	g.answer(t, nil)
+	if _, shards, err := g.shards(a.signed, proofOf(1000)); !errors.Is(err, ErrAlreadyTracked) || shards != nil {
+		t.Errorf("an aggregate whose header a peer sent: %d chunks, %v; want ErrAlreadyTracked", len(shards), err)
+	}
+	g.group(t, "q", b)
+	if _, _, err := g.shards(b.signed, proofOf(900)); err != nil {
+		t.Errorf("an aggregate known by its id: %v", err)
+	}
+	gc := g.group(t, "r", c)
+	g.read(t, "r", gc, c.piece(0, true))
+	if _, _, err := g.shards(c.signed, proofOf(800)); err != nil {
+		t.Errorf("an aggregate whose header is under check: %v", err)
+	}
+}
