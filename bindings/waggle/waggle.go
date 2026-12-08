@@ -75,11 +75,13 @@
 //     peer sends a chunk twice. A chunk whose branch fails that root is a violation even if the
 //     header then fails. And a chunk that came with a header that fails can still be taken once
 //     another header of the same aggregate passes: it waits in the node's deferred store, and is
-//     checked against that header.
-//   - A peer that sent any piece the type read, even one the type ignored, is taken to hold the
-//     header (Attached.Told), whereas, of what the peer sends, EIP-8529 counts only a non-empty have
-//     and a valid chunk. An honest peer holds the header of what it relays, and a peer that doesn't
-//     loses only the chunks it can't verify.
+//     checked against that header. So can a chunk that came with a header that waited for the
+//     check and was replaced by another header of the same aggregate: that header is never checked.
+//   - A peer that sent any piece the type read is taken to hold the header (Attached.Told), even one
+//     the type ignored, and one in a message the binding refuses (a chunk the peer sent before, or a
+//     have or request that breaks EIP-8529's rules), whereas, of what the peer sends, EIP-8529 counts
+//     only a non-empty have and a valid chunk. An honest peer holds the header of what it relays, and
+//     a peer that doesn't loses only the chunks it can't verify.
 //
 // This package's name is also go-waggle's, so a program that imports both names one of them, as
 // this package names go-waggle:

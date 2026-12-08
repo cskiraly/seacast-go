@@ -103,7 +103,9 @@ func (t *Type) Read(p peer.ID, g seacast.GroupID, _, pieces []byte) (seacast.Chu
 }
 
 // Take is the chunk a message of g from p carries (waggle.ObjectIDs), after EIP-8529's checks of a
-// piece, in its order, recording nothing:
+// piece, recording nothing. The IGNORE comes first, as in EIP-8529; the index and the branch come
+// before the client's check of a carried header and before the binding's rule on a chunk p sent
+// before, which EIP-8529 puts first, and each is a REJECT either way:
 //   - with no header held, none under check and none carried, or of an aggregate no longer
 //     tracked: the chunk goes (admit false, an IGNORE);
 //   - with the header held, the piece's header, if any, is ignored unchecked; the index is below
