@@ -19,9 +19,14 @@ import (
 )
 
 // clientChecks is a client of package eip8529 whose checks pass: the header's root is the SHA-256
-// of the AggregateHeader, and the header's check ends on a goroutine of its own.
+// of the AggregateHeader, and the header's check ends on a goroutine of its own, or, with per set,
+// per after the end of the check before it: the client checks one header at a time.
 type clientChecks struct {
 	headers, aggregates atomic.Int32
+
+	per  time.Duration
+	mu   sync.Mutex
+	busy time.Time // when the last check begun ends
 }
 
 func (*clientChecks) CheckID(eip8529.AggregateID) error { return nil }
@@ -30,7 +35,19 @@ func (*clientChecks) HeaderRoot(m []byte) (eip8529.Root, error) { return sha256.
 
 func (c *clientChecks) VerifyHeader(_ eip8529.AggregateID, _ []byte, done func(error)) {
 	c.headers.Add(1)
-	go done(nil)
+	if c.per == 0 {
+		go done(nil)
+		return
+	}
+	c.mu.Lock()
+	now := time.Now()
+	if c.busy.Before(now) {
+		c.busy = now
+	}
+	c.busy = c.busy.Add(c.per)
+	d := c.busy.Sub(now)
+	c.mu.Unlock()
+	time.AfterFunc(d, func() { done(nil) })
 }
 
 func (c *clientChecks) VerifyAggregate(eip8529.AggregateID, []byte, []byte) error {

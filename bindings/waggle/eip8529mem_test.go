@@ -29,6 +29,8 @@ type eipLink struct {
 	from, to     *waggle.Binding
 	fromID, toID peer.ID
 	refused      *atomic.Int32 // the messages the reader's decode refused
+	// arrived, if set, is told of each chunk read, after the decode and before the driver gets it.
+	arrived func(from peer.ID, g seacast.GroupID)
 }
 
 func (l eipLink) Send(ctx context.Context, msgs []wire.Message) error {
@@ -66,6 +68,9 @@ func (l eipLink) SendSkipping(ctx context.Context, msgs []wire.Message) ([]int, 
 			continue
 		}
 		for _, r := range read {
+			if c, ok := r.(wire.Chunk); ok && l.arrived != nil {
+				l.arrived(l.fromID, c.Group)
+			}
 			if err := l.to.Driver().Receive(ctx, l.fromID, seacast.Frame{r}); err != nil {
 				return skipped, err
 			}
@@ -86,9 +91,63 @@ type memWoofNet struct {
 	refused, violations atomic.Int32
 }
 
+// pendingTrack bounds from above, per node and sender, the copies the node's deferred store holds
+// (seacast.Config.PendingPerPeer): a chunk counts from its arrival while the node's type checks its
+// group's header (the type isn't Authenticable for the group) until that header's gate opens
+// (HeaderValidated has run). It also counts the copies the core drops before its store, such as one
+// whose gate opened before the node took it, so its peak is at least the store's.
+type pendingTrack struct {
+	mu   sync.Mutex
+	held []map[peer.ID]map[[32]byte]int // per node, sender and group key
+	of   []map[peer.ID]int              // per node and sender
+	peak int
+}
+
+func newPendingTrack(n int) *pendingTrack {
+	k := &pendingTrack{held: make([]map[peer.ID]map[[32]byte]int, n), of: make([]map[peer.ID]int, n)}
+	for i := range n {
+		k.held[i], k.of[i] = map[peer.ID]map[[32]byte]int{}, map[peer.ID]int{}
+	}
+	return k
+}
+
+// arrived counts a chunk of g from p at node i, whose type is ty, if ty checks g's header. The check
+// and the count are one step under k.mu, so a count is never made after the gate it waits for opened.
+func (k *pendingTrack) arrived(i int, ty *eip8529.Type, p peer.ID, g seacast.GroupID) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if ty.Authenticable(g) {
+		return
+	}
+	if k.held[i][p] == nil {
+		k.held[i][p] = map[[32]byte]int{}
+	}
+	k.held[i][p][g.Key()]++
+	k.of[i][p]++
+	k.peak = max(k.peak, k.of[i][p])
+}
+
+// opened is the opening of node i's gate for the header of key: its copies leave the store.
+func (k *pendingTrack) opened(i int, key [32]byte) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for p, keys := range k.held[i] {
+		k.of[i][p] -= keys[key]
+		delete(keys, key)
+	}
+}
+
+// Peak is the most copies a node held of one sender at once.
+func (k *pendingTrack) Peak() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.peak
+}
+
 // newMemWoofNet is n such nodes, on a clock at slot 10, linked both ways along links, with set
-// changing node i's waggle.Config first, if set is not nil. It runs in t's bubble (synctest).
-func newMemWoofNet(t *testing.T, n int, links [][2]int, set func(i int, c *waggle.Config)) *memWoofNet {
+// changing node i's client checks and waggle.Config first, if set is not nil, and track, if not
+// nil, told of what the nodes defer. It runs in t's bubble (synctest).
+func newMemWoofNet(t *testing.T, n int, links [][2]int, track *pendingTrack, set func(i int, w *woofNode, c *waggle.Config)) *memWoofNet {
 	m := &memWoofNet{t: t, rec: &seacasttest.Record{}, ids: make([]peer.ID, n), bs: make([]*waggle.Binding, n),
 		ws: make([]*woofNode, n)}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -101,7 +160,12 @@ func newMemWoofNet(t *testing.T, n int, links [][2]int, set func(i int, c *waggl
 		w := &woofNode{checks: &clientChecks{}}
 		w.t = eip8529.New(eip8529.Config{Type: typeAggregate, Checks: w.checks, Clock: clock,
 			Gate: func(key [32]byte) {
-				go m.bs[i].Driver().Do(ctx, func(n *seacast.Node[peer.ID], now time.Time) { n.HeaderValidated(now, key) })
+				go func() {
+					m.bs[i].Driver().Do(ctx, func(n *seacast.Node[peer.ID], now time.Time) { n.HeaderValidated(now, key) })
+					if track != nil {
+						track.opened(i, key)
+					}
+				}()
 			},
 			Violation: func(peer.ID, error) { m.violations.Add(1) }})
 		m.ws[i] = w
@@ -121,7 +185,7 @@ func newMemWoofNet(t *testing.T, n int, links [][2]int, set func(i int, c *waggl
 		cfg.Driver.Node.PendingPerPeer = seacast.DefaultLimits.PendingPerPeer // as in newWoofNet
 		cfg.Driver.Node.NodeID = waggle.DefaultNodeID(m.ids[i])
 		if set != nil {
-			set(i, &cfg)
+			set(i, w, &cfg)
 		}
 		b, err := waggle.New(nil, nil, cfg)
 		if err != nil {
@@ -134,6 +198,9 @@ func newMemWoofNet(t *testing.T, n int, links [][2]int, set func(i int, c *waggl
 		for _, d := range [][2]int{l, {l[1], l[0]}} {
 			a, b := d[0], d[1]
 			s := eipLink{from: m.bs[a], to: m.bs[b], fromID: m.ids[a], toID: m.ids[b], refused: &m.refused}
+			if track != nil {
+				s.arrived = func(p peer.ID, g seacast.GroupID) { track.arrived(b, m.ws[b].t, p, g) }
+			}
 			if err := m.bs[a].Driver().LinkUp(ctx, m.ids[b], s); err != nil {
 				t.Fatal(err)
 			}
@@ -207,7 +274,7 @@ func TestEIP8529MemDelivers(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				m := newMemWoofNet(t, c.n, c.links, nil)
+				m := newMemWoofNet(t, c.n, c.links, nil, nil)
 				proof := make([]byte, 100_000)
 				for i := range proof {
 					proof[i] = byte(i*31 + i/251)
