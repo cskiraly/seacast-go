@@ -1,7 +1,57 @@
 # Changelog
 
 This file says what each release of seacast-go changed. The bindings are modules of their own, tagged
-`bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release. The dates are the tags'.
+`bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release, and a binding released
+alone has a section of its own. The dates are the tags'.
+
+## bindings/waggle v0.6.0 (2026-12-08)
+
+bindings/waggle v0.6.0 runs a node in EIP-8529's message format, and adds package `eip8529`, EIP-8529's aggregate as
+an object type of the binding. It requires v0.8.1, whose node waits for a group's gate before it asks for the
+group's chunks, and sukunrt/go-waggle at 7c26a9dc20d1, as v0.5.0 did. `github.com/golang/snappy` is now a direct
+requirement. The core and the other bindings have no release with it.
+
+`Config.Wire`, a `WireFormat`, picks the format of the binding's topics. `WireSEACAST`, the default, is v0.5.0's. With
+`WireEIP8529` each message is an ObjectPieces that names its aggregate by the type's objectID and carries a
+ProofChunkMetadata (`Metadata`, `ParseMetadata`, `MetadataLen`, `MaxPieces`) and a chunk's pieces, either or both. A
+node in that format runs one attached type alone, which implements `ObjectIDs`, without relations and with no control
+topic; `New` returns `ErrWire` for any other configuration. A peer's stream of the topic stands for its JOIN and GRAFT,
+and the node's JOIN, GRAFT, PRUNE, standing WANTs and probes are not written. The binding writes a chunk to a peer once,
+and keeps what it told and sent each peer until the type no longer tracks the group. A type drops a message without a
+fault with `ErrIgnore` (EIP-8529's IGNORE).
+
+EIP-8529's REJECTs that depend on what a peer told and sent before (a have that lacks a chunk the peer announced, a
+chunk it sent before, a request of a chunk it announced or sent) are counted by default, within a connection and
+across (`EIP8529Counts`, from `(*Binding).EIP8529Counts`), and the repeated chunk is dropped, since the binding can't
+tell which connection a message came on. `Config.EIP8529Rejects` makes them violations. The package doc lists where
+the binding and package `eip8529` depart from EIP-8529.
+
+Package `eip8529` is new. Its `Type` (`New`) is EIP-8529's aggregate as an object type and an `ObjectIDs`: a group is an
+aggregate, named by its `AggregateID` (`ParseID`), and its 64 chunks are the proof's. The type checks each header with
+the client's checks (`Checks`), holds the first valid header per slot and aggregator, holds back an aggregate's chunks
+while its header is under check, verifies each chunk's branch against the header's root, and decodes the proof once the
+node holds all 64 chunks (an `Aggregate`, in `EventDecoded`). `Type.Publish` publishes the aggregator's aggregate
+through the binding's driver. The package also has EIP-8529's proof chunking and commitment (`Chunks`, `ChunkLen`,
+`Join`, `ProofChunksRoot`, `NewTree`, `Tree`, `Branch`, `Root`, `VerifyBranch`), the SSZ forms of its messages' fields
+(`Header`, `ParseHeader`, `ProofChunk`, `ParseChunk`, `Piece`, `ParsePiece`, `DecodePieces`, `EncodePieces`,
+`MaxCompressedLen`, `MaxMessageLen`, `ErrMalformed`), and the slot clock of the tracking window (`Clock`,
+`InclusionDelay`). Its `Config` has these hooks for the host:
+- `Gate`, called when a header's check ended: the host has the node run `HeaderValidated` for the key. The chunks
+  that arrive while the gate is closed wait in the node's deferred store, which the node's
+  `seacast.Config.PendingPerPeer` bounds; with 0 they are lost, since a peer sends a chunk once.
+- `Violation`, told of a peer whose header failed the client's check after the binding took the message.
+- `Retained`, told of each chunk of an aggregate the first time `Verify` accepts it, a chunk that waited for its
+  header's check included, and not of the aggregator's own chunks. An aggregate's `EventDecoded` comes after the
+  `Retained` of each of its chunks.
+
+`Type.Publish` refuses, with `ErrAlreadyTracked`, an aggregate whose header the type holds already: a peer's that
+passed its checks, or its own from an earlier `Publish` whose chunks the driver took. A `Publish` whose driver call
+failed may be made again. An aggregate the type tracks without its header is published, and the node then reports no
+event for what it had received of it, so a host that records what it receives ends that record itself.
+
+`Config` gains `Wire` and `EIP8529Rejects`, so unkeyed literals of it no longer compile.
+
+Bindings: `bindings/waggle/v0.6.0`, requiring v0.8.1.
 
 ## v0.8.1 (2026-12-08)
 
