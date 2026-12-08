@@ -62,8 +62,8 @@ func TestMixed(t *testing.T) {
 // before the relink (send-once per peer); a header may come again after the relink. Under each
 // profile, with a source of each kind, and with either of the pair held. Their package keeps every
 // later message of an aggregate while its header is under check, so theirs held takes one chunk
-// before the cut. Ours held may take every chunk before it, since our core asks during a header's
-// check; the variant then skips, until the core holds those asks at the gate.
+// before the cut. Ours held does too: our core asks nothing of a group while its header is under
+// check, and with one ask per peer it asked for one chunk before.
 func TestRelink(t *testing.T) {
 	for _, p := range profiles {
 		for _, srcOurs := range []bool{true, false} {
@@ -129,14 +129,6 @@ func TestRelink(t *testing.T) {
 					}
 					chunks := crossed()
 					switch {
-					case holdOurs && before == eip8529.TotalChunks && chunks == 0:
-						// Our node asks during a header's check: with one ask per peer, a deferred
-						// chunk's arrival frees the peer and the take-up asks for the next index (the
-						// asks logged above, "refill"). So it can hold every chunk before the cut,
-						// leaving the new link nothing to carry. Once the core holds those asks at the
-						// gate, the new link must carry a chunk here too: remove this case then.
-						t.Skipf("the core's take-up asked every chunk during the header check (%v took %d of %v's before "+
-							"the cut); remove once the core holds those asks at the gate", tn.nodes[held], before, th)
 					case !alone && holdOurs:
 						t.Errorf("%v asked %v for no chunk in the second after the relink", tn.nodes[held], tn.nodes[done])
 					case !alone:
