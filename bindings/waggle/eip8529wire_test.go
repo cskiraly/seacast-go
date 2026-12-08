@@ -39,6 +39,7 @@ type woofType struct {
 	told        atomic.Int32 // Told calls
 	parses      atomic.Int32 // Parse calls
 	groups      atomic.Int32 // Group calls: a type's per-sender rules record there
+	kept        atomic.Int32 // Take's keeps that ran: what a piece brings, recorded
 	// onWrite, when set, runs once, inside the next Write: what another writer does meanwhile.
 	onWrite atomic.Pointer[func()]
 }
@@ -105,6 +106,14 @@ func (w *woofType) Read(_ peer.ID, g seacast.GroupID, attachment, pieces []byte)
 		return seacast.Chunk{}, false, wire.ErrViolation
 	}
 	return seacast.Chunk{Group: g, Index: binary.BigEndian.Uint32(pieces), Data: slices.Clone(pieces[4:])}, true, nil
+}
+
+func (w *woofType) Take(p peer.ID, g seacast.GroupID, pieces []byte) (seacast.Chunk, bool, func(), error) {
+	c, admit, err := w.Read(p, g, nil, pieces)
+	if !admit {
+		return c, false, nil, err
+	}
+	return c, true, func() { w.kept.Add(1) }, err
 }
 
 func (w *woofType) Offerable(seacast.GroupID) bool { return !w.unofferable.Load() }
@@ -318,12 +327,13 @@ func TestEIP8529Rejects(t *testing.T) {
 		{"a request of the chunk it carries", nil, md(g, 0, 0b1000, 3), true, true, counts{}},
 	} {
 		for _, rejects := range []bool{true, false} {
-			b, _ := woofBinding(t, rejects)
+			b, w := woofBinding(t, rejects)
 			for _, op := range c.before {
 				if _, err := waggle.DecodeEIP(b, peerP, op); err != nil {
 					t.Fatalf("%s: before: %v", c.name, err)
 				}
 			}
+			kept := w.kept.Load()
 			msgs, err := waggle.DecodeEIP(b, peerP, c.op)
 			want := c.violates
 			if !rejects {
@@ -331,6 +341,12 @@ func TestEIP8529Rejects(t *testing.T) {
 			}
 			if got := errors.Is(err, wire.ErrViolation); got != want {
 				t.Errorf("%s, EIP8529Rejects %t: %v, want a violation %t", c.name, rejects, err, want)
+			}
+			// What a piece brings (its header) is kept only with a message that stands and a chunk
+			// the peer didn't send before.
+			wantKept := len(c.op.GetPieces()) != 0 && err == nil && c.counted.repeated == 0
+			if got := w.kept.Load() != kept; got != wantKept {
+				t.Errorf("%s, EIP8529Rejects %t: the piece kept %t, want %t", c.name, rejects, got, wantKept)
 			}
 			n := b.EIP8529Counts()
 			got := counts{n.Shrunk, n.Repeated, n.Requested}

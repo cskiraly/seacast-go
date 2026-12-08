@@ -14,9 +14,9 @@ import (
 // Publish is the aggregator's side: it publishes the aggregate of signed, a SignedAggregateHeader
 // whose proof_chunks_root is ProofChunksRoot(proof), as the 64 chunks of proof through d, the
 // driver of the binding that runs the type. The node holds the header from then on, and sends it
-// with the first chunk to each peer. It returns the aggregate's id.
+// with the first chunk to each peer not known to hold it. It returns the aggregate's id.
 //
-// The header is held before d takes the chunks, so that the first written to each peer carries it,
+// The header is held before d takes the chunks, so that the first written to such a peer carries it,
 // and it stays held if d refuses them or ctx ends first: it is the aggregator's own, signed once for
 // its slot, and Publish takes it again.
 func (t *Type) Publish(ctx context.Context, d *driver.Driver[peer.ID], signed, proof []byte) (AggregateID, seacast.PublishResult, error) {

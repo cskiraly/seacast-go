@@ -323,11 +323,13 @@ func TestHeaderOutcomes(t *testing.T) {
 	}
 
 	// d's and e's checks end after their seats' windows, before the type swept: d's header passes and
-	// isn't held, e's fails and its sender is reported; no gate opens.
-	d, e := newAgg(10, 6, 500), newAgg(10, 7, 500)
-	gd, ge := g.group(t, "p", d), g.group(t, "p", e)
+	// isn't held, e's fails and its sender is reported; no gate opens. f's check, from s, is still
+	// on when the type sweeps; it fails then, and s is still reported.
+	d, e, f := newAgg(10, 6, 500), newAgg(10, 7, 500), newAgg(10, 8, 500)
+	gd, ge, gf := g.group(t, "p", d), g.group(t, "p", e), g.group(t, "s", f)
 	g.read(t, "p", gd, d.piece(0, true))
 	g.read(t, "p", ge, e.piece(0, true))
+	g.read(t, "s", gf, f.piece(0, true))
 	*g.now = g.cfg.Clock.Genesis.Add(13*12*time.Second + 500*time.Millisecond + time.Nanosecond)
 	g.opened = nil
 	g.answer(t, nil)
@@ -336,13 +338,61 @@ func TestHeaderOutcomes(t *testing.T) {
 	_, held := g.held[seat{10, 6}]
 	checking := len(g.checking)
 	g.mu.Unlock()
-	if held || checking != 0 || len(g.opened) != 0 || !slices.Equal(g.blamed, []peer.ID{"p", "p"}) || g.Offerable(gd) {
-		t.Errorf("checks that ended after their window: d held %v, %d checks, opened %v, blamed %v, d offerable %v",
+	if held || checking != 1 || len(g.opened) != 0 || !slices.Equal(g.blamed, []peer.ID{"p", "p"}) || g.Offerable(gd) {
+		t.Errorf("checks that ended after their window: d held %v, %d checks (want f's), opened %v, blamed %v, d offerable %v",
 			held, checking, g.opened, g.blamed, g.Offerable(gd))
 	}
 	g.group(t, "p", newAgg(13, 6, 500)) // its sweep
-	if g.Live(gd) || g.Live(ge) {
+	if g.Live(gd) || g.Live(ge) || g.Live(gf) {
 		t.Error("an aggregate tracked after its window and a sweep")
+	}
+	g.answer(t, errors.New("bad signature"))
+	if !slices.Equal(g.blamed, []peer.ID{"p", "p", "s"}) || len(g.opened) != 0 {
+		t.Errorf("a check that failed after the sweep: blamed %v, opened %v", g.blamed, g.opened)
+	}
+}
+
+// TestTakeKeepsNothing: Take records nothing of a piece until its keep runs. A header it carries is
+// checked only then, its sender is taken to hold a header held only then, and a headerless chunk
+// during a check has nothing to keep. A header whose keep runs after the group's header came to be
+// held isn't checked again; its sender holds it.
+func TestTakeKeepsNothing(t *testing.T) {
+	g := newGated()
+	a := newAgg(10, 3, 1000)
+	gr := g.group(t, "p", a)
+	holds := func(p peer.ID) bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.groups[gr].holders[p]
+	}
+	c0, admit, keep, err := g.Take("p", gr, a.piece(0, true))
+	if err != nil || !admit || keep == nil || len(g.f.checks) != 0 || !g.Authenticable(gr) {
+		t.Fatalf("a piece with a header, taken: admit %v, keep %v, %v, %d checks, authenticable %v",
+			admit, keep != nil, err, len(g.f.checks), g.Authenticable(gr))
+	}
+	keep()
+	if len(g.f.checks) != 1 || g.Authenticable(gr) || g.Verify(c0) != seacast.VerdictDefer {
+		t.Fatalf("kept: %d checks, authenticable %v, chunk 0 %v", len(g.f.checks), g.Authenticable(gr), g.Verify(c0))
+	}
+	if _, admit, keep, err := g.Take("q", gr, a.piece(1, false)); err != nil || !admit || keep != nil {
+		t.Errorf("a headerless chunk during the check: admit %v, keep %v, %v", admit, keep != nil, err)
+	}
+	_, admit, keepR, err := g.Take("r", gr, a.piece(2, true))
+	if err != nil || !admit || keepR == nil {
+		t.Fatalf("r's piece with the header during the check: admit %v, keep %v, %v", admit, keepR != nil, err)
+	}
+	g.answer(t, nil)
+	keepR()
+	if len(g.f.checks) != 0 || !holds("r") {
+		t.Errorf("r's header kept once p's passed: %d checks, r holds %v", len(g.f.checks), holds("r"))
+	}
+	_, admit, keep, err = g.Take("s", gr, a.piece(3, false))
+	if err != nil || !admit || keep == nil || holds("s") {
+		t.Fatalf("s's chunk with the header held, taken: admit %v, keep %v, %v, s holds %v", admit, keep != nil, err, holds("s"))
+	}
+	keep()
+	if !holds("s") {
+		t.Error("s's chunk kept, but s doesn't hold the header")
 	}
 }
 

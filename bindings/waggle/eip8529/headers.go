@@ -99,12 +99,18 @@ func (t *Type) verify(s seat, c *candidate) {
 //     peer's header.
 //
 // A check whose seat's window ended meanwhile is dropped with it, whether or not the type swept it:
-// no header is held and no gate opens, and a header that failed is still reported.
+// no header is held and no gate opens. The copies that wait for it in the node's deferred store go
+// at the node's heartbeat once their group expires or their slot leaves the live window. A header
+// that failed is reported whatever became of its check: swept, or ended by a header the seat came
+// to hold.
 func (t *Type) checked(s seat, c *candidate, err error) {
 	t.mu.Lock()
 	sc := t.checking[s]
 	if sc == nil || sc.cur != c {
 		t.mu.Unlock()
+		if err != nil && t.cfg.Violation != nil {
+			t.cfg.Violation(c.from, err)
+		}
 		return
 	}
 	if t.ended(s.slot, t.cfg.Clock.Now()) {

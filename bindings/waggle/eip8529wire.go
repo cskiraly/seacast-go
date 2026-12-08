@@ -58,6 +58,13 @@ type ObjectIDs interface {
 	// Live says whether g is still tracked, to EIP-8529's deadline. The binding forgets what it
 	// keeps of g, and writes nothing more of it, once it isn't.
 	Live(g seacast.GroupID) bool
+	// Take is Read in two steps, which the binding uses in its place: the chunk of g that p sent
+	// with pieces, after the type's checks, recording nothing, and keep, nil if there is nothing to
+	// record, which records what the piece brings (a header to check, p as holding the header).
+	// EIP-8529 keeps a header only if the chunk it came with passes every check, so the binding
+	// calls keep only once the message stands and its chunk isn't one p sent before, and before
+	// the node sees the chunk.
+	Take(p peer.ID, g seacast.GroupID, pieces []byte) (c seacast.Chunk, admit bool, keep func(), err error)
 }
 
 // MaxPieces is the chunks a ProofChunkMetadata has room for: indices 0 to 63.
@@ -553,8 +560,9 @@ func (e *eipWire) decode(p peer.ID, op *pb.ObjectPieces) ([]wire.Message, error)
 		return nil, ErrMismatch
 	}
 	var chunk *seacast.Chunk
+	var keep func()
 	if len(pieces) != 0 {
-		c, admit, err := e.ids.Read(p, g, nil, pieces)
+		c, admit, k, err := e.ids.Take(p, g, pieces)
 		switch {
 		case err != nil:
 			return nil, err
@@ -563,7 +571,7 @@ func (e *eipWire) decode(p peer.ID, op *pb.ObjectPieces) ([]wire.Message, error)
 		case admit && c.Index >= MaxPieces:
 			return nil, fmt.Errorf("%w: waggle: chunk %d of a ProofChunkMetadata's 64", wire.ErrViolation, c.Index)
 		case admit:
-			chunk = &c
+			chunk, keep = &c, k
 		}
 		e.ids.Told(g, p) // a piece the type read: p holds the group's header
 	}
@@ -613,7 +621,9 @@ func (e *eipWire) decode(p peer.ID, op *pb.ObjectPieces) ([]wire.Message, error)
 		}
 	}
 	if repeated || repeatedAcross {
-		chunk = nil // the peer sent it before
+		chunk = nil // the peer sent it before: dropped, and the header it came with isn't kept
+	} else if keep != nil {
+		keep()
 	}
 	var msgs []wire.Message
 	if chunk != nil {

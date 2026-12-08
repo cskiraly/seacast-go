@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/libp2p/go-libp2p/core/peer"
+
 	seacast "github.com/cskiraly/seacast-go"
 )
 
@@ -59,7 +61,8 @@ func TestPublish(t *testing.T) {
 }
 
 // TestPublishEndsChecks: an aggregator that publishes while a header of its seat is under check
-// holds its own; the gates the check closed open, and the check's end changes nothing.
+// holds its own; the gates the check closed open, and the check's end opens nothing more, though a
+// header that failed is still reported (a REJECT, whatever became of its check).
 func TestPublishEndsChecks(t *testing.T) {
 	g := newGated()
 	a, b := newAgg(10, 4, 500), newAgg(10, 4, 600)
@@ -73,7 +76,7 @@ func TestPublishEndsChecks(t *testing.T) {
 		t.Fatalf("published during a's check, with b's next: opened %v, a live %v, b offerable %v", g.opened, g.Live(ga), g.Offerable(gb))
 	}
 	g.answer(t, errors.New("bad signature"))
-	if len(g.opened) != 2 || len(g.blamed) != 0 || len(g.f.checks) != 0 {
+	if len(g.opened) != 2 || !slices.Equal(g.blamed, []peer.ID{"p"}) || len(g.f.checks) != 0 {
 		t.Errorf("a's check ended after the publish: opened %v, blamed %v, %d checks", g.opened, g.blamed, len(g.f.checks))
 	}
 }
