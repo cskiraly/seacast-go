@@ -116,16 +116,19 @@ func TestNodeFirstPullGatedNeverAsks(t *testing.T) {
 	}
 }
 
-// asksIn is the asks among a peer's written entries, joined as the tests join entries: what the
-// node asked of the peer, without the announcements of what it came to hold.
+// asksIn is the asks among a peer's written entries, each entry's items taken one by one (describe
+// joins them with spaces): what the node asked of the peer, without the announcements of what it
+// came to hold, also where one entry carries both.
 func asksIn(got []string) string {
 	var asks []string
 	for _, e := range got {
-		if strings.HasPrefix(e, "ask:") {
-			asks = append(asks, e)
+		for _, f := range strings.Fields(e) {
+			if strings.HasPrefix(f, "ask:") {
+				asks = append(asks, f)
+			}
 		}
 	}
-	return strings.Join(asks, " | ")
+	return strings.Join(asks, " ")
 }
 
 // TestNodeFirstPullOneAskDuringCheck: with one ask per peer, B offers chunks 0 to 3 of g with no
@@ -210,27 +213,40 @@ func TestNodeFirstPullRetryDuringCheck(t *testing.T) {
 // TestNodeFirstPullRetryMeetsGate: B offers chunks 0 and 1 of g with no header known, the node asks
 // B for both, and C offers chunk 1 within the window. Then g's gate shuts with nothing of g arriving,
 // so only the retries meet it. GroupKnown opens a gate only if something met it closed: it opens
-// this one, and the opening asks C for chunk 1.
+// this one, and the opening asks C for chunk 1. Where g's shape comes while the gate is still shut,
+// that GroupKnown opens nothing and keeps the mark, so the one after the gate opened still opens it.
 func TestNodeFirstPullRetryMeetsGate(t *testing.T) {
-	r, g, names := firstPullRig(t, false)
-	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
-	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0 ask:g/1" {
-		t.Fatalf("B offered g[0 1] with no header known; written to B %q, want the two asks", got)
-	}
-	r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
-	r.drain("C", names)
-	r.gateShut = true
-	r.advance(300 * time.Millisecond) // the retries were due at 200 ms; B's promises run to 400 ms
-	for _, p := range []string{"B", "C"} {
-		if got := r.drain(p, names); len(got) != 0 {
-			t.Fatalf("the retries at the closed gate; written to %s %q, want nothing", p, got)
+	for _, early := range []bool{false, true} {
+		r, g, names := firstPullRig(t, false)
+		r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+		if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0 ask:g/1" {
+			t.Fatalf("B offered g[0 1] with no header known; written to B %q, want the two asks", got)
 		}
-	}
-	r.gateShut = false
-	r.n.GroupKnown(r.now, g)
-	r.written()
-	if got := strings.Join(r.drain("C", names), " | "); got != "ask:g/1" {
-		t.Fatalf("GroupKnown after the retries met the gate; written to C %q, want the ask of chunk 1", got)
+		r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
+		r.drain("C", names)
+		r.gateShut = true
+		r.advance(300 * time.Millisecond) // the retries were due at 200 ms; B's promises run to 400 ms
+		for _, p := range []string{"B", "C"} {
+			if got := r.drain(p, names); len(got) != 0 {
+				t.Fatalf("the retries at the closed gate; written to %s %q, want nothing", p, got)
+			}
+		}
+		if early {
+			r.n.GroupKnown(r.now, g)
+			r.written()
+			for _, p := range []string{"B", "C"} {
+				if got := r.drain(p, names); len(got) != 0 {
+					t.Fatalf("GroupKnown with the gate still shut; written to %s %q, want nothing", p, got)
+				}
+			}
+		}
+		r.gateShut = false
+		r.n.GroupKnown(r.now, g)
+		r.written()
+		if got := strings.Join(r.drain("C", names), " | "); got != "ask:g/1" {
+			t.Fatalf("GroupKnown after the retries met the gate (an earlier one at the shut gate: %v); written to C %q, want the ask of chunk 1",
+				early, got)
+		}
 	}
 }
 
@@ -239,38 +255,48 @@ func TestNodeFirstPullRetryMeetsGate(t *testing.T) {
 // and the retry finds every announcer parked and arms the last resort, PROMISE on. Then a header of
 // g is under check (one that came with another peer's chunk). The last resort's timer fires during
 // the check and asks nobody. The gate's opening retries chunk 0, which arms the last resort again,
-// and that asks B.
+// and that asks B. The opening is HeaderValidated, which retries the ledger of every group offered
+// under its root, or GroupKnown, which opens only a gate something met closed: here the last resort
+// alone met it.
 func TestNodeFirstPullLastResortDuringCheck(t *testing.T) {
-	r, g, names := firstPullRig(t, false, func(c *Config) { c.ParkTTL, c.LastResort = 30*time.Second, true })
-	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
-	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0" {
-		t.Fatalf("B offered g[0] with no header known; written to B %q, want the ask", got)
-	}
-	r.advance(500 * time.Millisecond) // the promise breaks at 400 ms, and the retry arms the last resort
-	if !r.n.promises.Parked("B", g, r.now) || r.n.lastResorts.Armed(g, 0) == 0 {
-		t.Fatalf("at 500 ms: B parked %v, the last resort armed %v; want both",
-			r.n.promises.Parked("B", g, r.now), r.n.lastResorts.Armed(g, 0) != 0)
-	}
-	if got := r.drain("B", names); len(got) != 0 {
-		t.Fatalf("at 500 ms; written to B %q, want nothing", got)
-	}
-	r.gateShut = true
-	r.advance(500 * time.Millisecond) // the last resort's timer fires at 800 ms
-	if got := r.drain("B", names); len(got) != 0 {
-		t.Fatalf("the last resort during the check; written to B %q, want nothing", got)
-	}
-	if r.n.lastResorts.Armed(g, 0) != 0 {
-		t.Fatal("the last resort is still armed after its timer fired at the closed gate")
-	}
+	for _, known := range []bool{false, true} {
+		r, g, names := firstPullRig(t, false, func(c *Config) { c.ParkTTL, c.LastResort = 30*time.Second, true })
+		r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+		if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0" {
+			t.Fatalf("B offered g[0] with no header known; written to B %q, want the ask", got)
+		}
+		r.advance(500 * time.Millisecond) // the promise breaks at 400 ms, and the retry arms the last resort
+		if !r.n.promises.Parked("B", g, r.now) || r.n.lastResorts.Armed(g, 0) == 0 {
+			t.Fatalf("at 500 ms: B parked %v, the last resort armed %v; want both",
+				r.n.promises.Parked("B", g, r.now), r.n.lastResorts.Armed(g, 0) != 0)
+		}
+		if got := r.drain("B", names); len(got) != 0 {
+			t.Fatalf("at 500 ms; written to B %q, want nothing", got)
+		}
+		r.gateShut = true
+		r.advance(500 * time.Millisecond) // the last resort's timer fires at 800 ms
+		if got := r.drain("B", names); len(got) != 0 {
+			t.Fatalf("the last resort during the check; written to B %q, want nothing", got)
+		}
+		if r.n.lastResorts.Armed(g, 0) != 0 {
+			t.Fatal("the last resort is still armed after its timer fired at the closed gate")
+		}
 
-	r.gateShut = false
-	r.n.HeaderValidated(r.now, g.Key())
-	r.written()
-	if r.n.lastResorts.Armed(g, 0) == 0 {
-		t.Fatal("the gate's opening didn't arm the last resort again")
-	}
-	r.advance(500 * time.Millisecond)
-	if got := r.drain("B", names); asksIn(got) != "ask:g/0" {
-		t.Fatalf("the last resort after the opening; written to B %q, want the ask of chunk 0", got)
+		r.gateShut = false
+		opening := "HeaderValidated"
+		if known {
+			opening = "GroupKnown"
+			r.n.GroupKnown(r.now, g)
+		} else {
+			r.n.HeaderValidated(r.now, g.Key())
+		}
+		r.written()
+		if r.n.lastResorts.Armed(g, 0) == 0 {
+			t.Fatalf("the gate's opening (%s) didn't arm the last resort again", opening)
+		}
+		r.advance(500 * time.Millisecond)
+		if got := r.drain("B", names); asksIn(got) != "ask:g/0" {
+			t.Fatalf("the last resort after the opening (%s); written to B %q, want the ask of chunk 0", opening, got)
+		}
 	}
 }

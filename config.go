@@ -415,7 +415,14 @@ type ObjectType interface {
 	// Verify is level 1, T.verify(c, T.header_of(c)): VerdictDefer while c's gate is closed. A host
 	// whose own checks drop a chunk without a fault for its sender answers VerdictIgnore.
 	Verify(c Chunk) Verdict
-	// Authenticable says whether g's chunks can be checked now: its gate is open.
+	// Authenticable says whether g's chunks can be checked now: its gate is open. The node asks for
+	// none of g's chunks while the gate is closed (seacast.md §4.2), and leaves what was offered
+	// meanwhile to the gate's opening, so a type whose gate closes tells the node when it opens
+	// again: Node.HeaderValidated, Node.GroupKnown or Node.BlockInstalled. Two asks don't wait for
+	// the gate. The node reads it when it chooses an ask, not when the writer sends the ask, so a
+	// gate that closes in between gets the ask, and its answer waits in the deferred store
+	// (Config.PendingPerPeer). A claim's probe, for a group that completed and whose later decode
+	// duty runs, reads no gate.
 	Authenticable(g GroupID) bool
 }
 

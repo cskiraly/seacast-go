@@ -258,11 +258,13 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 // router). What named an index of g the count has not goes (drop_beyond). Then, if something met
 // g's gate closed, the gate opens, as at on_header_validated for g alone: its kept copies go back in
 // GateWork. A gate nothing met opens nothing and retries no ledger, as in the gossipsub binding: a
-// type whose gate never closed tells the node the count, not an opening.
+// type whose gate never closed tells the node the count, not an opening. A gate still closed opens
+// nothing either, and keeps its mark: the GroupKnown or HeaderValidated of its opening asks what met
+// it.
 func (n *Node[P]) GroupKnown(now time.Time, g GroupID) GateWork[P] {
 	n.now = now
 	n.dropBeyond(g)
-	if !n.met[g] {
+	if !n.met[g] || !n.authenticable(g) {
 		return GateWork[P]{}
 	}
 	delete(n.met, g)
@@ -284,10 +286,19 @@ func (n *Node[P]) gateGroups(root [32]byte, gate func(GroupID) bool) []GroupID {
 	return gs
 }
 
-// meetGate records that something met g's closed gate, so that its opening has work to do. With
-// Config.StartDelay, the node tracks g from then on: known_at(g), unless recorded.
+// meetGate records that a word of g, an offer or a copy, met g's closed gate, so that its opening has
+// work to do (markMet). With Config.StartDelay, the node tracks g from then on: known_at(g), unless
+// recorded.
 func (n *Node[P]) meetGate(g GroupID) {
 	n.noteKnown(g)
+	n.markMet(g)
+}
+
+// markMet records that something met g's closed gate, so that its opening has work to do: GroupKnown
+// opens only a gate met. It records no known_at(g), for what meets the gate without being a word of
+// g: a retry or the last resort (nodeRetryEnv.Authenticable), as seacast-rs's retry_offer records
+// none.
+func (n *Node[P]) markMet(g GroupID) {
 	if n.met == nil {
 		n.met = map[GroupID]bool{}
 	}

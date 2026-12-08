@@ -493,6 +493,48 @@ func TestStartDelayIdleKnown(t *testing.T) {
 	}
 }
 
+// TestStartDelayRetryShutGate: a retry that meets g's gate shut records no known_at(g), as
+// seacast-rs's retry_offer, which returns there, records none: a retry is no word of g. B offers
+// chunk 0 of g at t0, and the delay's end asks B for it at 100 ms. The gate shuts at 150 ms, and the
+// sweep at 160 ms takes B's lapsed offer (OfferTTL 150 ms) and known_at(g) with it. Chunk 0's retry,
+// one window after its ask, meets the gate shut. The gate opens at 400 ms, and C's offer of chunk 1
+// at 460 ms is the node's first word of g since the sweep: the delay starts again, and C is asked at
+// 560 ms, not at once.
+func TestStartDelayRetryShutGate(t *testing.T) {
+	g := rigGroup(1)
+	r, counts, _ := startRig(t, 100*time.Millisecond, Config{HostHeartbeat: true, OfferTTL: 150 * time.Millisecond})
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	r.advance(100 * time.Millisecond)
+	if got := r.asked("B", g); !slices.Equal(got, []string{"0"}) {
+		t.Fatalf("at 100 ms asked B for %v, want 0, for the start", got)
+	}
+	r.advance(50 * time.Millisecond)
+	r.gateShut = true
+	r.advance(10 * time.Millisecond)
+	r.n.Heartbeat(r.now, BeatSweep)
+	if _, ok := r.n.knownAt[g]; ok {
+		t.Fatal("the sweep at 160 ms kept known_at(g)")
+	}
+	r.advance(240 * time.Millisecond)
+	if counts["Retry"] == 0 {
+		t.Fatal("chunk 0's retry didn't run by 400 ms")
+	}
+	if got := r.asked("B", g); len(got) != 0 {
+		t.Fatalf("the retry at the shut gate asked B for %v, want nothing", got)
+	}
+	r.gateShut = false
+	r.n.GroupKnown(r.now, g)
+	r.advance(60 * time.Millisecond)
+	r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if got := r.asked("C", g); len(got) != 0 {
+		t.Fatalf("C's offer at 460 ms was asked at once (%v): the retry at the shut gate recorded known_at(g)", got)
+	}
+	r.advance(100 * time.Millisecond)
+	if got := r.asked("C", g); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("at 560 ms asked C for %v, want 1, for the start", got)
+	}
+}
+
 // TestStartDelayDraw: with AskRarest the delay's end asks the ledger in the order the node draws,
 // the rarest first: B alone offers 0 to 3 within the delay, and with each draw 0 the ledger 0, 1,
 // 2, 3 goes 1, 2, 3, 0, in three draws; the draw comes before the rarest first, as seacast-rs's

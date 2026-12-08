@@ -608,14 +608,16 @@ func (e nodeRetryEnv[P]) mayFirstAsk(g GroupID, i uint32) bool {
 }
 
 // Authenticable says whether g's gate is open (seacast.md §4.2). A closed gate is recorded as met
-// (meetGate), as an offer held back there is (nodeOfferEnv.Gated), so that its opening asks g's
+// (markMet), as an offer held back there is (nodeOfferEnv.Gated), so that its opening asks g's
 // ledger: HeaderValidated asks the ledger of the groups offered under its root whether met or not,
-// and GroupKnown only of a group met.
+// and GroupKnown only of a group met. Unlike the offer, a retry or the last resort is no word of g,
+// and records no known_at(g): after the sweep dropped it (forgetIdleKnown), a retry armed before
+// would start g's delay early for the next offer.
 func (e nodeRetryEnv[P]) Authenticable(g GroupID) bool {
 	if e.n.authenticable(g) {
 		return true
 	}
-	e.n.meetGate(g)
+	e.n.markMet(g)
 	return false
 }
 

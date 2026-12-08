@@ -70,7 +70,8 @@ func (n *Node[P]) noteClaim(g GroupID) {
 // ServeLimit, as a client may prefer a claimant it has pulled less from). The duty moves to
 // DEFER_WINDOW after, at the earliest; a probe its queue refuses gets no verdict, and the duty returns
 // to its own time. With no index lacking or no claimant connected there is no probe. It says whether
-// it made one.
+// it made one. It reads no gate: a group whose gate closed after it completed is probed all the same
+// (ObjectType.Authenticable).
 func (n *Node[P]) deferOnClaim(g GroupID) bool {
 	var lack []uint32
 	for i := range n.indexCount(g) {

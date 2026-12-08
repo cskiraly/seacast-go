@@ -7,7 +7,8 @@ import "time"
 // again: if the chunk is still missing and no ask of it is in flight, it asks the chunk's first
 // announcer it has not asked yet, or else the one it asked longest ago, passing over those parked,
 // tied or with an ask of it outstanding. Nothing is asked of a group whose gate is closed
-// (seacast.md §4.2): the gate's opening asks what was offered. The core decides whom to ask. The
+// (seacast.md §4.2): the gate's opening asks what was offered. The gate is read when the ask is
+// chosen, not when it is written (ObjectType.Authenticable). The core decides whom to ask. The
 // announcers' list and order, the park, the ties, the promises, the last resort, the sends and the
 // timers stay the binding's.
 
