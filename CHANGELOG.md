@@ -3,6 +3,43 @@
 This file says what each release of seacast-go changed. The bindings are modules of their own, tagged
 `bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release. The dates are the tags'.
 
+## v0.8.1 (2026-12-08)
+
+v0.8.1 makes the node wait for a group's gate at the two points where it asked for chunks without reading it: a retry
+(`retry_offer`) and the last resort (`ask_parked`). seacast.md §4.2 asks for nothing of a group before its type can
+check the group's chunks (`ObjectType.Authenticable`), and for what was offered meanwhile once it can. Before, three
+asks went out at a closed gate: a retry that came due while the group's header was under check, the take-up of
+`OneAskPerPeer` when a deferred chunk freed its sender, and a last resort armed before the header came. Their answers
+waited in the deferred store, within `Config.PendingPerPeer`, and were dropped beyond it. Now the retry and the last
+resort ask nothing at a closed gate and record that they met it, so that the gate's opening asks for the group's offers.
+Meeting the gate records no `known_at` of the group, as in seacast-rs's `retry_offer`, so a retry after the group's
+offers lapsed doesn't start `Config.StartDelay`'s clock. `LastResorts.AskParked` reads the gate when its env has an
+`Authenticable` method; the method is optional, so implementations of `LastResortEnv` keep compiling. The API is
+unchanged.
+
+`Node.GroupKnown` at a gate still closed now opens nothing and keeps its record that something met the gate, so that
+the `GroupKnown` of the opening asks for what waited. Before, the first call cleared the record and the second asked
+for nothing. `ObjectType.Authenticable`'s doc says that a type whose gate closes must tell the node when it opens,
+names the groups that `HeaderValidated`, `BlockInstalled` and `GroupKnown` each open, and says where the node reads the
+gate.
+
+Known limits:
+- The node reads the gate when it chooses an ask, not when the writer sends it. A gate that closes in between gets the
+  ask, and the answer waits in the deferred store as any copy that meets a closed gate does. seacast-rs reads the gate
+  at the same points.
+- A claim's probe, for a group that completed and whose later decode duty runs, reads no gate. No type in this module
+  has both a later decode duty and a gate that closes.
+- A retry or a last resort may ask while an opening waits for the host's `FinishGate`. The gate is open then, so §4.2
+  holds, but the ask may fetch a chunk whose kept copy the host is still resuming.
+- `GroupKnown` reads the gate, then the groups whose offers it asks for; a gate that closes in between opens nothing,
+  and the record is gone. `HeaderValidated` clears the record only of the groups whose offers it asks for, so a later
+  `GroupKnown` can count an opening (the `Gate` counter) that asks for nothing. No binding in this module calls
+  `GroupKnown`.
+
+`ObjectType.Authenticable`'s doc gives the first, second and fourth.
+
+Bindings: none; each still requires v0.8.0.
+
 ## v0.8.0 (2026-12-07)
 
 v0.8.0 adds the options a node needs to run as EIP-8529 (WOOF) describes, gives each choice that the protocol leaves
