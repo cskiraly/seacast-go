@@ -70,8 +70,9 @@
 //     nothing of a dropped message. A have only decides what the node pushes to that peer and asks
 //     of it.
 //   - A peer that sent any piece the type read, even one the type ignored, is taken to hold the
-//     header (Attached.Told), whereas EIP-8529 counts only a valid chunk. An honest peer holds the
-//     header of what it relays, and a peer that doesn't loses only the chunks it can't verify.
+//     header (Attached.Told), whereas, of what the peer sends, EIP-8529 counts only a non-empty have
+//     and a valid chunk. An honest peer holds the header of what it relays, and a peer that doesn't
+//     loses only the chunks it can't verify.
 //
 // This package's name is also go-waggle's, so a program that imports both names one of them, as
 // this package names go-waggle:
