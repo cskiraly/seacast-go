@@ -499,7 +499,7 @@ func TestStartDelayIdleKnown(t *testing.T) {
 // sweep at 160 ms takes B's lapsed offer (OfferTTL 150 ms) and known_at(g) with it. Chunk 0's retry,
 // one window after its ask, meets the gate shut. The gate opens at 400 ms, and C's offer of chunk 1
 // at 460 ms is the node's first word of g since the sweep: the delay starts again, and C is asked at
-// 560 ms, not at once.
+// 560 ms, not before, not even at 559 ms.
 func TestStartDelayRetryShutGate(t *testing.T) {
 	g := rigGroup(1)
 	r, counts, _ := startRig(t, 100*time.Millisecond, Config{HostHeartbeat: true, OfferTTL: 150 * time.Millisecond})
@@ -515,9 +515,10 @@ func TestStartDelayRetryShutGate(t *testing.T) {
 	if _, ok := r.n.knownAt[g]; ok {
 		t.Fatal("the sweep at 160 ms kept known_at(g)")
 	}
+	retries := counts["Retry"] // the sweep's own count, if any: the timer's retry comes after it
 	r.advance(240 * time.Millisecond)
-	if counts["Retry"] == 0 {
-		t.Fatal("chunk 0's retry didn't run by 400 ms")
+	if counts["Retry"] == retries {
+		t.Fatal("chunk 0's retry timer didn't run between the sweep and 400 ms")
 	}
 	if got := r.asked("B", g); len(got) != 0 {
 		t.Fatalf("the retry at the shut gate asked B for %v, want nothing", got)
@@ -529,7 +530,11 @@ func TestStartDelayRetryShutGate(t *testing.T) {
 	if got := r.asked("C", g); len(got) != 0 {
 		t.Fatalf("C's offer at 460 ms was asked at once (%v): the retry at the shut gate recorded known_at(g)", got)
 	}
-	r.advance(100 * time.Millisecond)
+	r.advance(99 * time.Millisecond)
+	if got := r.asked("C", g); len(got) != 0 {
+		t.Fatalf("at 559 ms asked C for %v, want nothing: the delay runs to 560 ms", got)
+	}
+	r.advance(time.Millisecond)
 	if got := r.asked("C", g); !slices.Equal(got, []string{"1"}) {
 		t.Fatalf("at 560 ms asked C for %v, want 1, for the start", got)
 	}

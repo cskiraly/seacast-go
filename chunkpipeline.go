@@ -260,7 +260,7 @@ func (n *Node[P]) openGate(root [32]byte, commits, gate func(GroupID) bool, grou
 // GateWork. A gate nothing met opens nothing and retries no ledger, as in the gossipsub binding: a
 // type whose gate never closed tells the node the count, not an opening. A gate still closed opens
 // nothing either, and keeps its mark: the GroupKnown or HeaderValidated of its opening asks what met
-// it.
+// it. ObjectType.Authenticable says where the mark falls short.
 func (n *Node[P]) GroupKnown(now time.Time, g GroupID) GateWork[P] {
 	n.now = now
 	n.dropBeyond(g)

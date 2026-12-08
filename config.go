@@ -417,12 +417,24 @@ type ObjectType interface {
 	Verify(c Chunk) Verdict
 	// Authenticable says whether g's chunks can be checked now: its gate is open. The node asks for
 	// none of g's chunks while the gate is closed (seacast.md §4.2), and leaves what was offered
-	// meanwhile to the gate's opening, so a type whose gate closes tells the node when it opens
-	// again: Node.HeaderValidated, Node.GroupKnown or Node.BlockInstalled. Two asks don't wait for
-	// the gate. The node reads it when it chooses an ask, not when the writer sends the ask, so a
-	// gate that closes in between gets the ask, and its answer waits in the deferred store
-	// (Config.PendingPerPeer). A claim's probe, for a group that completed and whose later decode
-	// duty runs, reads no gate.
+	// meanwhile to the gate's opening. So a type whose gate closes tells the node when it opens
+	// again, by a call that covers g: Node.HeaderValidated for the groups, other than the payload's,
+	// whose key is the header's root; Node.BlockInstalled for the group the block commits; or
+	// Node.GroupKnown for g alone, which opens only a gate something met closed.
+	//
+	// The node reads the gate when it chooses an ask: on an offer, as it collects the candidates, and
+	// at a retry or a last resort. It doesn't read it again when the host's SelectOffers chooses
+	// among the candidates, nor when the writer sends the ask. A gate that closes in between gets
+	// the ask, and the answer is kept as any copy that meets a closed gate: in the deferred store
+	// within Config.PendingPerPeer, and beyond it dropped, its sender tied. A claim's probe, for a
+	// group that completed and whose later decode duty runs, reads no gate.
+	//
+	// GroupKnown's mark has two limits, on a path no binding in this module calls. GroupKnown reads
+	// the gate, then the groups whose ledger it asks; a gate that closes in between opens nothing,
+	// and the mark is gone, so the offers wait for a retry that meets the gate again, or for an
+	// opening by HeaderValidated or BlockInstalled. HeaderValidated clears the mark only of the groups
+	// whose ledger it asks: a group whose offers lapsed keeps it, and a later GroupKnown counts an
+	// opening (the Gate counter) that asks nothing.
 	Authenticable(g GroupID) bool
 }
 

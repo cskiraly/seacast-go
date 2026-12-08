@@ -131,6 +131,25 @@ func asksIn(got []string) string {
 	return strings.Join(asks, " ")
 }
 
+// TestNodeFirstPullAsksIn: asksIn finds an ask that shares its entry with an answer or a claim,
+// before them or after, and nothing in entries without one.
+func TestNodeFirstPullAsksIn(t *testing.T) {
+	for _, c := range []struct {
+		got  []string
+		want string
+	}{
+		{[]string{"g/0:answer ask:g/1"}, "ask:g/1"},
+		{[]string{"have:g[0] ask:g/1", "ask:g/2 have:g[1]"}, "ask:g/1 ask:g/2"},
+		{[]string{"ask:g/0 ask:g/1"}, "ask:g/0 ask:g/1"},
+		{[]string{"g/0:answer", "have:g[0]"}, ""},
+		{nil, ""},
+	} {
+		if got := asksIn(c.got); got != c.want {
+			t.Errorf("asksIn(%q) = %q, want %q", c.got, got, c.want)
+		}
+	}
+}
+
 // TestNodeFirstPullOneAskDuringCheck: with one ask per peer, B offers chunks 0 to 3 of g with no
 // header known, and the node asks B for chunk 0 and holds the rest back. g's header is under check
 // when chunk 0 comes: Verify defers it, and its arrival frees B. The take-up asks B for nothing
