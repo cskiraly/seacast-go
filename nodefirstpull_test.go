@@ -116,6 +116,18 @@ func TestNodeFirstPullGatedNeverAsks(t *testing.T) {
 	}
 }
 
+// asksIn is the asks among a peer's written entries, joined as the tests join entries: what the
+// node asked of the peer, without the announcements of what it came to hold.
+func asksIn(got []string) string {
+	var asks []string
+	for _, e := range got {
+		if strings.HasPrefix(e, "ask:") {
+			asks = append(asks, e)
+		}
+	}
+	return strings.Join(asks, " | ")
+}
+
 // TestNodeFirstPullOneAskDuringCheck: with one ask per peer, B offers chunks 0 to 3 of g with no
 // header known, and the node asks B for chunk 0 and holds the rest back. g's header is under check
 // when chunk 0 comes: Verify defers it, and its arrival frees B. The take-up asks B for nothing
@@ -148,14 +160,14 @@ func TestNodeFirstPullOneAskDuringCheck(t *testing.T) {
 	if !r.n.mine.Held(g, 0) {
 		t.Fatal("chunk 0 isn't held after the opening")
 	}
-	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/1" {
+	if got := r.drain("B", names); asksIn(got) != "ask:g/1" {
 		t.Fatalf("the gate opened; written to B %q, want the ask of chunk 1", got)
 	}
 	r.frame("B", c1)
 	if !r.n.mine.Held(g, 1) {
 		t.Fatal("chunk 1 isn't held")
 	}
-	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/2" {
+	if got := r.drain("B", names); asksIn(got) != "ask:g/2" {
 		t.Fatalf("chunk 1 came; written to B %q, want the take-up's ask of chunk 2", got)
 	}
 }
@@ -187,11 +199,11 @@ func TestNodeFirstPullRetryDuringCheck(t *testing.T) {
 	r.gateShut = false
 	r.n.HeaderValidated(r.now, g.Key())
 	r.written()
-	if got := strings.Join(r.drain("C", names), " | "); got != "ask:g/1" {
+	if got := r.drain("C", names); asksIn(got) != "ask:g/1" {
 		t.Fatalf("the gate opened; written to C %q, want the ask of chunk 1", got)
 	}
-	if got := r.drain("B", names); len(got) != 0 {
-		t.Fatalf("the gate opened; written to B %q, want nothing: its promise of chunk 1 runs", got)
+	if got := r.drain("B", names); asksIn(got) != "" {
+		t.Fatalf("the gate opened; written to B %q, want no ask: its promise of chunk 1 runs", got)
 	}
 }
 
@@ -222,13 +234,14 @@ func TestNodeFirstPullRetryMeetsGate(t *testing.T) {
 	}
 }
 
-// TestNodeFirstPullLastResortDuringCheck: B offers chunk 0 of g with no header known, the node asks
-// B, and B sends nothing: its promise breaks and parks it, and the retry finds every announcer
-// parked and arms the last resort, PROMISE on. Then a header of g is under check (one that came
-// with another peer's chunk). The last resort's timer fires during the check and asks nobody. The
-// gate's opening retries chunk 0, which arms the last resort again, and that asks B.
+// TestNodeFirstPullLastResortDuringCheck: with the last resort on and a park of 30 s, B offers chunk 0
+// of g with no header known, the node asks B, and B sends nothing: its promise breaks and parks it,
+// and the retry finds every announcer parked and arms the last resort, PROMISE on. Then a header of
+// g is under check (one that came with another peer's chunk). The last resort's timer fires during
+// the check and asks nobody. The gate's opening retries chunk 0, which arms the last resort again,
+// and that asks B.
 func TestNodeFirstPullLastResortDuringCheck(t *testing.T) {
-	r, g, names := firstPullRig(t, false, func(c *Config) { c.ParkTTL = 30 * time.Second })
+	r, g, names := firstPullRig(t, false, func(c *Config) { c.ParkTTL, c.LastResort = 30*time.Second, true })
 	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
 	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0" {
 		t.Fatalf("B offered g[0] with no header known; written to B %q, want the ask", got)
@@ -257,7 +270,7 @@ func TestNodeFirstPullLastResortDuringCheck(t *testing.T) {
 		t.Fatal("the gate's opening didn't arm the last resort again")
 	}
 	r.advance(500 * time.Millisecond)
-	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0" {
+	if got := r.drain("B", names); asksIn(got) != "ask:g/0" {
 		t.Fatalf("the last resort after the opening; written to B %q, want the ask of chunk 0", got)
 	}
 }
