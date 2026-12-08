@@ -55,6 +55,24 @@
 //   - The binding cannot reset a peer's Waggle stream. A violation is reported and the message
 //     dropped, but the stream stays, and a link that failed a write can come back on the same stream.
 //
+// With WireEIP8529, the binding and package eip8529 depart from EIP-8529 in four places:
+//   - The REJECTs that depend on what the peer told and sent before are counted (EIP8529Counts):
+//     a chunk the peer sent before, which is dropped, a have that lacks a chunk it announced, and a
+//     request of a chunk it announced or sent. The binding can't tell which connection a message
+//     came on, so an honest peer would be rejected on a guess. Config.EIP8529Rejects makes them
+//     violations.
+//   - EIP-8529 doesn't say whether those rules span connections. The counts tell a fault within a
+//     connection from one only across connections (Shrunk and ShrunkAcross, and so on). With
+//     Config.EIP8529Rejects both are violations, as when the rules hold per peer.
+//   - A message's have and request reach the node when the binding reads the message, while the
+//     client's check of a header the message carries (eip8529.Checks.VerifyHeader) runs on its own.
+//     If the header fails, the message is a violation, but they were used, whereas EIP-8529 uses
+//     nothing of a dropped message. A have only decides what the node pushes to that peer and asks
+//     of it.
+//   - A peer that sent any piece the type read, even one the type ignored, is taken to hold the
+//     header (Attached.Told), whereas EIP-8529 counts only a valid chunk. An honest peer holds the
+//     header of what it relays, and a peer that doesn't loses only the chunks it can't verify.
+//
 // This package's name is also go-waggle's, so a program that imports both names one of them, as
 // this package names go-waggle:
 //
