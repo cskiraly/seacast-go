@@ -83,6 +83,43 @@ type tnode struct {
 	checked    map[eip8529.AggregateID]int      // the headers the node's client checked
 	faults     []string                         // ours: the node's faults
 	drops      []string                         // theirs: what the validation dropped
+	held       chan struct{}                    // while open, the node's header checks wait
+	started    chan struct{}                    // with a hold, told when a header check starts
+
+	// The requests check's record (requests_test.go).
+	asks    []seacast.TraceEvent[peer.ID]           // ours: its asks of theirs and the chunks theirs sent it, in order
+	wants   []want                                  // ours: the requests theirs sent it, as read
+	written map[link][]uint32                       // ours: the chunks it wrote to theirs, in order
+	ids     map[seacast.GroupID]eip8529.AggregateID // ours: the aggregate of each group it read a message of
+	recv    map[recvKey][]time.Time                 // theirs: when each chunk from ours came, in order
+	msgs    []theirMsg                              // theirs: every message it sent and received, in order
+}
+
+// theirMsg is a message one of theirs sent or received (woof.Config.OnMessage), with when.
+type theirMsg struct {
+	at   time.Time
+	sent bool
+	p    peer.ID
+	id   eip8529.AggregateID
+	kind woof.Kind
+}
+
+// exchanged is what kinds of message theirs and p sent each other about id since t, by direction.
+func (n *tnode) exchanged(p peer.ID, id eip8529.AggregateID, since time.Time) (sent, received map[woof.Kind]int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	sent, received = map[woof.Kind]int{}, map[woof.Kind]int{}
+	for _, m := range n.msgs {
+		if m.p != p || m.id != id || m.at.Before(since) {
+			continue
+		}
+		if m.sent {
+			sent[m.kind]++
+		} else {
+			received[m.kind]++
+		}
+	}
+	return sent, received
 }
 
 func (n *tnode) String() string {
@@ -108,6 +145,10 @@ func (n *tnode) headerChecked(id eip8529.AggregateID) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.checked[id]++
+	select {
+	case n.started <- struct{}{}:
+	default:
+	}
 }
 
 // tnet is the nodes of a test, on a clock a second into slot nowSlot, and the headers each node
@@ -121,6 +162,7 @@ type tnet struct {
 
 	mu      sync.Mutex
 	headers map[pair]int
+	relinks map[[2]peer.ID]bool // the pairs relinked, in both orders: the header and request checks pass them over
 	start   time.Time
 	trace   []string // the messages theirs sent and received and ours received, logged if the test fails
 }
@@ -129,7 +171,7 @@ type tnet struct {
 func newNet(t *testing.T, p profile, kinds ...bool) *tnet {
 	ctx, cancel := context.WithCancel(t.Context())
 	tn := &tnet{t: t, ctx: ctx, prof: p, genesis: time.Now().Add(-nowSlot*slotLen - time.Second), headers: map[pair]int{},
-		start: time.Now()}
+		relinks: map[[2]peer.ID]bool{}, start: time.Now()}
 	var wg sync.WaitGroup
 	var closers []func()
 	t.Cleanup(func() {
@@ -161,7 +203,8 @@ func newNet(t *testing.T, p profile, kinds ...bool) *tnet {
 		}
 		closers = append(closers, stop)
 		n := &tnode{i: i, ours: ours, h: h, w: w, got: map[eip8529.AggregateID][][]byte{},
-			checked: map[eip8529.AggregateID]int{}}
+			checked: map[eip8529.AggregateID]int{}, written: map[link][]uint32{},
+			ids: map[seacast.GroupID]eip8529.AggregateID{}, recv: map[recvKey][]time.Time{}}
 		tn.nodes = append(tn.nodes, n)
 		if ours {
 			b := tn.ourNode(n)
@@ -216,6 +259,35 @@ func (tn *tnet) ourNode(n *tnode) *waggle.Binding {
 			if _, ok := m.(wire.Chunk); ok {
 				tn.headerRead(from, n.h.ID(), op)
 			}
+			if !tn.theirs(from) {
+				return
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			g := groupOf(m)
+			n.ids[g] = id
+			if w, ok := m.(wire.Want); ok {
+				n.wants = append(n.wants, want{p: from, g: g, at: time.Now(), idx: w.Bits.Indices()})
+			}
+		},
+		Written: func(to peer.ID, chunks []driver.WrittenChunk) {
+			if !tn.theirs(to) {
+				return
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			for _, c := range chunks {
+				k := link{to, c.Group}
+				n.written[k] = append(n.written[k], c.Index)
+			}
+		},
+		Trace: func(e seacast.TraceEvent[peer.ID]) {
+			if !tn.theirs(e.Peer) || e.Kind == seacast.TraceAsk && e.Why == seacast.AskWhyProbe {
+				return
+			}
+			n.mu.Lock()
+			n.asks = append(n.asks, e)
+			n.mu.Unlock()
 		}}
 	woofOptions(&cfg.Driver.Node, &cfg.Driver.Writer)
 	cfg.Driver.Node.PendingPerPeer = seacast.DefaultLimits.PendingPerPeer
@@ -289,6 +361,14 @@ func (tn *tnet) theirNode(n *tnode) {
 		if !sent && kind == woof.KindHeaderChunk {
 			tn.headers[pair{p, n.h.ID(), ourID(id)}]++
 		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		now := time.Now()
+		n.msgs = append(n.msgs, theirMsg{now, sent, p, ourID(id), kind})
+		if !sent && (kind == woof.KindChunk || kind == woof.KindHeaderChunk) && !tn.theirs(p) {
+			k := recvKey{p, ourID(id)}
+			n.recv[k] = append(n.recv[k], now)
+		}
 	}
 	cfg.OnDrop = func(p peer.ID, res woof.Result, reason woof.Reason) {
 		n.mu.Lock()
@@ -308,8 +388,24 @@ func (tn *tnet) theirNode(n *tnode) {
 	wf.Start()
 }
 
-// connect connects nodes a and b, and waits until each can write to the other on the topic.
+// connect connects nodes a and b, and waits until each can write to the other on the topic. With
+// one of theirs, it then waits two of their announce intervals, so that their woof has the peer too.
+// That wait works around a stall of the woof package: it adds a peer only when it refreshes its
+// peers (every AnnounceInterval), its schedule passes over a peer it hasn't added, and adding the
+// peer marks no aggregate for requests. So an aggregate whose only announcer announced before the
+// refresh is never asked for. Without the wait, a source of theirs that publishes at once can leave
+// a peer of theirs stalled. Remove the wait once the woof package asks a peer it adds late.
 func (tn *tnet) connect(a, b int) {
+	tn.t.Helper()
+	tn.link(a, b)
+	if !tn.nodes[a].ours || !tn.nodes[b].ours {
+		time.Sleep(2 * woof.DefaultConfig().AnnounceInterval)
+	}
+}
+
+// link connects nodes a and b, and waits until each can write to the other on the topic, without
+// connect's wait for their woof.
+func (tn *tnet) link(a, b int) {
 	tn.t.Helper()
 	ha, hb := tn.nodes[a].h, tn.nodes[b].h
 	if err := ha.Connect(tn.ctx, peer.AddrInfo{ID: hb.ID(), Addrs: hb.Addrs()}); err != nil {
@@ -317,7 +413,7 @@ func (tn *tnet) connect(a, b int) {
 	}
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
 		if tn.writes(a, b) && tn.writes(b, a) {
-			return
+			break
 		}
 		if time.Now().After(end) {
 			tn.t.Fatalf("%v and %v: no link after 10 s", tn.nodes[a], tn.nodes[b])
@@ -438,12 +534,94 @@ func (tn *tnet) clean() {
 			tn.t.Logf("%v dropped %d: %v", n, len(drops), drops)
 		}
 	}
+	tn.checkRequests()
 	tn.mu.Lock()
 	defer tn.mu.Unlock()
 	for k, c := range tn.headers {
-		if c > 1 {
+		if c > 1 && tn.relinks[[2]peer.ID{k.from, k.to}] {
+			tn.t.Logf("%s sent %s the header of (slot %d, aggregator %d) %d times, across a relink", tn.name(k.from),
+				tn.name(k.to), k.id.Slot, k.id.Aggregator, c)
+		} else if c > 1 {
 			tn.t.Errorf("%s sent %s the header of (slot %d, aggregator %d) %d times", tn.name(k.from), tn.name(k.to),
 				k.id.Slot, k.id.Aggregator, c)
+		}
+	}
+}
+
+// theirs says whether p is one of theirs.
+func (tn *tnet) theirs(p peer.ID) bool {
+	for _, n := range tn.nodes {
+		if n.h.ID() == p {
+			return !n.ours
+		}
+	}
+	return false
+}
+
+// relinked says whether a and b were relinked.
+func (tn *tnet) relinked(a, b peer.ID) bool {
+	tn.mu.Lock()
+	defer tn.mu.Unlock()
+	return tn.relinks[[2]peer.ID{a, b}]
+}
+
+// hold has node i's header checks wait from now until the function it returns is called, or the
+// test ends. started is told when a header check starts.
+func (tn *tnet) hold(i int) (release func(), started <-chan struct{}) {
+	ch, s := make(chan struct{}), make(chan struct{}, 1)
+	n := tn.nodes[i]
+	n.mu.Lock()
+	n.held, n.started = ch, s
+	n.mu.Unlock()
+	release = sync.OnceFunc(func() { close(ch) })
+	tn.t.Cleanup(release)
+	return release, s
+}
+
+// waitHeld waits while n's header checks are held.
+func (n *tnode) waitHeld() {
+	n.mu.Lock()
+	ch := n.held
+	n.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+// cut closes the connection of nodes a and b and waits until neither can write to the other. From
+// then on the header and request checks pass over the pair, which is to be linked again. It gives
+// the time both ends saw the link down: what they send each other after it goes on the next link.
+func (tn *tnet) cut(a, b int) (down time.Time) {
+	tn.t.Helper()
+	pa, pb := tn.nodes[a].h.ID(), tn.nodes[b].h.ID()
+	tn.mu.Lock()
+	tn.relinks[[2]peer.ID{pa, pb}], tn.relinks[[2]peer.ID{pb, pa}] = true, true
+	tn.mu.Unlock()
+	if err := tn.nodes[a].h.Network().ClosePeer(pb); err != nil {
+		tn.t.Fatal(err)
+	}
+	tn.waitFor(10*time.Second, fmt.Sprintf("unlink of %v and %v", tn.nodes[a], tn.nodes[b]), func() bool {
+		return !tn.writes(a, b) && !tn.writes(b, a)
+	})
+	return time.Now()
+}
+
+// within waits up to d for f to hold, and says whether it did.
+func within(d time.Duration, f func() bool) bool {
+	for end := time.Now().Add(d); !f(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			return false
+		}
+	}
+	return true
+}
+
+// waitFor waits up to d for f to hold, and fails the test if it doesn't.
+func (tn *tnet) waitFor(d time.Duration, what string, f func() bool) {
+	tn.t.Helper()
+	for end := time.Now().Add(d); !f(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(end) {
+			tn.t.Fatalf("no %s after %v", what, d)
 		}
 	}
 }
@@ -469,7 +647,7 @@ func checkHeader(id eip8529.AggregateID, header []byte) (eip8529.Root, bool) {
 }
 
 // ourChecks is our nodes' client: every id passes, the header's root is the SHA-256 of its
-// AggregateHeader, and a header's check ends on a goroutine of its own.
+// AggregateHeader, and a header's check ends on a goroutine of its own, once a hold ends.
 type ourChecks struct{ n *tnode }
 
 func (ourChecks) CheckID(eip8529.AggregateID) error { return nil }
@@ -478,7 +656,10 @@ func (ourChecks) HeaderRoot(m []byte) (eip8529.Root, error) { return sha256.Sum2
 
 func (c ourChecks) VerifyHeader(id eip8529.AggregateID, header []byte, done func(error)) {
 	c.n.headerChecked(id)
-	go done(nil)
+	go func() {
+		c.n.waitHeld()
+		done(nil)
+	}()
 }
 
 func (ourChecks) VerifyAggregate(_ eip8529.AggregateID, header, proof []byte) error {
@@ -490,7 +671,7 @@ func (ourChecks) VerifyAggregate(_ eip8529.AggregateID, header, proof []byte) er
 }
 
 // theirApp is their nodes' App: every id passes, and the checks are checkHeader and the proof's
-// root, each answered on a goroutine of its own.
+// root, each answered on a goroutine of its own, a header's once a hold ends.
 type theirApp struct{ n *tnode }
 
 func (theirApp) CheckID(woof.AggregateID) woof.Result { return woof.Accept }
@@ -498,6 +679,7 @@ func (theirApp) CheckID(woof.AggregateID) woof.Result { return woof.Accept }
 func (a theirApp) VerifyHeader(req woof.HeaderRequest) {
 	a.n.headerChecked(ourID(req.ID))
 	go func() {
+		a.n.waitHeld()
 		if root, ok := checkHeader(ourID(req.ID), req.Header); ok {
 			a.n.wf.HeaderResult(req, woof.Accept, woof.Root(root))
 		} else {
