@@ -160,8 +160,8 @@ func TestNodeFirstPullOneAskDuringCheck(t *testing.T) {
 	if !r.n.mine.Held(g, 0) {
 		t.Fatal("chunk 0 isn't held after the opening")
 	}
-	if got := r.drain("B", names); asksIn(got) != "ask:g/1" {
-		t.Fatalf("the gate opened; written to B %q, want the ask of chunk 1", got)
+	if got := r.drain("B", names); asksIn(got) != "ask:g/1" || !slices.Contains(got, "have:g[0]") {
+		t.Fatalf("the gate opened; written to B %q, want chunk 0's claim and the ask of chunk 1", got)
 	}
 	r.frame("B", c1)
 	if !r.n.mine.Held(g, 1) {
@@ -199,11 +199,11 @@ func TestNodeFirstPullRetryDuringCheck(t *testing.T) {
 	r.gateShut = false
 	r.n.HeaderValidated(r.now, g.Key())
 	r.written()
-	if got := r.drain("C", names); asksIn(got) != "ask:g/1" {
-		t.Fatalf("the gate opened; written to C %q, want the ask of chunk 1", got)
+	if got := r.drain("C", names); asksIn(got) != "ask:g/1" || !slices.Contains(got, "have:g[0]") {
+		t.Fatalf("the gate opened; written to C %q, want chunk 0's claim and the ask of chunk 1", got)
 	}
-	if got := r.drain("B", names); asksIn(got) != "" {
-		t.Fatalf("the gate opened; written to B %q, want no ask: its promise of chunk 1 runs", got)
+	if got := r.drain("B", names); asksIn(got) != "" || !slices.Contains(got, "have:g[0]") {
+		t.Fatalf("the gate opened; written to B %q, want chunk 0's claim and no ask: its promise of chunk 1 runs", got)
 	}
 }
 
