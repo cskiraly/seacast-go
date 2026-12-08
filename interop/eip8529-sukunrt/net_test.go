@@ -80,7 +80,6 @@ type tnode struct {
 	violations atomic.Int32 // ours: what the binding and the package reported
 	mu         sync.Mutex
 	got        map[eip8529.AggregateID][][]byte // the proofs the node reassembled
-	checked    map[eip8529.AggregateID]int      // the headers the node's client checked
 	faults     []string                         // ours: the node's faults
 	drops      []string                         // theirs: what the validation dropped
 	held       chan struct{}                    // while open, the node's header checks wait
@@ -141,10 +140,7 @@ func (n *tnode) proofs(id eip8529.AggregateID) [][]byte {
 	return slices.Clone(n.got[id])
 }
 
-func (n *tnode) headerChecked(id eip8529.AggregateID) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.checked[id]++
+func (n *tnode) headerChecked(eip8529.AggregateID) {
 	select {
 	case n.started <- struct{}{}:
 	default:
@@ -203,8 +199,7 @@ func newNet(t *testing.T, p profile, kinds ...bool) *tnet {
 		}
 		closers = append(closers, stop)
 		n := &tnode{i: i, ours: ours, h: h, w: w, got: map[eip8529.AggregateID][][]byte{},
-			checked: map[eip8529.AggregateID]int{}, written: map[link][]uint32{},
-			ids: map[seacast.GroupID]eip8529.AggregateID{}, recv: map[recvKey][]time.Time{}}
+			written: map[link][]uint32{}, ids: map[seacast.GroupID]eip8529.AggregateID{}, recv: map[recvKey][]time.Time{}}
 		tn.nodes = append(tn.nodes, n)
 		if ours {
 			b := tn.ourNode(n)

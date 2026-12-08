@@ -10,7 +10,6 @@ import (
 	"github.com/sukunrt/go-waggle/woof"
 
 	seacast "github.com/cskiraly/seacast-go"
-	"github.com/cskiraly/seacast-go/bindings/waggle/eip8529"
 )
 
 // proofSize is the proofs' size in the networks below: EIP-8529's estimate of a proof, 360 KiB.
@@ -196,13 +195,6 @@ func kindName(ours bool) string {
 		return "ours"
 	}
 	return "theirs"
-}
-
-// checks is how many times n's client was asked to check id's header.
-func (n *tnode) checks(id eip8529.AggregateID) int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.checked[id]
 }
 
 // regularGraph is a random connected simple graph of n nodes, each of degree d, drawn from r: the
