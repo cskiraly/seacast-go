@@ -186,11 +186,13 @@ func (t *Type) holds(a *aggregate, p peer.ID) {
 
 // keep is Take's keep for c, a header of a that came with a chunk that stands: checked by the client
 // or waiting as its seat's next. If a's header came to be held meanwhile, it is c's, as its root
-// commits to it, and c's sender holds it. Not under t.mu.
+// commits to it, and c's sender holds it. Nothing is kept once the type no longer tracks a, because
+// another header holds its seat or because a's window ended after Take, whether or not the sweep has
+// dropped a since. Not under t.mu.
 func (t *Type) keep(a *aggregate, c *candidate) {
 	t.mu.Lock()
 	switch {
-	case a.gone:
+	case a.gone || t.ended(a.id.Slot, t.cfg.Clock.Now()):
 		t.mu.Unlock()
 		return
 	case a.signed != nil:

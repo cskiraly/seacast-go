@@ -396,6 +396,40 @@ func TestTakeKeepsNothing(t *testing.T) {
 	}
 }
 
+// TestKeepAfterWindow: a header whose keep runs once its aggregate's window ended starts no check
+// and leaves no seat under check, whether or not the sweep dropped the aggregate in between.
+func TestKeepAfterWindow(t *testing.T) {
+	for _, swept := range []bool{false, true} {
+		g := newGated()
+		a := newAgg(10, 3, 1000)
+		gr := g.group(t, "p", a)
+		_, admit, keep, err := g.Take("p", gr, a.piece(0, true))
+		if err != nil || !admit || keep == nil {
+			t.Fatalf("swept %v: a piece with a header, taken: admit %v, keep %v, %v", swept, admit, keep != nil, err)
+		}
+		_, to, _ := g.cfg.Clock.Window(10)
+		*g.now = to.Add(time.Millisecond)
+		if swept {
+			later := newAgg(13, 3, 1000)
+			g.group(t, "q", later) // sweeps slot 10's aggregate
+			g.mu.Lock()
+			tracked := g.groups[gr] != nil
+			g.mu.Unlock()
+			if tracked {
+				t.Fatalf("swept %v: slot 10's aggregate still tracked past its window", swept)
+			}
+		}
+		keep()
+		g.mu.Lock()
+		checking := len(g.checking)
+		g.mu.Unlock()
+		if len(g.f.checks) != 0 || checking != 0 || len(g.opened) != 0 {
+			t.Errorf("swept %v: kept past the window: %d checks, %d seats under check, %d gates opened",
+				swept, len(g.f.checks), checking, len(g.opened))
+		}
+	}
+}
+
 // TestReadDuringCheck: with no header held, under check or carried, a chunk goes (an IGNORE) before
 // its index is looked at; with a header of its group under check, as the seat's current one or its
 // next, a headerless chunk is checked against that header's root and waits.
