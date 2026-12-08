@@ -479,3 +479,60 @@ func TestVerifyShape(t *testing.T) {
 		}
 	}
 }
+
+// TestRetained: Config.Retained is told of a chunk the first time Verify accepts it, at the clock's
+// time: not while its header is under check, once after the gate opened, and not for a later copy
+// or a chunk that fails. The aggregator's own chunks are not reported.
+func TestRetained(t *testing.T) {
+	g := newGated()
+	type report struct {
+		id    AggregateID
+		index int
+		at    time.Time
+	}
+	var got []report
+	g.cfg.Retained = func(id AggregateID, index int, at time.Time) { got = append(got, report{id, index, at}) }
+	a := newAgg(10, 3, 1000)
+	gr := g.group(t, "p", a)
+	c0, _ := g.read(t, "p", gr, a.piece(0, true))
+	c1, _ := g.read(t, "q", gr, a.piece(1, false))
+	for _, c := range []seacast.Chunk{c0, c1} {
+		if v := g.Verify(c); v != seacast.VerdictDefer {
+			t.Fatalf("chunk %d during the check: %v", c.Index, v)
+		}
+	}
+	if len(got) != 0 {
+		t.Fatalf("reported during the check: %v", got)
+	}
+	g.answer(t, nil)
+	*g.now = g.now.Add(time.Second)
+	bad, _ := g.read(t, "q", gr, a.piece(2, false))
+	bad.Data = slices.Clone(bad.Data)
+	bad.Data[len(bad.Data)-1] ^= 1
+	if v := g.Verify(bad); v != seacast.VerdictReject {
+		t.Fatalf("chunk 2 with its bytes changed: %v", v)
+	}
+	for _, c := range []seacast.Chunk{c1, c0, c1, c0} {
+		if v := g.Verify(c); v != seacast.VerdictAccept {
+			t.Fatalf("chunk %d after the header passed: %v", c.Index, v)
+		}
+	}
+	if want := []report{{a.id, 1, *g.now}, {a.id, 0, *g.now}}; !slices.Equal(got, want) {
+		t.Errorf("reported %v, want %v", got, want)
+	}
+
+	got = nil
+	b := newAgg(10, 5, 900)
+	_, shards, err := g.shards(b.signed, proofOf(900))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range shards {
+		if v := g.Verify(c); v != seacast.VerdictAccept {
+			t.Fatalf("the aggregator's chunk %d: %v", c.Index, v)
+		}
+	}
+	if len(got) != 0 {
+		t.Errorf("the aggregator's own chunks reported: %v", got)
+	}
+}

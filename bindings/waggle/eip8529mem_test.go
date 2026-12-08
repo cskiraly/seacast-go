@@ -167,7 +167,12 @@ func newMemWoofNet(t *testing.T, n int, links [][2]int, track *pendingTrack, set
 					}
 				}()
 			},
-			Violation: func(peer.ID, error) { m.violations.Add(1) }})
+			Violation: func(peer.ID, error) { m.violations.Add(1) },
+			Retained: func(_ eip8529.AggregateID, index int, _ time.Time) {
+				w.mu.Lock()
+				w.log = append(w.log, fmt.Sprintf("r%d", index))
+				w.mu.Unlock()
+			}})
 		m.ws[i] = w
 		rec := m.rec.Events(i)
 		cfg := waggle.Config{Types: []seacast.TypeID{typeAggregate},
@@ -178,6 +183,7 @@ func newMemWoofNet(t *testing.T, n int, links [][2]int, track *pendingTrack, set
 					if a, ok := e.Payload.(eip8529.Aggregate); ok && e.Kind == seacast.EventDecoded {
 						w.mu.Lock()
 						w.decoded = append(w.decoded, a)
+						w.log = append(w.log, "decoded")
 						w.mu.Unlock()
 					}
 				}}}
@@ -305,4 +311,36 @@ func TestEIP8529MemDelivers(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestEIP8529MemRetained publishes an aggregate at one end of a line of three. Each node that
+// receives it reports each of its 64 chunks once to eip8529.Config.Retained, and decodes it after
+// the last report; the aggregator reports none.
+func TestEIP8529MemRetained(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := newMemWoofNet(t, 3, lineOf(3), nil, nil)
+		m.publish(0, 10, 3, make([]byte, 50_000))
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		m.clean()
+		for i, w := range m.ws {
+			w.mu.Lock()
+			log := append([]string(nil), w.log...)
+			w.mu.Unlock()
+			if i == 0 {
+				if len(log) != 0 {
+					t.Errorf("the aggregator reported %v", log)
+				}
+				continue
+			}
+			seen := map[string]int{}
+			for _, e := range log {
+				seen[e]++
+			}
+			if len(log) != eip8529.TotalChunks+1 || log[len(log)-1] != "decoded" || len(seen) != eip8529.TotalChunks+1 {
+				t.Errorf("node %d: %d entries, %d distinct, want %d, the last \"decoded\": %v", i, len(log), len(seen),
+					eip8529.TotalChunks+1, log)
+			}
+		}
+	})
 }

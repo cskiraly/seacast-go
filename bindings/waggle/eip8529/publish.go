@@ -59,9 +59,12 @@ func (t *Type) shards(signed, proof []byte) (AggregateID, []seacast.Chunk, error
 		t.mu.Unlock()
 		return id, nil, fmt.Errorf("eip8529: another aggregate's header holds slot %d and aggregator %d", id.Slot, id.Aggregator)
 	}
-	if t.groups[g] == nil {
-		t.groups[g] = newAggregate(id)
+	a := t.groups[g]
+	if a == nil {
+		a = newAggregate(id)
+		t.groups[g] = a
 	}
+	a.retained = ^uint64(0)
 	open := t.hold(s, g, signed, h.ProofChunksRoot)
 	t.mu.Unlock()
 	for _, o := range open {

@@ -68,6 +68,9 @@ type woofNode struct {
 	checks  *clientChecks
 	mu      sync.Mutex
 	decoded []eip8529.Aggregate
+	// log is, in order, the chunks the type reported to Config.Retained ("r<index>") and the
+	// aggregates the node decoded ("decoded"), in the tests that set them.
+	log []string
 }
 
 func (w *woofNode) aggregates() []eip8529.Aggregate {

@@ -28,6 +28,14 @@ type Config struct {
 	// Violation, when set, is told of a peer whose header failed the client's check: a REJECT that
 	// came after the binding took the message.
 	Violation func(p peer.ID, err error)
+	// Retained, when set, is told of each chunk of an aggregate the first time Verify accepts it, at
+	// the clock's time: a chunk from a peer that checks against the header the type holds, among
+	// them a copy that waited while its header was under check, which the node verifies again when
+	// the gate opens. A chunk index of an aggregate is reported once. The aggregator's own chunks,
+	// which Publish gives the node, are not reported. Verify calls it on the node's goroutine, after
+	// it released the type's lock; it must not block. The aggregate's EventDecoded comes after the
+	// Retained of each of its chunks.
+	Retained func(id AggregateID, index int, at time.Time)
 }
 
 // seat is an aggregate's slot and aggregator. A node holds the header of one aggregate per seat, the
@@ -47,6 +55,9 @@ type aggregate struct {
 	// holders is the peers known to hold the header: they sent a chunk that checked against it, or
 	// a have (Told). sent is those the type wrote it to, until their next link (Linked).
 	holders, sent map[peer.ID]bool
+	// retained is the chunks reported to Config.Retained, a bit per index; Publish sets every bit,
+	// so that the aggregator's own chunks are not reported.
+	retained uint64
 }
 
 func newAggregate(id AggregateID) *aggregate {
@@ -173,7 +184,22 @@ func (t *Type) Verify(c seacast.Chunk) seacast.Verdict {
 	if !VerifyBranch(int(pc.Index), pc.Chunk, &pc.Branch, root) {
 		return seacast.VerdictReject
 	}
+	if t.cfg.Retained != nil {
+		t.retain(a, int(pc.Index))
+	}
 	return seacast.VerdictAccept
+}
+
+// retain reports chunk i of a to Config.Retained, the first time Verify accepts it.
+func (t *Type) retain(a *aggregate, i int) {
+	bit := uint64(1) << i
+	t.mu.Lock()
+	first := a.retained&bit == 0
+	a.retained |= bit
+	t.mu.Unlock()
+	if first {
+		t.cfg.Retained(a.id, i, t.cfg.Clock.Now())
+	}
 }
 
 // Aggregate is a decoded aggregate, the object of EventDecoded: its id, the header the node holds,
