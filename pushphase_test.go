@@ -540,6 +540,66 @@ func TestStartDelayRetryShutGate(t *testing.T) {
 	}
 }
 
+// TestStartDelayLastResortShutGate: as TestStartDelayRetryShutGate, for the last resort, whose timer
+// meets g's gate shut and records no known_at(g) either. B offers chunk 0 of g at t0, and the delay's
+// end asks B for it at 100 ms. B's promise (1 s) breaks, B is parked, and a retry arms the last
+// resort. The gate shuts, and the sweep at 1.6 s takes B's offer (OfferTTL 1.5 s) and known_at(g),
+// but not the last resort's arm. Its timer then meets the gate shut, and asks nobody. The gate opens,
+// and C's offer of chunk 1, 150 ms later, is the node's first word of g since the sweep: the delay
+// starts again, and C is asked 100 ms after its offer, not before.
+func TestStartDelayLastResortShutGate(t *testing.T) {
+	g := rigGroup(1)
+	r, counts, _ := startRig(t, 100*time.Millisecond, Config{HostHeartbeat: true, OfferTTL: 1500 * time.Millisecond,
+		LastResort: true, ParkTTL: 30 * time.Second})
+	start := r.now
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	r.advance(100 * time.Millisecond)
+	if got := r.asked("B", g); !slices.Equal(got, []string{"0"}) {
+		t.Fatalf("at 100 ms asked B for %v, want 0, for the start", got)
+	}
+	for r.n.lastResorts.Armed(g, 0) == 0 && r.now.Sub(start) < 1500*time.Millisecond {
+		r.advance(10 * time.Millisecond)
+	}
+	if r.n.lastResorts.Armed(g, 0) == 0 || !r.n.promises.Parked("B", g, r.now) {
+		t.Fatalf("at %v: the last resort armed %v, B parked %v; want both before B's offer lapses at 1.5 s",
+			r.now.Sub(start), r.n.lastResorts.Armed(g, 0) != 0, r.n.promises.Parked("B", g, r.now))
+	}
+	r.gateShut = true
+	r.advance(start.Add(1600 * time.Millisecond).Sub(r.now))
+	r.n.Heartbeat(r.now, BeatSweep)
+	if _, ok := r.n.knownAt[g]; ok {
+		t.Fatal("the sweep at 1.6 s kept known_at(g)")
+	}
+	if r.n.lastResorts.Armed(g, 0) == 0 {
+		t.Fatal("the sweep at 1.6 s took the last resort's arm")
+	}
+	fired := counts["AskParked"]
+	for r.n.lastResorts.Armed(g, 0) != 0 && r.now.Sub(start) < 5*time.Second {
+		r.advance(10 * time.Millisecond)
+	}
+	if counts["AskParked"] == fired {
+		t.Fatalf("the last resort's timer didn't fire by %v", r.now.Sub(start))
+	}
+	if got := r.asked("B", g); len(got) != 0 {
+		t.Fatalf("the last resort at the shut gate asked B for %v, want nothing", got)
+	}
+	r.gateShut = false
+	r.n.GroupKnown(r.now, g)
+	r.advance(150 * time.Millisecond)
+	r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if got := r.asked("C", g); len(got) != 0 {
+		t.Fatalf("C's offer was asked at once (%v): the last resort at the shut gate recorded known_at(g)", got)
+	}
+	r.advance(99 * time.Millisecond)
+	if got := r.asked("C", g); len(got) != 0 {
+		t.Fatalf("99 ms after C's offer, asked C for %v, want nothing: the delay runs 100 ms", got)
+	}
+	r.advance(time.Millisecond)
+	if got := r.asked("C", g); !slices.Equal(got, []string{"1"}) {
+		t.Fatalf("100 ms after C's offer, asked C for %v, want 1, for the start", got)
+	}
+}
+
 // TestStartDelayDraw: with AskRarest the delay's end asks the ledger in the order the node draws,
 // the rarest first: B alone offers 0 to 3 within the delay, and with each draw 0 the ledger 0, 1,
 // 2, 3 goes 1, 2, 3, 0, in three draws; the draw comes before the rarest first, as seacast-rs's
