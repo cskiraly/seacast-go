@@ -82,6 +82,12 @@
 //     have or request that breaks EIP-8529's rules), whereas, of what the peer sends, EIP-8529 counts
 //     only a non-empty have and a valid chunk. An honest peer holds the header of what it relays, and
 //     a peer that doesn't loses only the chunks it can't verify.
+//   - A header can come to be held with no chunk. The EIP-8529 decode starts the client's check of a
+//     carried header once the message stands, before the chunk goes to the driver; if the chunk then
+//     goes because the peer's early frames are full (driver.EarlyFrames, driver.EarlyPeers, before
+//     its link is up), the check goes on, and a header that passes is held. EIP-8529 has a node hold
+//     the header of an aggregate only beside a chunk of it. The header passed the client's check, and
+//     the node checks other peers' chunks against it.
 //
 // This package's name is also go-waggle's, so a program that imports both names one of them, as
 // this package names go-waggle:
