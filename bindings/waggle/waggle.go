@@ -55,20 +55,27 @@
 //   - The binding cannot reset a peer's Waggle stream. A violation is reported and the message
 //     dropped, but the stream stays, and a link that failed a write can come back on the same stream.
 //
-// With WireEIP8529, the binding and package eip8529 depart from EIP-8529 in four places:
+// With WireEIP8529, the binding and package eip8529 depart from EIP-8529 in these places:
 //   - The REJECTs that depend on what the peer told and sent before are counted (EIP8529Counts):
-//     a chunk the peer sent before, which is dropped, a have that lacks a chunk it announced, and a
-//     request of a chunk it announced or sent. The binding can't tell which connection a message
-//     came on, so an honest peer would be rejected on a guess. Config.EIP8529Rejects makes them
-//     violations.
+//     a chunk the peer sent before, which is dropped with the header it came with, a have that
+//     lacks a chunk it announced, and a request of a chunk it announced or sent. The binding can't
+//     tell which connection a message came on, so an honest peer would be rejected on a guess.
+//     Config.EIP8529Rejects makes them violations.
 //   - EIP-8529 doesn't say whether those rules span connections. The counts tell a fault within a
 //     connection from one only across connections (Shrunk and ShrunkAcross, and so on). With
 //     Config.EIP8529Rejects both are violations, as when the rules hold per peer.
 //   - A message's have and request reach the node when the binding reads the message, while the
 //     client's check of a header the message carries (eip8529.Checks.VerifyHeader) runs on its own.
 //     If the header fails, the message is a violation, but they were used, whereas EIP-8529 uses
-//     nothing of a dropped message. A have only decides what the node pushes to that peer and asks
-//     of it.
+//     nothing of a dropped message. They are used too when the type ignores the message's chunk.
+//     A have only decides what the node pushes to that peer and asks of it.
+//   - A headerless chunk that comes while a header of its aggregate is under the client's check
+//     waits for the check, checked against that header's root, where EIP-8529, whose checks are in
+//     order, would hold the header by then or ignore the chunk. Ignoring it would lose it, as no
+//     peer sends a chunk twice. A chunk whose branch fails that root is a violation even if the
+//     header then fails. And a chunk that came with a header that fails can still be taken once
+//     another header of the same aggregate passes: it waits in the node's deferred store, and is
+//     checked against that header.
 //   - A peer that sent any piece the type read, even one the type ignored, is taken to hold the
 //     header (Attached.Told), whereas, of what the peer sends, EIP-8529 counts only a non-empty have
 //     and a valid chunk. An honest peer holds the header of what it relays, and a peer that doesn't
