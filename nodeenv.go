@@ -592,7 +592,8 @@ func (e nodeOfferEnv[P]) HoldBack(_ P, g GroupID, i uint32) { e.n.holdBack(g, i)
 // is the reason its asks give the trace; the last resort's are AskWhyLastResort. With
 // OneAskPerPeer, a peer with an ask of the group open is outstanding for each of its chunks, and an
 // index with no announcer free waits: on the waiting list (Node.oneWait), or, given wait, where it
-// was, *wait set.
+// was, *wait set. Nothing is asked of a group whose gate is closed: the retries, the take-up and the
+// last resort leave it to the gate's opening (Authenticable).
 type nodeRetryEnv[P cmp.Ordered] struct {
 	n      *Node[P]
 	parked bool
@@ -604,6 +605,18 @@ type nodeRetryEnv[P cmp.Ordered] struct {
 
 func (e nodeRetryEnv[P]) mayFirstAsk(g GroupID, i uint32) bool {
 	return !e.capFirst || e.n.askCapAllows(g, i)
+}
+
+// Authenticable says whether g's gate is open (seacast.md §4.2). A closed gate is recorded as met
+// (meetGate), as an offer held back there is (nodeOfferEnv.Gated), so that its opening asks g's
+// ledger: HeaderValidated asks the ledger of the groups offered under its root whether met or not,
+// and GroupKnown only of a group met.
+func (e nodeRetryEnv[P]) Authenticable(g GroupID) bool {
+	if e.n.authenticable(g) {
+		return true
+	}
+	e.n.meetGate(g)
+	return false
 }
 
 func (e nodeRetryEnv[P]) Held(g GroupID, i uint32) bool { return e.n.mine.Held(g, i) }

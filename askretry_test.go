@@ -8,14 +8,21 @@ import (
 )
 
 // fakeRetryEnv is a node for retryOffer: announcers in order, each parked, tied or with an ask
-// outstanding as set. Its effects are logged in order.
+// outstanding as set, and the group's gate shut if shut. Its effects are logged in order, a look
+// at the shut gate among them.
 type fakeRetryEnv struct {
-	held, stop, expired bool
-	anns                []string
-	parked, tied, out   map[string]bool
-	log                 []string
+	held, stop, expired, shut bool
+	anns                      []string
+	parked, tied, out         map[string]bool
+	log                       []string
 }
 
+func (e *fakeRetryEnv) Authenticable(GroupID) bool {
+	if e.shut {
+		e.log = append(e.log, "gate shut")
+	}
+	return !e.shut
+}
 func (e *fakeRetryEnv) Held(GroupID, uint32) bool                      { return e.held }
 func (e *fakeRetryEnv) StopPull(GroupID) bool                          { return e.stop }
 func (e *fakeRetryEnv) Expired(GroupID) bool                           { return e.expired }
@@ -53,6 +60,16 @@ func TestRetryOffer(t *testing.T) {
 		{"held", fakeRetryEnv{held: true, anns: []string{"a"}}, nil, nil},
 		{"pull stopped", fakeRetryEnv{stop: true, anns: []string{"a"}}, nil, nil},
 		{"expired", fakeRetryEnv{expired: true, anns: []string{"a"}}, nil, nil},
+		{"held, the gate shut", fakeRetryEnv{held: true, shut: true, anns: []string{"a"}}, nil, nil},
+		{"pull stopped, the gate shut", fakeRetryEnv{stop: true, shut: true, anns: []string{"a"}}, nil, nil},
+		{"expired, the gate shut", fakeRetryEnv{expired: true, shut: true, anns: []string{"a"}}, nil, nil},
+		{"the gate shut", fakeRetryEnv{shut: true, anns: []string{"a", "b"}}, nil, []string{"gate shut"}},
+		{"the gate shut, the window closed", fakeRetryEnv{shut: true, anns: []string{"a", "b"}}, []ask{{"a", w}},
+			[]string{"gate shut"}},
+		{"the gate shut, every announcer parked", fakeRetryEnv{shut: true, anns: []string{"a"},
+			parked: map[string]bool{"a": true}}, nil, []string{"gate shut"}},
+		{"the gate shut, every one outstanding", fakeRetryEnv{shut: true, anns: []string{"a"},
+			out: map[string]bool{"a": true}}, nil, []string{"gate shut"}},
 		{"an ask in flight", fakeRetryEnv{anns: []string{"a", "b"}}, []ask{{"a", w - time.Millisecond}}, nil},
 		{"an ask in flight, every announcer parked", fakeRetryEnv{anns: []string{"a"}, parked: map[string]bool{"a": true}},
 			[]ask{{"a", w - time.Millisecond}}, nil},

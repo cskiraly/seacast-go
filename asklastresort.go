@@ -11,7 +11,9 @@ import "time"
 // says. The announcers' list and order, the park, the ties, the promises, the sends and the timers
 // stay the binding's; a tie's release, which also clears the count, goes with the ties.
 
-// LastResortEnv is what last_resort and ask_parked read of the node and ask of it.
+// LastResortEnv is what last_resort and ask_parked read of the node and ask of it. An env that also
+// has the method Authenticable(g GroupID) bool, as the node's has, says whether g's gate is open
+// (seacast.md §4.2), and ask_parked asks nothing of a group whose gate is closed.
 type LastResortEnv[P comparable] interface {
 	// Held says whether the node holds chunk i of g.
 	Held(g GroupID, i uint32) bool
@@ -97,8 +99,12 @@ func (l *LastResorts[P]) Arm(env LastResortEnv[P], g GroupID, i uint32, promise 
 }
 
 // AskParked is ask_parked(a) for chunk i of g, its timer having fired. It does nothing for a chunk
-// held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less than
-// window (IWANT_WINDOW) ago. Otherwise it takes parkedCandidates, passes over those with an ask
+// held, a group whose pull stopped or that expired, a group whose gate env says is closed, or a
+// chunk with an ask in flight, less than window (IWANT_WINDOW) ago. At a closed gate the timer is
+// spent: the gate's opening asks the chunk through the retry, which arms the last resort again if
+// every announcer is still parked. seacast-rs 4d3a340d47's ask_parked doesn't look at the gate, but
+// a gate can close after a last resort was armed, as EIP-8529's does when a header comes after the
+// offers. Otherwise it takes parkedCandidates, passes over those with an ask
 // outstanding (waiting again, window + slack, when none is left, its timer armed meanwhile), asks
 // the one pickAnnouncer names if MayAsk allows, and counts it if it is parked and the queue took the ask.
 // It returns the announcer it asked, whether the queue took the ask or not.
@@ -107,6 +113,9 @@ func (l *LastResorts[P]) AskParked(env LastResortEnv[P], asks *Asks[P], g GroupI
 	k := chunkKey{g, i}
 	delete(l.armed, k)
 	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
+		return none, false
+	}
+	if e, ok := env.(authenticableEnv); ok && !e.Authenticable(g) {
 		return none, false
 	}
 	if at, in := asks.at[k]; in && now.Sub(at) < window {

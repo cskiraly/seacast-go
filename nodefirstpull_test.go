@@ -10,16 +10,21 @@ import (
 // The first pull of an aggregate under EIP-8529, where the header comes only with a chunk: a node
 // that has heard only offers asks for a first chunk, and the header that comes with it is checked
 // before the chunks are kept. The aggregates' type is authenticable while no header is known, not
-// while one is under check (Verify defers, and offers wait for the gate), and again once the check
-// ends, before HeaderValidated opens the gate. These tests run 0.8.0's core that way.
+// while one is under check (Verify defers, and offers, retries and last resorts wait for the gate),
+// and again once the check ends, before HeaderValidated opens the gate. These tests run the core
+// that way.
 
 // firstPullRig is a node that runs the aggregates alone (LoneType 3, without relations), linked to B
 // and C, whose type the rig's gate controls: open while no header is known, as the package will
 // leave it. oneAsk asks a peer for one chunk of a group at a time (EIP-8529's MAX_REQUESTS_PER_PEER).
-func firstPullRig(t *testing.T, oneAsk bool) (*nodeRig, GroupID, map[GroupID]string) {
+// set, where given, changes the config before the node is made.
+func firstPullRig(t *testing.T, oneAsk bool, set ...func(*Config)) (*nodeRig, GroupID, map[GroupID]string) {
 	const aggregates TypeID = 3
 	cfg := Config{LoneType: aggregates, AskOnOffer: true, Retry: true, Window: 200 * time.Millisecond,
 		Promise: 400 * time.Millisecond, Heartbeat: time.Second, PendingPerPeer: 4, OneAskPerPeer: oneAsk}
+	for _, f := range set {
+		f(&cfg)
+	}
 	r := newNodeRigWith(t, cfg, func(r *nodeRig) Host { return loneHost{r} },
 		func() Queue { return NewQueue(8, nil) }, "B", "C")
 	r.types = []TypeID{aggregates}
@@ -113,11 +118,10 @@ func TestNodeFirstPullGatedNeverAsks(t *testing.T) {
 
 // TestNodeFirstPullOneAskDuringCheck: with one ask per peer, B offers chunks 0 to 3 of g with no
 // header known, and the node asks B for chunk 0 and holds the rest back. g's header is under check
-// when chunk 0 comes: Verify defers it, and its arrival frees B. 0.8.0's take-up then asks B for
-// chunk 1 during the check, since the take-up and the retries don't look at the gate (askretry.go),
-// and B's chunk 1 is kept too. So during a check the node keeps pulling, one chunk per peer at a
-// time, into the pending store, which is more than the chunks already on their way when the check
-// began.
+// when chunk 0 comes: Verify defers it, and its arrival frees B. The take-up asks B for nothing
+// during the check, as the retries don't (seacast.md §4.2: nothing is asked for before it can be
+// authenticated), and the heartbeat's take-up doesn't either. The gate's opening then asks B for
+// chunk 1, one chunk per peer, and chunk 1's arrival frees B for chunk 2.
 func TestNodeFirstPullOneAskDuringCheck(t *testing.T) {
 	r, g, names := firstPullRig(t, true)
 	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1, 2, 3), Offer: true})
@@ -130,11 +134,130 @@ func TestNodeFirstPullOneAskDuringCheck(t *testing.T) {
 	if !r.n.pending.Has(loneHost{r}.ChunkID(c0)) {
 		t.Fatal("during the check, chunk 0 isn't kept")
 	}
+	if got := r.drain("B", names); len(got) != 0 {
+		t.Fatalf("chunk 0 kept during the check; written to B %q, want nothing", got)
+	}
+	r.advance(2 * time.Second) // two heartbeats, and every retry's timer
+	if got := r.drain("B", names); len(got) != 0 {
+		t.Fatalf("2 s into the check; written to B %q, want nothing", got)
+	}
+
+	r.gateShut = false
+	r.n.HeaderValidated(r.now, g.Key())
+	r.written()
+	if !r.n.mine.Held(g, 0) {
+		t.Fatal("chunk 0 isn't held after the opening")
+	}
 	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/1" {
-		t.Fatalf("chunk 0 kept during the check; written to B %q, want the take-up's ask of chunk 1", got)
+		t.Fatalf("the gate opened; written to B %q, want the ask of chunk 1", got)
 	}
 	r.frame("B", c1)
-	if !r.n.pending.Has(loneHost{r}.ChunkID(c1)) {
-		t.Error("during the check, chunk 1, asked for after the check began, isn't kept")
+	if !r.n.mine.Held(g, 1) {
+		t.Fatal("chunk 1 isn't held")
+	}
+	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/2" {
+		t.Fatalf("chunk 1 came; written to B %q, want the take-up's ask of chunk 2", got)
+	}
+}
+
+// TestNodeFirstPullRetryDuringCheck: B offers chunks 0 and 1 of g with no header known, and the node
+// asks B for both; C's offer of chunk 1 comes within the ask's window, and the node asks C for
+// nothing. g's header is under check when B's chunk 0 comes, and B sends no chunk 1. The retry of
+// chunk 1, due one window after its ask, finds the gate shut and asks nobody, though C is free (B's
+// promise still runs). The gate's opening asks C for it.
+func TestNodeFirstPullRetryDuringCheck(t *testing.T) {
+	r, g, names := firstPullRig(t, false)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0 ask:g/1" {
+		t.Fatalf("B offered g[0 1] with no header known; written to B %q, want the two asks", got)
+	}
+	r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	if got := r.drain("C", names); len(got) != 0 {
+		t.Fatalf("C offered g[1] within its ask's window; written to C %q, want nothing", got)
+	}
+	r.gateShut = true // the header that comes with chunk 0 is under check
+	r.frame("B", rigChunk(g, 0))
+	r.advance(300 * time.Millisecond) // chunk 1's retry was due at 200 ms; B's promise runs to 400 ms
+	for _, p := range []string{"B", "C"} {
+		if got := r.drain(p, names); len(got) != 0 {
+			t.Fatalf("chunk 1's retry during the check; written to %s %q, want nothing", p, got)
+		}
+	}
+
+	r.gateShut = false
+	r.n.HeaderValidated(r.now, g.Key())
+	r.written()
+	if got := strings.Join(r.drain("C", names), " | "); got != "ask:g/1" {
+		t.Fatalf("the gate opened; written to C %q, want the ask of chunk 1", got)
+	}
+	if got := r.drain("B", names); len(got) != 0 {
+		t.Fatalf("the gate opened; written to B %q, want nothing: its promise of chunk 1 runs", got)
+	}
+}
+
+// TestNodeFirstPullRetryMeetsGate: B offers chunks 0 and 1 of g with no header known, the node asks
+// B for both, and C offers chunk 1 within the window. Then g's gate shuts with nothing of g arriving,
+// so only the retries meet it. GroupKnown opens a gate only if something met it closed: it opens
+// this one, and the opening asks C for chunk 1.
+func TestNodeFirstPullRetryMeetsGate(t *testing.T) {
+	r, g, names := firstPullRig(t, false)
+	r.frame("B", Have{Group: g, Bits: bitsOf(0, 1), Offer: true})
+	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0 ask:g/1" {
+		t.Fatalf("B offered g[0 1] with no header known; written to B %q, want the two asks", got)
+	}
+	r.frame("C", Have{Group: g, Bits: bitsOf(1), Offer: true})
+	r.drain("C", names)
+	r.gateShut = true
+	r.advance(300 * time.Millisecond) // the retries were due at 200 ms; B's promises run to 400 ms
+	for _, p := range []string{"B", "C"} {
+		if got := r.drain(p, names); len(got) != 0 {
+			t.Fatalf("the retries at the closed gate; written to %s %q, want nothing", p, got)
+		}
+	}
+	r.gateShut = false
+	r.n.GroupKnown(r.now, g)
+	r.written()
+	if got := strings.Join(r.drain("C", names), " | "); got != "ask:g/1" {
+		t.Fatalf("GroupKnown after the retries met the gate; written to C %q, want the ask of chunk 1", got)
+	}
+}
+
+// TestNodeFirstPullLastResortDuringCheck: B offers chunk 0 of g with no header known, the node asks
+// B, and B sends nothing: its promise breaks and parks it, and the retry finds every announcer
+// parked and arms the last resort, PROMISE on. Then a header of g is under check (one that came
+// with another peer's chunk). The last resort's timer fires during the check and asks nobody. The
+// gate's opening retries chunk 0, which arms the last resort again, and that asks B.
+func TestNodeFirstPullLastResortDuringCheck(t *testing.T) {
+	r, g, names := firstPullRig(t, false, func(c *Config) { c.ParkTTL = 30 * time.Second })
+	r.frame("B", Have{Group: g, Bits: bitsOf(0), Offer: true})
+	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0" {
+		t.Fatalf("B offered g[0] with no header known; written to B %q, want the ask", got)
+	}
+	r.advance(500 * time.Millisecond) // the promise breaks at 400 ms, and the retry arms the last resort
+	if !r.n.promises.Parked("B", g, r.now) || r.n.lastResorts.Armed(g, 0) == 0 {
+		t.Fatalf("at 500 ms: B parked %v, the last resort armed %v; want both",
+			r.n.promises.Parked("B", g, r.now), r.n.lastResorts.Armed(g, 0) != 0)
+	}
+	if got := r.drain("B", names); len(got) != 0 {
+		t.Fatalf("at 500 ms; written to B %q, want nothing", got)
+	}
+	r.gateShut = true
+	r.advance(500 * time.Millisecond) // the last resort's timer fires at 800 ms
+	if got := r.drain("B", names); len(got) != 0 {
+		t.Fatalf("the last resort during the check; written to B %q, want nothing", got)
+	}
+	if r.n.lastResorts.Armed(g, 0) != 0 {
+		t.Fatal("the last resort is still armed after its timer fired at the closed gate")
+	}
+
+	r.gateShut = false
+	r.n.HeaderValidated(r.now, g.Key())
+	r.written()
+	if r.n.lastResorts.Armed(g, 0) == 0 {
+		t.Fatal("the gate's opening didn't arm the last resort again")
+	}
+	r.advance(500 * time.Millisecond)
+	if got := strings.Join(r.drain("B", names), " | "); got != "ask:g/0" {
+		t.Fatalf("the last resort after the opening; written to B %q, want the ask of chunk 0", got)
 	}
 }

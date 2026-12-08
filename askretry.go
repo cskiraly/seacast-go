@@ -6,12 +6,23 @@ import "time"
 // §4.3 carries them for every object type). One window after each ask of a chunk, the node looks
 // again: if the chunk is still missing and no ask of it is in flight, it asks the chunk's first
 // announcer it has not asked yet, or else the one it asked longest ago, passing over those parked,
-// tied or with an ask of it outstanding. The core decides whom to ask. The announcers' list and
-// order, the park, the ties, the promises, the last resort, the sends and the timers stay the
-// binding's.
+// tied or with an ask of it outstanding. Nothing is asked of a group whose gate is closed
+// (seacast.md §4.2): the gate's opening asks what was offered. The core decides whom to ask. The
+// announcers' list and order, the park, the ties, the promises, the last resort, the sends and the
+// timers stay the binding's.
+
+// authenticableEnv is an env that says whether g's gate is open: authenticable(g) (seacast.md
+// §4.2). Nothing of g is asked for while it is closed. What was offered of g waits in the ledger,
+// and the gate's opening asks it. retryOffer's env is an authenticableEnv; ask_parked's is one
+// where its LastResortEnv has the method, as the node's has.
+type authenticableEnv interface {
+	Authenticable(g GroupID) bool
+}
 
 // retryEnv is what retry_offer reads of the node and asks of it.
 type retryEnv[P comparable] interface {
+	// Authenticable says whether g's gate is open (authenticableEnv).
+	authenticableEnv
 	// Held says whether the node holds chunk i of g.
 	Held(g GroupID, i uint32) bool
 	// StopPull says whether g's pull has stopped (stop_pull, seacast-lite.md §6.2), or not started
@@ -39,13 +50,17 @@ type retryEnv[P comparable] interface {
 }
 
 // retryOffer is retry_offer: chunk i of g, one window after an ask of it. It does nothing for a
-// chunk held, a group whose pull stopped or that expired, or a chunk with an ask in flight, less
-// than window (IWANT_WINDOW) ago. Otherwise it passes over the announcers parked or tied (the
-// last resort when none is left) and those with an ask outstanding (a look again later when none
-// is left), asks the one pickAnnouncer names if MayAsk allows, and returns it.
+// chunk held, a group whose pull stopped or that expired, a group whose gate is closed (the gate's
+// opening asks the chunk, from the ledger), or a chunk with an ask in flight, less than window
+// (IWANT_WINDOW) ago. Otherwise it passes over the announcers parked or tied (the last resort when
+// none is left) and those with an ask outstanding (a look again later when none is left), asks the
+// one pickAnnouncer names if MayAsk allows, and returns it.
 func retryOffer[P comparable](env retryEnv[P], asks *Asks[P], g GroupID, i uint32, now time.Time, window time.Duration) (pick P, ok bool) {
 	var none P
 	if env.Held(g, i) || env.StopPull(g) || env.Expired(g) {
+		return none, false
+	}
+	if !env.Authenticable(g) { // as seacast-rs 4d3a340d47's retry_offer
 		return none, false
 	}
 	at, asked := asks.at[chunkKey{g, i}]

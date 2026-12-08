@@ -9,12 +9,26 @@ import (
 
 // lrEnv is a node for the last resort: announcers in order, each parked, tied or with an ask
 // outstanding as set, and a queue that takes every ask unless refuse. Its effects are logged in
-// order.
+// order. gate is "" for an env that doesn't say whether the gate is open (no Authenticable), as a
+// LastResortEnv may be; with "open" or "shut", the test runs it as an lrGateEnv.
 type lrEnv struct {
 	held, stop, expired, refuse bool
+	gate                        string
 	anns                        []string
 	parked, tied, out           map[string]bool
 	log                         []string
+}
+
+// lrGateEnv is lrEnv with Authenticable (authenticableEnv): the group's gate is shut if gate says
+// so, and a look at it shut is logged.
+type lrGateEnv struct{ *lrEnv }
+
+func (e lrGateEnv) Authenticable(GroupID) bool {
+	if e.gate == "shut" {
+		e.log = append(e.log, "gate shut")
+		return false
+	}
+	return true
 }
 
 func (e *lrEnv) Held(GroupID, uint32) bool                      { return e.held }
@@ -125,6 +139,13 @@ func TestAskParked(t *testing.T) {
 		{"held", lrEnv{held: true, anns: []string{"a"}, parked: parked}, nil, nil, nil, nil},
 		{"pull stopped", lrEnv{stop: true, anns: []string{"a"}, parked: parked}, nil, nil, nil, nil},
 		{"expired", lrEnv{expired: true, anns: []string{"a"}, parked: parked}, nil, nil, nil, nil},
+		{"held, the gate shut", lrEnv{held: true, gate: "shut", anns: []string{"a"}, parked: parked}, nil, nil, nil, nil},
+		{"the gate shut: the timer spent", lrEnv{gate: "shut", anns: []string{"a"}, parked: parked}, nil, nil,
+			[]string{"gate shut"}, nil},
+		{"the gate shut, every one outstanding", lrEnv{gate: "shut", anns: []string{"a"}, parked: parked,
+			out: map[string]bool{"a": true}}, nil, nil, []string{"gate shut"}, nil},
+		{"the gate open", lrEnv{gate: "open", anns: []string{"a"}, parked: parked}, nil, nil, []string{"ask a 2"},
+			[]string{"a"}},
 		{"an ask in flight", lrEnv{anns: []string{"a"}, parked: parked}, []ask{{"a", w - time.Millisecond}}, nil, nil, nil},
 		{"an ask in flight, every one outstanding", lrEnv{anns: []string{"a"}, parked: parked, out: map[string]bool{"a": true}},
 			[]ask{{"a", w - time.Millisecond}}, nil, nil, nil},
@@ -163,7 +184,11 @@ func TestAskParked(t *testing.T) {
 			}
 			l.arm(chunkKey{g, 2})
 			env := c.env
-			pick, ok := l.AskParked(&env, &a, g, 2, t0, w, slack)
+			var le LastResortEnv[string] = &env
+			if env.gate != "" {
+				le = lrGateEnv{&env}
+			}
+			pick, ok := l.AskParked(le, &a, g, 2, t0, w, slack)
 			if !slices.Equal(env.log, c.want) {
 				t.Fatalf("effects %q, want %q", env.log, c.want)
 			}
