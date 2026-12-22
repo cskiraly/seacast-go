@@ -188,6 +188,13 @@ type Config struct {
 	Trace func(seacast.TraceEvent[peer.ID])
 	// Wire is the message format on the topics. Zero: WireSEACAST.
 	Wire WireFormat
+	// MaxFrameLen bounds a message read on the type's topics, its ObjectPieces' metadata and pieces
+	// together: a longer one is a violation. Zero, or less than wire.MaxFrameLen: wire.MaxFrameLen,
+	// the stream binding's frame, as before the field. Package wire still bounds each kind it
+	// decodes, so a larger bound lets only an attached type's chunks, which the type encodes, and
+	// unknown kinds, which are skipped, be longer: an attached type that carries a whole message in
+	// one chunk needs it on every node that reads the type.
+	MaxFrameLen int
 	// EIP8529Rejects, with WireEIP8529, makes EIP-8529's REJECTs that depend on what the peer told
 	// and sent before violations, on the same connection or across: a have that lacks a chunk the
 	// peer announced, a chunk it sent before, and a request of a chunk it announced or sent. False,
@@ -1178,8 +1185,13 @@ var ErrMismatch = fmt.Errorf("%w: waggle: objectID or type not the message's", w
 // the type is not the message's, and wire.ErrViolation for any other break of the rules, such as a
 // message longer than a frame of the stream binding may be (wire.MaxFrameLen), whatever its kind.
 func Decode(t seacast.TypeID, op *pb.ObjectPieces) (wire.Message, error) {
+	return decodeWithin(t, op, wire.MaxFrameLen)
+}
+
+// decodeWithin is Decode with a message of at most maxLen bytes, metadata and pieces together.
+func decodeWithin(t seacast.TypeID, op *pb.ObjectPieces, maxLen int) (wire.Message, error) {
 	md := op.GetPiecesMetadata()
-	if len(md) == 0 || len(md)+len(op.GetPieces()) > wire.MaxFrameLen {
+	if len(md) == 0 || len(md)+len(op.GetPieces()) > maxLen {
 		return nil, wire.ErrViolation
 	}
 	k := wire.Kind(md[0])

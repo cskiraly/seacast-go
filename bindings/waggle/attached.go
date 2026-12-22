@@ -72,6 +72,10 @@ func chunkIDs(attached map[seacast.TypeID]Attached, inner chunkIDFunc) chunkIDFu
 	}
 }
 
+// maxFrameLen is the longest message the binding reads on its type topics: Config.MaxFrameLen, and
+// at least wire.MaxFrameLen.
+func (b *Binding) maxFrameLen() int { return max(b.cfg.MaxFrameLen, wire.MaxFrameLen) }
+
 // errOtherGroup is an attached type's Read that gave a chunk of another group than the one received.
 var errOtherGroup = errors.New("waggle: an attached type read a chunk of another group")
 
@@ -109,7 +113,7 @@ func (b *Binding) decode(p peer.ID, t seacast.TypeID, op *pb.ObjectPieces) (m wi
 	a := b.cfg.Attached[t]
 	md := op.GetPiecesMetadata()
 	if a == nil || len(md) == 0 || wire.Kind(md[0]) != wire.KindPayloadChunk {
-		m, err := Decode(t, op)
+		m, err := decodeWithin(t, op, b.maxFrameLen())
 		if err != nil || a == nil {
 			return m, false, err
 		}
@@ -123,7 +127,7 @@ func (b *Binding) decode(p peer.ID, t seacast.TypeID, op *pb.ObjectPieces) (m wi
 		}
 		return m, false, nil
 	}
-	if len(md)+len(op.GetPieces()) > wire.MaxFrameLen || len(op.GetPieces()) == 0 {
+	if len(md)+len(op.GetPieces()) > b.maxFrameLen() || len(op.GetPieces()) == 0 {
 		return nil, false, wire.ErrViolation
 	}
 	g := seacast.GroupID(op.GetObjectID())
