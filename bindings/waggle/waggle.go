@@ -175,6 +175,13 @@ type Config struct {
 	// the binding, or keep op. A measurement reads it: the bytes a peer sent, chunks and control
 	// alike.
 	Read func(from peer.ID, m wire.Message, op *pb.ObjectPieces)
+	// Adopt, when set, is given each chunk read from a peer that decodes, before Read, the gate or the
+	// driver sees it, on the topic's reader, and returns the chunk the node keeps: the same chunk, its
+	// byte fields in arrays of the caller's choice. A simulation that runs many nodes in one process
+	// keeps one copy of each chunk with it. The binding and the node never write into those fields,
+	// and an array may be shared by any number of nodes as long as nobody else does. It must not
+	// block or call the binding.
+	Adopt func(c seacast.Chunk) seacast.Chunk
 	// Written, when set, is told of each batch that carried chunks once Waggle reported it written,
 	// with the peer and those chunks (driver.Driver.OnWritten). A measurement reads it.
 	Written func(to peer.ID, chunks []driver.WrittenChunk)
@@ -828,6 +835,7 @@ func (b *Binding) readEIP(p peer.ID, op *pb.ObjectPieces) error {
 		return nil
 	}
 	for _, m := range msgs {
+		m = b.adopt(m)
 		if b.cfg.Read != nil {
 			b.cfg.Read(p, m, op)
 		}
@@ -884,6 +892,14 @@ func (b *Binding) written(i int, ctx context.Context, p peer.ID) {
 	}
 }
 
+// adopt is m, or for a chunk what Config.Adopt gives.
+func (b *Binding) adopt(m wire.Message) wire.Message {
+	if c, ok := m.(wire.Chunk); ok && b.cfg.Adopt != nil {
+		return b.cfg.Adopt(c)
+	}
+	return m
+}
+
 // read hands each message read on topic i, through the gate, to deliver.
 func (b *Binding) read(i int, t *gw.Topic) {
 	for {
@@ -904,6 +920,7 @@ func (b *Binding) read(i int, t *gw.Topic) {
 			}
 			continue
 		}
+		m = b.adopt(m)
 		if b.cfg.Read != nil && m != nil {
 			b.cfg.Read(p, m, op)
 		}
