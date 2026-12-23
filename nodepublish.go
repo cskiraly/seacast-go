@@ -134,11 +134,14 @@ func (n *Node[P]) withBeyond(g GroupID, targets [][]P, sends []sourceSend[P]) ([
 
 // sourceMarks is the marks of the source's push of each send of g: a push, own with OwnFirst, and
 // owed as an offer when the queue refuses it if the peer is in the chunk's source_pool (seacast.md
-// §4.7's unpush), as it stands at the send.
+// §4.7's unpush), as it stands at the send, or whichever peer it is with SourceOwesRefused.
 func (n *Node[P]) sourceMarks(g GroupID) func(sourceSend[P]) ChunkMarks {
 	base := MarkPush
 	if n.cfg.OwnFirst {
 		base |= MarkOwn
+	}
+	if n.cfg.SourceOwesRefused && n.mesh == nil {
+		return func(sourceSend[P]) ChunkMarks { return base | MarkOweOffer }
 	}
 	pools := map[uint32][]P{}
 	return func(s sourceSend[P]) ChunkMarks {

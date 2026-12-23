@@ -60,6 +60,14 @@ type Config struct {
 	// (SourceOffersPublish) and of the owed offers of refused pushes. On a host mesh the host's pool
 	// decides.
 	SourcePoolLinks bool
+	// SourceOwesRefused has a source without a host mesh owe every chosen push its queue refuses, or
+	// that is dropped before it is written, as an offer to the peer it was chosen for. Without it
+	// the push is owed only to a peer of the chunk's source_pool, so a striping source (Stripe)
+	// forgets one to any other link, and a chunk whose every push goes so is named to no peer
+	// (seacast.md §4.7's open item, a chunk that is never acknowledged). It adds no other offer: the
+	// offers at the acknowledgement and at publish keep to the source_pool. On a host mesh the host's
+	// pool decides.
+	SourceOwesRefused bool
 	// Stripe makes the node a striping source (seacast.md §4.7's candidates_for_source, card 13): it
 	// pushes each chunk it publishes to peers chosen among every link, where without it the source
 	// chooses them among its source_pool, the relation for the chunk's colour when it keeps its own

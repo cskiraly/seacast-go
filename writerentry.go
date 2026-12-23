@@ -25,7 +25,8 @@ const (
 	// MarkPush: a push. A full queue unpushes it.
 	MarkPush
 	// MarkOweOffer: with MarkPush, an unpush owes the chunk to the peer as an offer: a peer of the
-	// relation, or of the source pool when the source has none (seacast.md §5.2).
+	// relation, or of the source pool when the source has none (seacast.md §5.2), or any peer a
+	// source chose with SourceOwesRefused.
 	MarkOweOffer
 	// MarkOwn: a push of a chunk the node held before any peer, which the writer sends first
 	// (seacast.md §4.12, own_chunk).

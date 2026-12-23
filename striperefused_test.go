@@ -29,14 +29,14 @@ type stripeRefusedRun struct {
 	lines   map[string][]string
 }
 
-// stripeRefused publishes the group with every queue refusing; atPublish sets SOURCE_OFFERS =
-// PUBLISH (Config.SourceOffersPublish), and otherwise it is ACK.
-func stripeRefused(t *testing.T, atPublish bool) stripeRefusedRun {
+// stripeRefused publishes the group with every queue refusing, at SOURCE_OFFERS = ACK and the
+// default refusals but for what set changes.
+func stripeRefused(t *testing.T, set func(*Config)) stripeRefusedRun {
 	t.Helper()
 	refuse := false
 	counts := map[Counter]int{}
 	r := custSiteRigWith(t, custRigOpts{
-		cfg:    func(c *Config) { c.Stripe, c.SourceR, c.SourceOffersPublish = true, 1, atPublish },
+		cfg:    func(c *Config) { c.Stripe, c.SourceR = true, 1; set(c) },
 		writer: WriterConfig{Counted: func(c Counter) { counts[c]++ }},
 		queue:  func() Queue { return refusingQueue{NewQueue(64, nil), func() bool { return refuse }} },
 	})
@@ -105,7 +105,7 @@ func namedIndices(line string) []uint32 {
 // to A, A sends nothing more after 5 s. So the two chunks first planned for C and D are named to no
 // one, and no peer can complete the group.
 func TestStripeRefusedNeverOffered(t *testing.T) {
-	run := stripeRefused(t, false)
+	run := stripeRefused(t, func(*Config) {})
 	if run.res.PeersAdmitted != 0 || run.res.Refused {
 		t.Errorf("the publish: %+v, want no peer admitted and not refused", run.res)
 	}
@@ -145,7 +145,7 @@ func TestStripeRefusedNeverOffered(t *testing.T) {
 // PUBLISH: the offers at publish to B and E are refused too, and owed, so once the queues take
 // entries again B and E are each offered all four chunks.
 func TestStripeRefusedOffersAtPublish(t *testing.T) {
-	run := stripeRefused(t, true)
+	run := stripeRefused(t, func(c *Config) { c.SourceOffersPublish = true })
 	if run.res.PeersAdmitted != 0 || run.res.Refused {
 		t.Errorf("the publish: %+v, want no peer admitted and not refused", run.res)
 	}
@@ -158,6 +158,54 @@ func TestStripeRefusedOffersAtPublish(t *testing.T) {
 			if !strings.HasPrefix(l, "offer:") {
 				t.Errorf("%s was sent %q, want offers only", p, l)
 			}
+		}
+	}
+}
+
+// TestStripeRefusedOwed: with SourceOwesRefused all four refused pushes are owed, the two to C and D
+// outside A's source_pool too. Once the queues take entries again each link is offered the chunk
+// chosen for it and nothing else, so every chunk is named to a peer.
+func TestStripeRefusedOwed(t *testing.T) {
+	run := stripeRefused(t, func(c *Config) { c.SourceOwesRefused = true })
+	if run.res.PeersAdmitted != 0 || run.res.Refused {
+		t.Errorf("the publish: %+v, want no peer admitted and not refused", run.res)
+	}
+	if to := slices.Sorted(maps.Values(run.planned)); !slices.Equal(to, []string{"B", "C", "D", "E"}) {
+		t.Fatalf("the chunks' pushes were planned to %v, want one to each link", run.planned)
+	}
+	if run.counts[nrUnpushed] != 4 || run.counts[nrOfferOwed] != 4 {
+		t.Errorf("at the publish: Unpushed %d, OfferOwed %d; want 4 and 4", run.counts[nrUnpushed], run.counts[nrOfferOwed])
+	}
+	for i, p := range run.planned {
+		if want := []string{"offer:g[" + strconv.Itoa(int(i)) + "]"}; !slices.Equal(run.lines[p], want) {
+			t.Errorf("%s was sent %q, want %q, its own chunk's owed offer alone", p, run.lines[p], want)
+		}
+	}
+}
+
+// TestSourceOwesRefusedPoolOffers: SourceOwesRefused leaves the offers at the acknowledgement to the
+// source_pool. Every push is admitted, and once its peer acknowledges the chunk the source offers it
+// to the other out-pushee alone, as TestSourcePoolRelation has it without the option.
+func TestSourceOwesRefusedPoolOffers(t *testing.T) {
+	g := rigGroup(1)
+	r := relPoolRig(t, false)
+	r.n.cfg.SourceOwesRefused = true
+	r.n.Publish(r.now, PublishInput{Shards: []Chunk{rigChunk(g, 0)}})
+	pushed := ""
+	for _, p := range []string{"B", "C", "D", "E"} {
+		if slices.Equal(chunksTo(r, p, g), []string{"g/0"}) {
+			pushed = p
+		}
+	}
+	other := map[string]string{"B": "C", "C": "B"}[pushed]
+	if other == "" {
+		t.Fatalf("pushed to %q, want an out-pushee", pushed)
+	}
+	r.frame(pushed, Have{Group: g, Bits: bitsOf(0)})
+	want := map[string][]string{other: {"offer:g[0]"}}
+	for _, p := range []string{other, "D", "E"} {
+		if got := chunksTo(r, p, g); !slices.Equal(got, want[p]) {
+			t.Errorf("after the acknowledgement %s got %q, want %q", p, got, want[p])
 		}
 	}
 }
