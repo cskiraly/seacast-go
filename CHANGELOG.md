@@ -4,6 +4,19 @@ This file says what each release of seacast-go changed. The bindings are modules
 `bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release, and a binding released
 alone has a section of its own. The dates are the tags'.
 
+## bindings/waggle v0.8.0 (2026-12-23)
+
+bindings/waggle v0.8.0 adds one option, off by default; a node that doesn't set it runs as before. It requires v0.9.0
+and sukunrt/go-waggle at 7c26a9dc20d1, as v0.7.0 did. The core and the other bindings have no release with it.
+
+`Config.Adopt` is given each chunk read from a peer that decodes, before `Read`, the gate or the driver sees it, and
+returns the chunk the node keeps: the same chunk, with its byte fields in arrays of the caller's choice. A simulation
+that runs many nodes in one process can keep one copy of each chunk with it, instead of one per node. The binding and
+the node never write into those fields, so any number of nodes may share an array as long as the caller doesn't write
+into it either. `Adopt` runs on the topic's reader, so it must not block or call the binding.
+
+`Config` gains a field, so unkeyed literals of it no longer compile.
+
 ## v0.9.0 (2026-12-23)
 
 v0.9.0 adds one option to the core and one to the Waggle binding. Both are off by default, and a node that sets
