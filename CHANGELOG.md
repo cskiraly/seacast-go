@@ -4,6 +4,33 @@ This file says what each release of seacast-go changed. The bindings are modules
 `bindings/<name>/vX.Y.Z`; each section names the bindings' tags made with that release, and a binding released
 alone has a section of its own. The dates are the tags'.
 
+## v0.9.0 (2026-12-23)
+
+v0.9.0 adds one option to the core and one to the Waggle binding. Both are off by default, and a node that sets
+neither runs as before.
+
+`Config.SourceOwesRefused` has a source owe every push it chose and then dropped, because the peer's queue refused it
+or before it was written, as an offer to the peer it was chosen for. Without it, the source owes such a push only to a
+peer of the chunk's source pool. A striping source (`Config.Stripe`) also pushes to peers outside that pool. When every
+push of a chunk went to such peers and was refused, no peer was told of the chunk (seacast.md §4.7's open item, a chunk
+that is never acknowledged). The option adds no other offer: the offers at the acknowledgement and at publish still go
+to the source pool. It is a rule that seacast.md doesn't have yet.
+
+The Waggle binding's `Config.MaxFrameLen` bounds a message read on the type's topics, its metadata and pieces together.
+Zero, or a value below `wire.MaxFrameLen`, keeps `wire.MaxFrameLen`, the bound before. A type that carries a whole
+message in one chunk may need more, on every node that reads the type. Package `wire` still bounds each kind it
+decodes, so the longer messages can only be an attached type's chunks, or of unknown kinds, which are skipped.
+`Decode` keeps `wire.MaxFrameLen`.
+
+Both `Config`s gain a field, so unkeyed literals of them no longer compile.
+
+Known limits:
+- A chunk is still named to no peer when each of its pushes stays queued to a peer that doesn't read, or is lost with
+  its connection.
+- On a host mesh `SourceOwesRefused` changes nothing: the host's pool decides whom the source owes.
+
+Bindings: `bindings/waggle/v0.7.0`, requiring v0.9.0. The stream and gossipsub bindings have no release with it.
+
 ## bindings/waggle v0.6.0 (2026-12-08)
 
 bindings/waggle v0.6.0 runs a node in EIP-8529's message format, and adds package `eip8529`, EIP-8529's aggregate as
